@@ -1,0 +1,34 @@
+# SORI 개발 일지
+
+---
+
+## 2026-04-09
+
+### 오늘 한 일
+
+**서버 배포 (Railway)**
+- 컴퓨터를 켜야만 알림이 오는 문제를 해결하기 위해 Railway 서버에 배포
+- GitHub 저장소(kihongddi/sori)를 만들고 코드 업로드
+- Railway가 GitHub에서 코드를 가져와 24시간 자동 실행
+
+**Telethon StringSession 전환**
+- 기존: `sori_session.session` 파일 방식 → 서버 재시작 시 유실
+- 변경: `StringSession` 문자열 방식 → Railway 환경변수에 보관
+- `generate_session.py` 스크립트로 세션 문자열 1회 생성
+
+**새벽 시간 조용한 전송 모드 추가**
+- 서버는 24시간 켜져있으니 "종료 후 재시작" catch-up 로직은 불필요
+- 00:00~07:00 KST: 속보를 즉시 보내지 않고 버퍼에 저장
+- 07:00: 버퍼에 쌓인 새벽 속보를 AI 요약해서 RSS 브리핑과 함께 전송
+
+**코드 정리**
+- `channel_reader.py`: catch-up 관련 코드(last_seen, fetch_missed) 전부 제거
+- `scheduler.py`: 비활성화된 DART 잡 주석 제거, 깔끔하게 정리
+- `requirements.txt`: 누락된 패키지(telethon, groq, google-genai, pytz) 추가
+
+### 오늘 배운 것
+- GitHub = 코드 창고 / Railway = 그 창고에서 코드 가져다 실행하는 서버
+- 서버는 파일시스템이 재시작 시 초기화될 수 있어서, 세션 같은 상태값은 환경변수로 관리해야 함
+- 환경변수(.env)는 GitHub에 올리지 않고 Railway Variables에 따로 보관
+
+---
