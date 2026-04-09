@@ -1,0 +1,128 @@
+# sender.py
+# 로봇 → 나 방향으로 메시지를 보내는 파일
+# A~H 파트 어디서든 이 파일을 불러와서 send_message()를 쓸 수 있어요
+#
+# 사용 예시:
+#   from telegram_bot.sender import send_message
+#   send_message("DART 공시 테스트 알림입니다")
+
+import asyncio
+import logging
+import requests
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+logger = logging.getLogger("sori.sender")
+
+
+MAX_LEN = 4096
+
+
+def _split_message(text: str) -> list[str]:
+    """4096자 초과 시 줄 단위로 분할"""
+    if len(text) <= MAX_LEN:
+        return [text]
+    chunks = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        if len(current) + len(line) > MAX_LEN:
+            if current:
+                chunks.append(current.rstrip())
+            current = line
+        else:
+            current += line
+    if current.strip():
+        chunks.append(current.rstrip())
+    return chunks
+
+
+_TG_URL = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+
+
+def send_message(text: str):
+    """
+    텔레그램으로 메시지를 보내는 함수예요 (동기 버전).
+    스케줄러, 브리핑 등 어디서든 이벤트 루프 없이 안전하게 사용 가능.
+
+    사용법:
+        send_message("공시 알림: 삼성전자 대규모 수주 발표")
+    """
+    for chunk in _split_message(text):
+        try:
+            resp = requests.post(
+                f"{_TG_URL}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                logger.info("메시지 전송 성공: %s...", chunk[:50])
+            else:
+                logger.error("메시지 전송 실패 (%s): %s", resp.status_code, resp.text)
+        except Exception as e:
+            logger.error("메시지 전송 오류: %s", e)
+
+
+async def send_message_async(text: str):
+    """channel_reader 전용 — aiohttp로 순수 async 전송"""
+    for chunk in _split_message(text):
+        await _tg_post("sendMessage", json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": chunk,
+            "parse_mode": "HTML",
+        })
+
+
+async def send_photo_async(photo: bytes, caption: str = ""):
+    """channel_reader 전용 사진 전송"""
+    import aiohttp
+    data = aiohttp.FormData()
+    data.add_field("chat_id", str(TELEGRAM_CHAT_ID))
+    data.add_field("caption", caption[:1024])
+    data.add_field("parse_mode", "HTML")
+    data.add_field("photo", photo, filename="photo.jpg", content_type="image/jpeg")
+    await _tg_post("sendPhoto", data=data)
+
+
+_aiohttp_session = None  # 프로그램 전체에서 1개만 유지
+
+
+async def _get_session():
+    global _aiohttp_session
+    import aiohttp
+    if _aiohttp_session is None or _aiohttp_session.closed:
+        _aiohttp_session = aiohttp.ClientSession()
+    return _aiohttp_session
+
+
+async def close_session():
+    """봇 종료 시 aiohttp 세션을 정상적으로 닫아요."""
+    global _aiohttp_session
+    if _aiohttp_session and not _aiohttp_session.closed:
+        await _aiohttp_session.close()
+        _aiohttp_session = None
+
+
+async def _tg_post(endpoint: str, **kwargs):
+    """텔레그램 API POST — 세션 재사용 + rate limit 자동 재시도"""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{endpoint}"
+    session = await _get_session()
+    for attempt in range(3):
+        try:
+            async with session.post(url, **kwargs) as resp:
+                if resp.status == 429:
+                    body = await resp.json()
+                    wait = body.get("parameters", {}).get("retry_after", 5)
+                    logger.warning("Rate limit — %s초 후 재시도", wait)
+                    await asyncio.sleep(wait)
+                    continue
+                if resp.status == 200:
+                    logger.info("전송 성공 (%s)", endpoint)
+                else:
+                    body = await resp.text()
+                    logger.error("전송 실패 (%s): %s", endpoint, body)
+                return
+        except Exception as e:
+            logger.error("전송 오류 (%s/%s): %s", attempt + 1, 3, e)
+            if attempt < 2:
+                await asyncio.sleep(2)
+
+

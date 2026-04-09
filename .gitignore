@@ -1,0 +1,22 @@
+# 시크릿 — 절대 커밋 금지
+.env
+
+# Telethon 로컬 세션 파일 (서버에서는 StringSession 사용)
+*.session
+*.session-journal
+
+# 로그
+sori.log
+sori.log.*
+
+# Python 캐시
+__pycache__/
+*.pyc
+*.pyo
+.Python
+
+# 기타
+*.pdf
+목차/
+.DS_Store
+Thumbs.db

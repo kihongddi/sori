@@ -1,0 +1,28 @@
+# 소리(SORI) 프로젝트 필요 라이브러리
+
+# 텔레그램 봇 (job-queue = 자동 스케줄 기능 포함)
+python-telegram-bot[job-queue]==21.6
+
+# .env 파일에서 설정값 불러오기
+python-dotenv==1.0.1
+
+# HTTP 요청
+requests==2.32.3
+
+# RSS 뉴스 파싱
+feedparser==6.0.11
+
+# 비동기 HTTP (채널 리더 → 텔레그램 전송용)
+aiohttp==3.9.5
+
+# 텔레그램 채널 리더 (유저 계정으로 채널 감시)
+telethon==1.42.0
+
+# AI 요약 (Groq)
+groq==1.1.2
+
+# AI 요약 (Gemini)
+google-genai==1.70.0
+
+# 시간대 처리 (한국 KST)
+pytz==2026.1
