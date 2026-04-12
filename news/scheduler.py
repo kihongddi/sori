@@ -3,7 +3,6 @@
 #
 # 타임라인:
 #   07:00 — 새벽 속보 요약 (00:00~07:00 버퍼) + RSS 뉴스 브리핑
-#   20:00 — 장 마감 안내
 
 from datetime import time
 from telegram.ext import ContextTypes
@@ -43,21 +42,11 @@ async def job_rss_check(context: ContextTypes.DEFAULT_TYPE):
         _send_rss_briefing(new_articles)
 
 
-async def job_market_close(context: ContextTypes.DEFAULT_TYPE):
-    """매일 20:00 — 장 마감 안내"""
-    send_message(
-        "🌙 <b>장 마감 (15:30) + 시간외 종료 (18:00)</b>\n\n"
-        "오늘 하루 수고하셨어요!"
-    )
-
-
 def setup_jobs(application):
     job_queue = application.job_queue
 
     job_queue.run_daily(job_overnight_summary, time=time(7, 0, tzinfo=_KST), name="새벽속보요약")
     job_queue.run_daily(job_rss_check,         time=time(7, 0, tzinfo=_KST), name="RSS체크")
-    job_queue.run_daily(job_market_close,      time=time(20, 0, tzinfo=_KST), name="장마감")
 
     print("✅ 자동 스케줄 등록 완료!")
     print("   - 07:00 새벽 속보 요약 + RSS 브리핑")
-    print("   - 20:00 장 마감 안내")
