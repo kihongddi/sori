@@ -1,62 +1,199 @@
 # stock/data.py
-# yfinance 기반 주가 데이터 수집
-# 참고: TradingAgents (github.com/TauricResearch/TradingAgents) 데이터 레이어 구조
+# 국내 주식 데이터 수집
+# 우선순위: pykrx (KRX 직접, Railway/Linux) → FinanceDataReader (fallback)
+# 실시간 현재가: 네이버 금융 polling API
 
-import yfinance as yf
-import pandas as pd
 import logging
+import requests
+import pandas as pd
+from datetime import datetime, timedelta
+from functools import lru_cache
 
 logger = logging.getLogger("sori.stock.data")
 
-# 한국 주식 suffix 매핑
-_SUFFIX_MAP = {
-    "KS": ".KS",   # 코스피 (KRX)
-    "KQ": ".KQ",   # 코스닥
-}
+# pykrx 가용 여부 (Railway/Linux는 OK, 로컬 Windows numpy 충돌 시 FDR fallback)
+try:
+    from pykrx import stock as krx
+    _PYKRX = True
+    logger.info("pykrx 사용 가능")
+except ImportError:
+    _PYKRX = False
+    logger.warning("pykrx 미설치 — FinanceDataReader fallback 사용")
 
-def get_ticker(symbol: str) -> str:
-    """
-    종목코드 또는 종목명을 yfinance ticker 형식으로 변환.
-    예: "005930" → "005930.KS", "삼성전자" → yfinance Search로 탐색
-    """
-    # 숫자 6자리면 한국 주식으로 간주 (코스피 우선)
-    if symbol.isdigit() and len(symbol) == 6:
-        return f"{symbol}.KS"
-    # 이미 suffix 포함된 경우
-    if "." in symbol:
-        return symbol
-    # 종목명으로 검색
+
+# ─────────────────────────────────────────
+# 종목명 → 코드 변환 (캐시)
+# ─────────────────────────────────────────
+
+@lru_cache(maxsize=1)
+def _load_ticker_map() -> dict:
+    """KOSPI + KOSDAQ 전 종목 이름→코드 매핑 (프로세스 기동 시 1회 캐시)"""
     try:
-        results = yf.Search(symbol, max_results=1)
-        quotes = results.quotes
-        if quotes:
-            return quotes[0].get("symbol", symbol)
+        if _PYKRX:
+            kospi  = krx.get_market_ticker_list(market="KOSPI")
+            kosdaq = krx.get_market_ticker_list(market="KOSDAQ")
+            all_tickers = kospi + kosdaq
+            return {krx.get_market_ticker_name(t): t for t in all_tickers}
+        else:
+            import FinanceDataReader as fdr
+            kospi  = fdr.StockListing("KOSPI")[["Code", "Name"]]
+            kosdaq = fdr.StockListing("KOSDAQ")[["Code", "Name"]]
+            df = pd.concat([kospi, kosdaq], ignore_index=True)
+            return dict(zip(df["Name"], df["Code"]))
     except Exception as e:
-        logger.warning("ticker 검색 실패 (%s): %s", symbol, e)
-    return symbol
+        logger.error("종목 리스트 로드 실패: %s", e)
+        return {}
 
 
-def get_ohlcv(symbol: str, period: str = "3mo") -> pd.DataFrame:
+def name_to_code(name: str) -> str | None:
+    """종목명 → 종목코드. 없으면 None."""
+    name = name.strip()
+    if name.isdigit() and len(name) == 6:
+        return name  # 이미 코드
+    ticker_map = _load_ticker_map()
+    # 완전 일치
+    if name in ticker_map:
+        return ticker_map[name]
+    # 부분 일치
+    for n, c in ticker_map.items():
+        if name in n or n in name:
+            return c
+    return None
+
+
+def resolve_code(query: str) -> tuple[str, str]:
     """
-    OHLCV 데이터 반환.
-    period: 1d, 5d, 1mo, 3mo, 6mo, 1y
+    사용자 입력 → (종목코드, 종목명) 반환.
+    예: "삼성전자" → ("005930", "삼성전자")
+        "005930"  → ("005930", "삼성전자")
     """
-    ticker = get_ticker(symbol)
+    query = query.strip()
+    if query.isdigit() and len(query) == 6:
+        code = query
+        try:
+            name = krx.get_market_ticker_name(code) if _PYKRX else query
+        except Exception:
+            name = query
+        return code, name
+
+    code = name_to_code(query)
+    if code:
+        return code, query
+    return None, None
+
+
+# ─────────────────────────────────────────
+# OHLCV
+# ─────────────────────────────────────────
+
+def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
+    """
+    일봉 OHLCV 반환 (최근 N일).
+    컬럼: Open, High, Low, Close, Volume
+    """
+    end   = datetime.today()
+    start = end - timedelta(days=days + 30)  # 주말/휴장 여유분
+
+    if _PYKRX:
+        try:
+            df = krx.get_market_ohlcv(
+                start.strftime("%Y%m%d"),
+                end.strftime("%Y%m%d"),
+                code
+            )
+            df = df.rename(columns={"시가":"Open","고가":"High","저가":"Low","종가":"Close","거래량":"Volume"})
+            return df.tail(days)
+        except Exception as e:
+            logger.warning("pykrx OHLCV 실패 (%s): %s — FDR fallback", code, e)
+
+    # FinanceDataReader fallback
     try:
-        df = yf.Ticker(ticker).history(period=period)
-        if df.empty:
-            logger.warning("OHLCV 데이터 없음: %s", ticker)
-        return df
+        import FinanceDataReader as fdr
+        df = fdr.DataReader(code, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+        df = df[["Open","High","Low","Close","Volume"]]
+        return df.tail(days)
     except Exception as e:
-        logger.error("OHLCV 수집 실패 (%s): %s", ticker, e)
+        logger.error("FDR OHLCV 실패 (%s): %s", code, e)
         return pd.DataFrame()
 
 
-def get_info(symbol: str) -> dict:
-    """종목 기본 정보 (시가총액, 섹터, PER 등)"""
-    ticker = get_ticker(symbol)
+# ─────────────────────────────────────────
+# 펀더멘탈 (PER, PBR, 시가총액)
+# ─────────────────────────────────────────
+
+def get_fundamental(code: str) -> dict:
+    """PER, PBR, EPS, DIV, 시가총액 반환."""
+    today = datetime.today().strftime("%Y%m%d")
+    if _PYKRX:
+        try:
+            df = krx.get_market_fundamental(today, today, code)
+            if not df.empty:
+                row = df.iloc[0]
+                cap_df = krx.get_market_cap(today, today, code)
+                cap = int(cap_df["시가총액"].iloc[0]) if not cap_df.empty else 0
+                return {
+                    "per": round(float(row.get("PER", 0)), 2),
+                    "pbr": round(float(row.get("PBR", 0)), 2),
+                    "eps": round(float(row.get("EPS", 0)), 0),
+                    "div": round(float(row.get("DIV", 0)), 2),
+                    "market_cap": cap,
+                    "market_cap_str": f"{cap // 100_000_000:,}억원" if cap else "N/A",
+                }
+        except Exception as e:
+            logger.warning("pykrx 펀더멘탈 실패 (%s): %s", code, e)
+    return {}
+
+
+# ─────────────────────────────────────────
+# 투자자별 매매동향 (외국인/기관/개인)
+# ─────────────────────────────────────────
+
+def get_investor_trading(code: str, days: int = 5) -> dict:
+    """최근 N일 외국인/기관/개인 순매수 합계."""
+    if not _PYKRX:
+        return {}
+    end   = datetime.today()
+    start = end - timedelta(days=days + 5)
     try:
-        return yf.Ticker(ticker).info
+        df = krx.get_market_trading_value_by_investor(
+            start.strftime("%Y%m%d"),
+            end.strftime("%Y%m%d"),
+            code
+        )
+        if df.empty:
+            return {}
+        result = {}
+        for col in ["외국인합계", "기관합계", "개인"]:
+            if col in df.columns:
+                val = int(df[col].sum())
+                label = "+" + f"{val:,}" if val >= 0 else f"{val:,}"
+                result[col.replace("합계", "")] = label
+        return result
     except Exception as e:
-        logger.error("종목 정보 수집 실패 (%s): %s", ticker, e)
+        logger.warning("투자자 매매동향 실패 (%s): %s", code, e)
+        return {}
+
+
+# ─────────────────────────────────────────
+# 실시간 현재가 (네이버 금융 polling API)
+# ─────────────────────────────────────────
+
+def get_realtime_price(code: str) -> dict:
+    """네이버 금융에서 실시간 현재가 조회."""
+    try:
+        url = f"https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        res = requests.get(url, headers=headers, timeout=5)
+        data = res.json().get("datas", [{}])[0]
+        price     = data.get("closePrice", "N/A")
+        change    = data.get("compareToPreviousClosePrice", "N/A")
+        change_rt = data.get("fluctuationsRatio", "N/A")
+        return {
+            "price":      price,
+            "change":     change,
+            "change_pct": change_rt,
+            "signal":     "상승" if str(change_rt).startswith("+") or (isinstance(change_rt, (int,float)) and float(change_rt) > 0) else "하락" if str(change_rt).startswith("-") or (isinstance(change_rt, (int,float)) and float(change_rt) < 0) else "보합",
+        }
+    except Exception as e:
+        logger.warning("네이버 실시간 현재가 실패 (%s): %s", code, e)
         return {}
