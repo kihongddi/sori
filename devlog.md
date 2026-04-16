@@ -60,6 +60,27 @@
 
 ---
 
+## 2026-04-16 — 다음 세션 이어서 할 일
+
+### SORI 다음 작업
+1. **`py main.py` 실행해서 채널리더 돌리기** — 뉴스 쌓여야 내일 3시 추천에 반영됨
+2. **이벤트 루프 통합** — Telethon + telegram-bot 루프 분리 문제 (현재 executor로 증상 완화만 함, 근본 수정 미완)
+3. **아침 알림 기능** — 첫 구동 테스트 완료 후 Railway 연동 필요 (매매원칙 리마인드 + 전날 추천 종목 현재가)
+4. **뉴스 학습 정교화** — 사용자와 함께 설계 (테마↔뉴스 상관관계, 종목 자동 태깅 개선)
+
+### YouTube Pipeline 다음 작업
+1. **프레임 제너레이터(yield) 전환** — RAM 4.5GB 폭탄 해소 (make_video.py + pipeline_server.py)
+2. **pipeline_server.py 분리 리팩토링** — 1,140줄 → routes.py + video_renderer.py + tts_engine.py
+3. **.env 로딩 config.py 통합** — 5개 파일 중복 제거
+
+### 오늘 완료된 것 요약
+- SORI: 오버나이트 스윙 시스템 전체 구축 (핀업 테마 → 2-bucket 스크리너 → AI 분석 → 텔레그램)
+- SORI: Opus 보고서 P0~P2 전수 수정 (Token Bucket, executor, FTS5, 백테스트, 체결강도 실데이터)
+- YouTube: Opus 보고서 P0~P1 수정 (Path Traversal 차단, OAuth 보호, 자막 경계, TTS 검증)
+- 텔레그램 명령어: /report (백테스트 성적표), /token (Groq 사용량)
+
+---
+
 ## 2026-04-16 — Opus 중간점검 보고서
 
 > **핵심 진단: "실시간성 확보가 전부인 시스템"**
