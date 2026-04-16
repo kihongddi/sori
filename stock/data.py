@@ -27,19 +27,15 @@ except ImportError:
 
 @lru_cache(maxsize=1)
 def _load_ticker_map() -> dict:
-    """KOSPI + KOSDAQ 전 종목 이름→코드 매핑 (프로세스 기동 시 1회 캐시)"""
+    """KOSPI + KOSDAQ 전 종목 이름→코드 매핑 (프로세스 기동 시 1회 캐시)
+    FinanceDataReader로 한 번에 로드 (pykrx 개별 조회는 너무 느림)
+    """
     try:
-        if _PYKRX:
-            kospi  = krx.get_market_ticker_list(market="KOSPI")
-            kosdaq = krx.get_market_ticker_list(market="KOSDAQ")
-            all_tickers = kospi + kosdaq
-            return {krx.get_market_ticker_name(t): t for t in all_tickers}
-        else:
-            import FinanceDataReader as fdr
-            kospi  = fdr.StockListing("KOSPI")[["Code", "Name"]]
-            kosdaq = fdr.StockListing("KOSDAQ")[["Code", "Name"]]
-            df = pd.concat([kospi, kosdaq], ignore_index=True)
-            return dict(zip(df["Name"], df["Code"]))
+        import FinanceDataReader as fdr
+        kospi  = fdr.StockListing("KOSPI")[["Code", "Name"]]
+        kosdaq = fdr.StockListing("KOSDAQ")[["Code", "Name"]]
+        df = pd.concat([kospi, kosdaq], ignore_index=True)
+        return dict(zip(df["Name"], df["Code"]))
     except Exception as e:
         logger.error("종목 리스트 로드 실패: %s", e)
         return {}
@@ -54,9 +50,9 @@ def name_to_code(name: str) -> str | None:
     # 완전 일치
     if name in ticker_map:
         return ticker_map[name]
-    # 부분 일치
+    # 부분 일치 (앞에서부터 매칭되는 첫 번째)
     for n, c in ticker_map.items():
-        if name in n or n in name:
+        if name in n:
             return c
     return None
 
