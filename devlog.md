@@ -164,6 +164,45 @@ SORI와 YouTube Pipeline이 Groq 100k 토큰을 공유. **Priority Queue** 개�
 
 ---
 
+## 2026-04-16 (6차)
+
+### Opus 보고서 P0~P2 전수 수정
+
+**Token Bucket + Auto-Fallback (summarizer.py)**
+- 일일 90k 토큰 한도 추적 (Groq 응답의 usage.total_tokens 기반)
+- 70% 소진 시 경고 로그, 한도 초과 시 자동 Gemini 전환
+- get_token_usage() 외부 조회 + /token 텔레그램 명령어
+
+**블로킹 호출 → executor 전환**
+- bot.py: search_news() SQLite 동기 호출 → run_in_executor()
+- scheduler.py: send_message, summarize_catchup, get_rss_news 등 모든 블로킹 호출 executor 처리
+- _run_sync() 헬퍼 통일
+
+**catch-up 개선 (channel_reader.py)**
+- limit 500 → 2000 (하루 분량 충분)
+- offset_date=last_seen 직접 전달 (시간 이후 메시지만 가져옴)
+- reverse=True (시간순 보장, 기존 break 조건 제거)
+
+**news_db FTS5 전문 검색 도입**
+- news_fts 가상 테이블 (unicode61 토크나이저) — LIKE 대비 10~100배 빠름
+- save_news() → news + news_fts 동시 저장
+- search_news() → FTS5 MATCH 우선, 결과 없으면 LIKE 폴백
+- get_today_news(), get_news_count(), rebuild_fts() 추가
+
+**간이 백테스트 T+1 검증 (stock/backtest.py 신규)**
+- recommendations 테이블: 추천 기록 + T+1 시가/고가/종가/수익률
+- 15:00 추천 시 record_recommendation() 자동 기록
+- 16:00 evaluate_yesterday() → T+1 결과 자동 평가
+- /report 텔레그램 명령어 — 최근 N일 승률/평균수익률 성적표
+
+**체결강도 실데이터 (screener.py)**
+- OHLCV 근사값 → 네이버 호가 API (m.stock.naver.com/api/stock/{code}/askingPrice)
+- 매수잔량 / (매수+매도잔량) × 100 = 실제 매수비율
+- 상한가(매도잔량 0) = 100%, 균형 = 50%, 매도세 = 0%
+- OHLCV 근사는 폴백으로 유지
+
+---
+
 ## 2026-04-16 (5차)
 
 ### 시스템 전환 — 오버나이트 스윙 종목 추천 자동화
