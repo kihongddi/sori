@@ -121,6 +121,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             for chunk in chunks:
                 await _run_sync(send_message, chunk)
 
+        # 추천 기록 → 백테스트용
+        from stock.backtest import record_recommendation
+        for stock in main_stocks + sanghan_stocks:
+            await _run_sync(record_recommendation, stock)
+
         # 메인 추천
         if main_stocks:
             await _run_sync(send_message, f"━━━━━━━━━━━━━━━━━━━━\n📈 <b>메인 추천 — 테마 2차 수혜주</b>\n(테마는 뜨겁지만 아직 덜 오른 종목)")
@@ -157,13 +162,28 @@ def _get_today_str() -> str:
     return datetime.now(tz=_KST).strftime("%Y-%m-%d (%a)")
 
 
+async def job_backtest_evaluate(context: ContextTypes.DEFAULT_TYPE):
+    """매일 16:00 — 어제 추천 종목 T+1 결과 평가 + 성적표 전송."""
+    from stock.backtest import evaluate_yesterday, get_report
+
+    results = await _run_sync(evaluate_yesterday)
+    if not results:
+        return  # 어제 추천 없거나 이미 평가됨
+
+    report = await _run_sync(get_report, 7)
+    if report:
+        await _run_sync(send_message, report)
+
+
 def setup_jobs(application):
     job_queue = application.job_queue
 
     job_queue.run_daily(job_overnight_summary,    time=time(7, 0,  tzinfo=_KST), name="새벽속보요약")
     job_queue.run_daily(job_rss_check,            time=time(7, 0,  tzinfo=_KST), name="RSS체크")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0, tzinfo=_KST), name="오버나이트추천")
+    job_queue.run_daily(job_backtest_evaluate,    time=time(16, 0, tzinfo=_KST), name="백테스트평가")
 
     print("✅ 자동 스케줄 등록 완료!")
     print("   - 07:00 새벽 속보 요약 + RSS 브리핑")
     print("   - 15:00 오버나이트 스윙 종목 추천")
+    print("   - 16:00 전일 추천 T+1 백테스트 평가")

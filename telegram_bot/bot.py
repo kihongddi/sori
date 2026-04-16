@@ -84,6 +84,28 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _run_analysis(update, query)
 
 
+async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/report — 백테스트 성적표 조회."""
+    import asyncio
+    from stock.backtest import get_report
+    loop = asyncio.get_event_loop()
+    days = int(context.args[0]) if context.args and context.args[0].isdigit() else 7
+    report = await loop.run_in_executor(None, get_report, days)
+    await update.message.reply_text(report, parse_mode="HTML")
+
+
+async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/token — Groq 토큰 사용량 조회."""
+    from news.summarizer import get_token_usage
+    usage = get_token_usage()
+    await update.message.reply_text(
+        f"🔑 <b>Groq 토큰 현황</b>\n"
+        f"사용: {usage['used']:,} / {usage['limit']:,}\n"
+        f"잔여: {usage['remaining']:,} ({100-usage['pct']:.0f}%)",
+        parse_mode="HTML"
+    )
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -127,6 +149,8 @@ def run_bot():
         app.add_handler(CommandHandler("start", start_command))
         app.add_handler(CommandHandler("ping", ping_command))
         app.add_handler(CommandHandler("analyze", analyze_command))
+        app.add_handler(CommandHandler("report", report_command))
+        app.add_handler(CommandHandler("token", token_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
