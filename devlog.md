@@ -60,6 +60,30 @@
 
 ---
 
+## 2026-04-16 (4차)
+
+### 펀더멘탈/투자자 동향 — 네이버 모바일 API로 전환
+
+**문제**
+- `get_fundamental()`이 pykrx 의존 → Windows 로컬에서 numpy 충돌로 빈 dict 반환
+- 분석 리포트에 "PER/PBR 데이터 확인 불가" 문구 출력
+
+**해결 — 네이버 모바일 API 우선 적용**
+- `m.stock.naver.com/api/stock/{code}/integration` 엔드포인트 발견
+  - PER, PBR, EPS, 배당수익률, 시가총액, 외국인지분율, 52주 고/저가 제공
+  - `dealTrendInfos` 배열: 외국인/기관/개인 일별 순매수 수량 제공
+- `_get_naver_integration()` 공통 헬퍼 추가 (1회 호출로 펀더멘탈+투자자 동향 동시 획득)
+- `get_fundamental()`: 네이버 우선 → pykrx fallback
+- `get_investor_trading()`: 네이버 dealTrendInfos 우선 → pykrx fallback
+- `parse_num()`: 배/원/% 단위 자동 제거, 숫자만 추출
+- Windows/Railway 양쪽 정상 동작 확인 (pykrx 없어도 됨)
+
+**테스트 결과 (삼성전자 005930)**
+- PER 33.14 / PBR 3.40 / EPS 6,564 / 배당 0.77% / 시총 12,715,656억원 ✅
+- 외국인 +276,291 / 기관 +2,395,595 / 개인 -12,110,672 ✅
+
+---
+
 ## 2026-04-16 (2차)
 
 ### Phase 1 기술 지표 엔진 완성
