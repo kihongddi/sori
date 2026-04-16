@@ -40,38 +40,38 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🟢 소리가 잘 듣고 있어요! 정상 작동 중입니다.")
 
 
-async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /analyze [종목명or코드] 또는 그냥 종목명/코드 입력 시 실행.
-    예: /analyze 삼성전자  /  005930  /  삼성전자
-    """
-    # /분석 뒤 인자 or 메시지 전체
-    if context.args:
-        query = " ".join(context.args).strip()
-    else:
-        query = update.message.text.strip()
-
+async def _run_analysis(update: Update, query: str):
+    """종목 분석 공통 로직 — analyze_command와 handle_message 둘 다 여기로."""
     if not query:
         await update.message.reply_text("종목명 또는 종목코드를 입력해주세요.\n예: 삼성전자 / 005930")
         return
 
-    # 분석 시작 알림
     msg = await update.message.reply_text(f"⏳ <b>{query}</b> 분석 중...", parse_mode="HTML")
 
     try:
         from stock.analyzer import analyze_stock
         from news.news_db import search_news
 
-        # RAG: 관련 뉴스 검색
         news_snippets = search_news(query, limit=5)
-
-        # 종목 분석 실행
         result = await analyze_stock(query, news_snippets)
-
         await msg.edit_text(result, parse_mode="HTML")
 
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         await msg.edit_text(f"❌ 분석 중 오류 발생: {e}")
+
+
+async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /analyze [종목명or코드]
+    예: /analyze 삼성전자  /  /analyze 005930
+    """
+    query = " ".join(context.args).strip() if context.args else ""
+    if not query:
+        await update.message.reply_text("종목명 또는 종목코드를 입력해주세요.\n예: /analyze 삼성전자")
+        return
+    await _run_analysis(update, query)
 
 
 # ─────────────────────────────────────────
@@ -80,37 +80,19 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    일반 텍스트 메시지 처리.
-    - 6자리 숫자 → 종목코드로 바로 분석
-    - "삼성전자", "삼성전자 분석", "005930 분석해줘" → 종목 분석
-    - 그 외 → 안내 메시지
+    일반 텍스트 메시지 → 전부 종목 분석으로 처리.
+    "삼성전자 분석해줘" → "삼성전자" 추출 후 분석
     """
     text = update.message.text.strip()
     user_name = update.effective_user.first_name
     print(f"📩 '{user_name}'님: {text}")
 
-    # 종목코드(6자리) 또는 "분석" 키워드 포함 시 분석 실행
-    is_stock_code = bool(_STOCK_CODE_RE.match(text))
-    has_analyze_keyword = any(kw in text for kw in ["분석", "봐줘", "어때", "매수", "매도"])
+    # "분석해줘", "봐줘" 등 불필요한 말 제거 → 순수 종목명/코드만 추출
+    query = re.sub(r"(분석|봐줘|해줘|어때|알려줘|매수|매도)", "", text).strip()
+    if not query:
+        query = text
 
-    if is_stock_code or has_analyze_keyword:
-        # "삼성전자 분석해줘" → "삼성전자" 추출
-        query = re.sub(r"(분석|봐줘|해줘|어때|매수|매도|알려줘)", "", text).strip()
-        if not query:
-            query = text
-
-        context.args = None
-        update.message.text = query
-        await analyze_command(update, context)
-    else:
-        await update.message.reply_text(
-            "종목명이나 종목코드를 보내주세요!\n"
-            "예시:\n"
-            "• <code>005930</code>\n"
-            "• <code>삼성전자</code>\n"
-            "• <code>삼성전자 분석해줘</code>",
-            parse_mode="HTML"
-        )
+    await _run_analysis(update, query)
 
 
 # ─────────────────────────────────────────
