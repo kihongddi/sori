@@ -62,6 +62,9 @@
 
 ## 2026-04-16 — Opus 중간점검 보고서
 
+> **핵심 진단: "실시간성 확보가 전부인 시스템"**
+> 주식 도우미는 정보의 선점이 생명인데, 지금 구조는 '동맥경화' 위험이 크다.
+
 ### 1. 유사 프로그램 대비 장단점
 
 | 항목 | SORI | 유사 프로그램 (TradingAgents, QuantConnect, zipline, 증권사 HTS 알림봇) |
@@ -80,24 +83,29 @@
 
 ### 2. 코드 컨디션 점검
 
-**🔴 심각 (반드시 수정)**
+**🔴 P0 — AsyncIO '동맥경화' (이벤트 루프 통합)**
 
-- **이벤트 루프 충돌** (`main.py` + `bot.py` + `channel_reader.py`)
-  - channel_reader(Telethon)와 telegram-bot이 각자 별도 이벤트 루프를 생성
-  - 둘이 `sender.py`의 aiohttp 세션을 공유하는데, aiohttp.ClientSession은 스레드 안전하지 않음
-  - 실운용 시 간헐적 HTTP 커넥션 깨짐, 세션 메모리 누수 가능
-  - 수정: 하나의 이벤트 루프에서 통합, 또는 aiohttp 세션에 asyncio.Lock() 추가
+AsyncIO의 핵심은 '양보'다. Telethon과 telegram-bot이 루프를 각자 돌리는 건 서로 CPU를 점유하려고 싸우는 꼴.
 
-- **async 함수 안에서 동기 블로킹 호출** (`bot.py:52`, `scheduler.py:29-31`)
-  - `search_news()`가 SQLite 동기 쿼리하는 동안 텔레그램 봇 전체가 멈춤
-  - scheduler에서 `summarize_catchup()` (AI API), `send_message()` 연속 블로킹 3개
-  - 수정: 전부 `await loop.run_in_executor()` 로 감싸야 함
+- `main.py` → `channel_reader.py`: Telethon이 자기 이벤트 루프 생성
+- `bot.py`: telegram-bot이 또 다른 이벤트 루프 생성
+- 둘이 `sender.py`의 aiohttp 세션을 공유하는데, aiohttp.ClientSession은 스레드 안전하지 않음
+- 수정: `asyncio.gather()`나 `create_task()`를 활용해 **하나의 루프에서 관리**
+- aiohttp 세션 공유 시 발생하는 Lock 이슈는 운영 중 Connection Error → **알림이 씹히는 원인**
+
+**🔴 P0 — Blocking Call은 독 (Executor 활용)**
+
+`search_news()` 같은 DB 쿼리나 AI API 호출이 `await` 없이 돌아가는 건, 프로그램 전체를 '일시정지' 시키는 것과 같다.
+
+- `bot.py:52` — `search_news()` SQLite 동기 호출이 봇 전체를 멈춤
+- `scheduler.py:29-31` — `summarize_catchup()` (AI API) + `send_message()` 연속 블로킹 3개
+- 수정: `loop.run_in_executor(None, ...)`를 사용해 무거운 작업은 별도 스레드로 던질 것
+- **메인 루프는 항상 '알림'과 '수집'을 위해 깨어 있어야 한다**
 
 **🟡 중요 (순차 수정)**
 
 - **catch-up 한계** (`channel_reader.py`): 채널당 500개 메시지 제한 → 하루 600개면 100개 유실. limit 증가 + `offset_date=last_seen` 직접 전달 필요
 - **news_db 검색 비효율** (`news_db.py`): 세 컬럼에 `LIKE '%keyword%'` → 인덱스 못 탐. 뉴스 1만건 넘으면 느려짐. SQLite FTS5 도입 필요
-- **Groq 토큰 추적 없음** (`summarizer.py`): 일일 100k 토큰 제한인데 사용량 카운터 없음. 7종목 분석 시 ~17,500토큰, 하루 몇 번이면 소진
 
 **🟢 경미**
 
@@ -122,20 +130,37 @@
 
 | 우선순위 | 작업 | 이유 |
 |---------|------|------|
-| 1 | 이벤트 루프 통합 | 현재 구조는 운용 중 세션 깨질 수 있음 |
-| 2 | 블로킹 호출 전부 executor 감싸기 | 봇 먹통 방지 |
-| 3 | catch-up limit 증가 + offset_date 적용 | 뉴스 유실 방지 |
-| 4 | Groq 토큰 카운터 | 한도 초과 시 경고 |
+| 1 | 이벤트 루프 통합 (gather/create_task) | 두 루프가 CPU 점유 싸움 → 알림 씹힘 |
+| 2 | 모든 동기 블로킹 → executor 감싸기 | 봇 전체 일시정지 방지 |
+| 3 | catch-up limit 증가 + offset_date | 뉴스 유실 방지 |
+| 4 | Groq Token Bucket + Auto-Fallback | 토큰 소진 시 자동 Gemini 전환 |
 | 5 | news_db FTS5 | 뉴스 쌓이면 검색 느려짐 |
-| 6 | 간단 백테스트 | "어제 추천했으면 수익 났을까?" 검증 |
+| 6 | 간이 백테스트 (T+1 검증) | "추천 시점 대비 T+1 종가" 쿼리 한 줄이 최고의 유닛 테스트 |
 | 7 | 체결강도 실데이터 | OHLCV 근사보다 정확한 소스 확보 |
 
-### 5. 추가 보고
+### 5. 전략의 객관화 — 간이 백테스트
+
+> "내가 보기에 수익 날 것 같다"는 건 개발자의 감일 뿐이다.
+
+SQLite에 쌓인 과거 뉴스 데이터와 주가 데이터를 조인해서, **"추천 시점 대비 T+1 종가"**를 뽑아내는 쿼리 하나만 짜두면 그게 가장 확실한 유닛 테스트가 된다. 추천 기록 테이블을 만들고 매일 다음날 결과를 자동 기록하는 구조가 필요.
+
+### 6. Groq 토큰 관리 — "한정된 자원의 스케줄링"
+
+SORI와 YouTube Pipeline이 Groq 100k 토큰을 공유. **Priority Queue** 개념으로 접근:
+
+| 우선순위 | 작업 | 할당 전략 |
+|---------|------|----------|
+| High | SORI 실시간 분석 | 장 중(09:00~15:30) 토큰의 70% 우선 배정 |
+| Medium | YouTube 스크립트 생성 | SORI 비활성 시간(오전/밤)에 배치 처리 |
+| Low | YouTube 태그/설명 생성 | 토큰 부족 시 Ollama 로컬 모델 또는 Gemini Fallback |
+
+**구현 방향:** 공통 모듈에 Token Bucket 로직을 만들어 API 요청 전에 "오늘 남은 토큰이 있는가?" 체크 → 부족하면 즉시 Gemini API로 Auto-Fallback.
+
+### 7. 추가 보고
 
 - Gemini fallback 사실상 사망 (CLAUDE.md에 "limit:0 미해결"). Groq 죽으면 AI 분석 전체 불가. 대안 AI 추가하거나 Gemini 이슈 해결 필수.
 - DART 공시 비활성화 상태. 공시 데이터는 테마주 매매에 도움 가능 (감사보고서 지연, 대규모 계약 등).
 - Railway 트라이얼 ~24일 후 만료. Oracle Cloud Free Tier나 fly.io 무료 플랜 검토 필요.
-- SORI와 YouTube Pipeline이 Groq API 키를 공유하고 있음. 일일 100k 토큰 한도를 둘이 나눠쓰는 상황 — 토큰 할당 전략 필요.
 
 ---
 
