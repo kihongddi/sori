@@ -1,15 +1,8 @@
 # stock/indicators.py
-# Phase 1 기술적 지표 엔진
+# Phase 1+2 기술적 지표 엔진
 #
-# 포함 지표:
-#   - MA 배열도 (MA5/20/60/120 정배열 스코어 0~4)
-#   - 골든크로스 / 데드크로스 감지
-#   - RSI(14) — 과매도/과매수
-#   - 볼린저밴드 — %B, 밴드폭(스퀴즈 감지)
-#   - ATR(14) — 손절폭 계산
-#   - Volume Ratio — 수급 확인
-#   - 켈리 공식 — 포지션 사이징
-#   - 복합 신호 스코어 — 매수/매도/관망 종합 판단
+# Phase 1: MA 배열도, 골든/데드크로스, RSI, 볼린저밴드, ATR, Volume Ratio, 켈리, 복합 스코어
+# Phase 2: MACD, 투자자 수급 신호, 팩터 스코어링 (모멘텀/퀄리티/밸류/저변동성)
 
 import pandas as pd
 import numpy as np
@@ -248,56 +241,296 @@ def calc_kelly(win_rate: float, avg_profit_pct: float, avg_loss_pct: float) -> d
 
 
 # ─────────────────────────────────────────
-# 복합 신호 스코어 — Phase 1 핵심
+# Phase 2 — MACD
 # ─────────────────────────────────────────
 
-def calc_composite_signal(rsi, ma_align, cross, bb, volume) -> dict:
+def calc_macd(df: pd.DataFrame, fast: int = 12, slow: int = 26, signal: int = 9) -> dict:
     """
-    추세 + 모멘텀 + 수급 3요소가 동시 일치할 때만 강한 신호.
+    MACD = EMA12 - EMA26
+    시그널선 = MACD의 EMA9
+    히스토그램 = MACD - 시그널선
 
-    스코어링:
-      추세  (MA 배열도):   -2 ~ +2
-      모멘텀(RSI):        -1 ~ +1
-      볼린저밴드:         -1 ~ +1
-      거래량(수급):       -1 ~ +1
-      골든/데드크로스:    -1 ~ +1 (보너스)
+    매수: 히스토그램 양전환 (음→양)
+    매도: 히스토그램 음전환 (양→음)
+    """
+    if len(df) < slow + signal:
+        return {}
+    close   = df["Close"]
+    ema_f   = close.ewm(span=fast,   adjust=False).mean()
+    ema_s   = close.ewm(span=slow,   adjust=False).mean()
+    macd    = ema_f - ema_s
+    sig     = macd.ewm(span=signal,  adjust=False).mean()
+    hist    = macd - sig
+
+    curr_hist = float(hist.iloc[-1])
+    prev_hist = float(hist.iloc[-2])
+    curr_macd = float(macd.iloc[-1])
+    curr_sig  = float(sig.iloc[-1])
+
+    # 히스토그램 전환 감지
+    if prev_hist < 0 <= curr_hist:
+        cross_type, cross_signal = "골든크로스 (히스토그램 양전환)", 1
+    elif prev_hist > 0 >= curr_hist:
+        cross_type, cross_signal = "데드크로스 (히스토그램 음전환)", -1
+    else:
+        cross_type, cross_signal = None, 0
+
+    # 추세 방향
+    if curr_macd > curr_sig and curr_hist > 0:
+        trend, trend_signal = "상승 추세", 1
+    elif curr_macd < curr_sig and curr_hist < 0:
+        trend, trend_signal = "하락 추세", -1
+    else:
+        trend, trend_signal = "전환 중", 0
+
+    return {
+        "macd":       round(curr_macd, 2),
+        "signal":     round(curr_sig, 2),
+        "histogram":  round(curr_hist, 2),
+        "cross":      cross_type,
+        "cross_signal": cross_signal,
+        "trend":      trend,
+        "trend_signal": trend_signal,
+        "signal_val": max(cross_signal, trend_signal) if cross_signal != 0 else trend_signal,
+    }
+
+
+# ─────────────────────────────────────────
+# Phase 2 — 투자자 수급 신호 수치화
+# ─────────────────────────────────────────
+
+def calc_investor_signal(investor: dict) -> dict:
+    """
+    외국인/기관/개인 순매수 금액 → 수급 신호 스코어.
+    investor: get_investor_trading() 반환값
+    """
+    if not investor:
+        return {"score": 0, "label": "수급 데이터 없음", "signal": 0}
+
+    score = 0
+    details = []
+
+    def parse_amount(val_str: str) -> int:
+        """'+1,234,567' → 1234567"""
+        try:
+            return int(str(val_str).replace(",", "").replace("+", ""))
+        except Exception:
+            return 0
+
+    foreign = parse_amount(investor.get("외국인", "0"))
+    inst    = parse_amount(investor.get("기관",   "0"))
+    indiv   = parse_amount(investor.get("개인",   "0"))
+
+    # 외국인 순매수
+    if foreign > 0:
+        score += 2 if foreign > 5_000_000_000 else 1   # 50억 이상이면 강력
+        details.append(f"외국인 순매수 {foreign//100_000_000:,}억")
+    elif foreign < 0:
+        score -= 1
+        details.append(f"외국인 순매도")
+
+    # 기관 순매수
+    if inst > 0:
+        score += 2 if inst > 3_000_000_000 else 1       # 30억 이상이면 강력
+        details.append(f"기관 순매수 {inst//100_000_000:,}억")
+    elif inst < 0:
+        score -= 1
+        details.append(f"기관 순매도")
+
+    # 외국인+기관 동반 매수 보너스
+    if foreign > 0 and inst > 0:
+        score += 1
+        details.append("외국인+기관 동반 매수 ★")
+
+    # 개인 과매수 경고 (개인만 사고 기관/외국인 매도)
+    if indiv > 0 and foreign < 0 and inst < 0:
+        score -= 1
+        details.append("⚠️ 개인만 매수 (세력 이탈 가능성)")
+
+    label_map = {
+        (4, 99):  "수급 최강 ★★★",
+        (2, 3):   "수급 양호 ★★",
+        (1, 1):   "수급 보통 ★",
+        (-99, 0): "수급 약세",
+    }
+    label = "수급 보통"
+    for (lo, hi), lbl in label_map.items():
+        if lo <= score <= hi:
+            label = lbl
+            break
+
+    signal = 1 if score >= 2 else (-1 if score <= -1 else 0)
+    return {
+        "score":   score,
+        "label":   label,
+        "details": " | ".join(details) if details else "중립",
+        "signal":  signal,
+    }
+
+
+# ─────────────────────────────────────────
+# Phase 2 — 팩터 스코어링
+# ─────────────────────────────────────────
+
+def calc_factor_score(df: pd.DataFrame, fund: dict) -> dict:
+    """
+    팩터 스코어 (0~100점).
+    모멘텀 35% + 퀄리티 30% + 밸류 20% + 저변동성 15%
+
+    단일 종목 절대 스코어로 사용 (상대 랭킹 없이도 의미 있도록 설계)
+    """
+    scores = {}
+
+    # ── 모멘텀 (35%) ────────────────────────
+    # 3개월 수익률 기반
+    if len(df) >= 60:
+        ret_3m = (float(df["Close"].iloc[-1]) / float(df["Close"].iloc[-60]) - 1) * 100
+        # +15% 이상 → 100점, 0% → 50점, -15% 이하 → 0점
+        momentum_score = max(0, min(100, 50 + ret_3m * (50/15)))
+    else:
+        momentum_score = 50  # 데이터 부족 시 중립
+    scores["momentum"] = round(momentum_score, 1)
+
+    # ── 퀄리티 (30%) ────────────────────────
+    # ROE 대신 PER 역수(수익성) + PBR로 추정
+    per  = fund.get("per", 0) or 0
+    pbr  = fund.get("pbr", 0) or 0
+    div  = fund.get("div", 0) or 0
+    if per > 0:
+        # PER 10 이하 → 고득점, 30 이상 → 저득점
+        quality_score = max(0, min(100, 100 - (per - 10) * 3))
+        quality_score += min(20, div * 4)   # 배당률 보너스
+    else:
+        quality_score = 40
+    scores["quality"] = round(min(100, quality_score), 1)
+
+    # ── 밸류 (20%) ───────────────────────────
+    # PBR 낮을수록 저평가
+    if pbr > 0:
+        # PBR 0.5 이하 → 100점, 1.0 → 70점, 3.0 이상 → 0점
+        value_score = max(0, min(100, 100 - (pbr - 0.5) * 40))
+    else:
+        value_score = 40
+    scores["value"] = round(value_score, 1)
+
+    # ── 저변동성 (15%) ───────────────────────
+    if len(df) >= 60:
+        vol_60 = float(df["Close"].pct_change().rolling(60).std().iloc[-1]) * 100
+        # 변동성 1% 이하 → 100점, 3% 이상 → 0점
+        lowvol_score = max(0, min(100, 100 - (vol_60 - 1) * 50))
+    else:
+        lowvol_score = 50
+    scores["low_vol"] = round(lowvol_score, 1)
+
+    # ── 종합 팩터 스코어 ─────────────────────
+    weights = {"momentum": 0.35, "quality": 0.30, "value": 0.20, "low_vol": 0.15}
+    composite = sum(scores[k] * weights[k] for k in scores)
+
+    if composite >= 70:
+        label, signal = "우량 종목 ★★★", 1
+    elif composite >= 55:
+        label, signal = "양호 ★★", 1
+    elif composite >= 40:
+        label, signal = "보통 ★", 0
+    else:
+        label, signal = "주의 필요", -1
+
+    return {
+        "composite":  round(composite, 1),
+        "momentum":   scores["momentum"],
+        "quality":    scores["quality"],
+        "value":      scores["value"],
+        "low_vol":    scores["low_vol"],
+        "label":      label,
+        "signal":     signal,
+    }
+
+
+# ─────────────────────────────────────────
+# 복합 신호 스코어 — Phase 1+2
+# ─────────────────────────────────────────
+
+def calc_composite_signal(rsi, ma_align, cross, bb, volume,
+                           macd=None, investor_signal=None, factor=None) -> dict:
+    """
+    Phase 1+2 복합 신호 스코어.
+
+    Phase 1: 추세(MA배열도) + 모멘텀(RSI) + 볼린저 + 거래량 + 크로스
+    Phase 2: MACD + 투자자수급 + 팩터스코어
+
+    스코어:
+      MA 배열도:      -2 ~ +2
+      RSI:           -1 ~ +1
+      볼린저밴드:     -1 ~ +1
+      거래량:        -1 ~ +1
+      MA 크로스:     -1 ~ +1
+      MACD:          -2 ~ +2
+      투자자 수급:   -1 ~ +2
+      팩터 스코어:   -1 ~ +1
     """
     score = 0
+    breakdown = []
 
-    # 1. 추세 (MA 배열도) — 가중치 높음
+    # ── Phase 1 ──────────────────────────
     align_score = ma_align.get("score", 0) or 0
     align_max   = ma_align.get("max", 3) or 3
     if align_score == align_max:
-        score += 2
+        score += 2; breakdown.append("MA 완전정배열 +2")
     elif align_score >= align_max - 1:
-        score += 1
+        score += 1; breakdown.append("MA 정배열 +1")
     elif align_score <= 1:
-        score -= 2
+        score -= 2; breakdown.append("MA 역배열 -2")
 
-    # 2. 모멘텀 (RSI)
     if rsi is not None:
         if rsi < 30:
-            score += 1    # 과매도 → 매수 기회
+            score += 1; breakdown.append(f"RSI 과매도({rsi}) +1")
         elif rsi > 70:
-            score -= 1    # 과매수 → 주의
-        elif 40 <= rsi <= 60:
-            score += 0    # 중립
+            score -= 1; breakdown.append(f"RSI 과매수({rsi}) -1")
 
-    # 3. 볼린저밴드
-    score += bb.get("signal", 0)
+    bb_sig = bb.get("signal", 0)
+    score += bb_sig
+    if bb_sig: breakdown.append(f"볼린저 {bb.get('label','')} {'+' if bb_sig>0 else ''}{bb_sig}")
 
-    # 4. 거래량 수급
-    score += volume.get("signal", 0)
+    vol_sig = volume.get("signal", 0)
+    score += vol_sig
+    if vol_sig: breakdown.append(f"거래량 {volume.get('label','')} {'+' if vol_sig>0 else ''}{vol_sig}")
 
-    # 5. 크로스 (보너스/패널티)
-    score += cross.get("signal", 0)
+    cross_sig = cross.get("signal", 0)
+    score += cross_sig
+    if cross_sig: breakdown.append(f"크로스 {cross.get('type','')} {'+' if cross_sig>0 else ''}{cross_sig}")
+
+    # ── Phase 2 ──────────────────────────
+    if macd:
+        # MACD 크로스 강한 신호
+        mc_sig = macd.get("cross_signal", 0)
+        mt_sig = macd.get("trend_signal", 0)
+        macd_total = mc_sig * 2 + mt_sig  # 크로스 가중치 2배
+        macd_total = max(-2, min(2, macd_total))
+        score += macd_total
+        if macd_total: breakdown.append(f"MACD {macd.get('trend','')} {'+' if macd_total>0 else ''}{macd_total}")
+
+    if investor_signal:
+        inv_sig = investor_signal.get("signal", 0)
+        inv_score = investor_signal.get("score", 0)
+        bonus = min(2, max(-1, inv_score // 2))  # 최대 +2
+        score += bonus
+        if bonus: breakdown.append(f"수급 {investor_signal.get('label','')} {'+' if bonus>0 else ''}{bonus}")
+
+    if factor:
+        f_sig = factor.get("signal", 0)
+        score += f_sig
+        if f_sig: breakdown.append(f"팩터 {factor.get('label','')} {'+' if f_sig>0 else ''}{f_sig}")
 
     # 판정
-    if score >= 3:
+    if score >= 5:
+        action, confidence = "강한 매수", "높음"
+    elif score >= 3:
         action, confidence = "매수", "높음"
     elif score >= 1:
         action, confidence = "매수 검토", "중간"
-    elif score <= -3:
+    elif score <= -4:
+        action, confidence = "강한 매도", "높음"
+    elif score <= -2:
         action, confidence = "매도", "높음"
     elif score <= -1:
         action, confidence = "관망", "낮음"
@@ -308,6 +541,7 @@ def calc_composite_signal(rsi, ma_align, cross, bb, volume) -> dict:
         "score":      score,
         "action":     action,
         "confidence": confidence,
+        "breakdown":  " / ".join(breakdown) if breakdown else "신호 없음",
     }
 
 
@@ -315,26 +549,36 @@ def calc_composite_signal(rsi, ma_align, cross, bb, volume) -> dict:
 # 통합 호출
 # ─────────────────────────────────────────
 
-def get_all_indicators(df: pd.DataFrame) -> dict:
-    """모든 Phase 1 지표를 한 번에 계산해서 반환."""
-    ma       = calc_ma(df)
-    rsi      = calc_rsi(df)
-    ma_align = calc_ma_alignment(ma)
-    cross    = calc_cross(df)
-    bb       = calc_bollinger(df)
-    atr      = calc_atr(df)
-    volume   = calc_volume(df)
-    price    = calc_price_change(df)
-    composite = calc_composite_signal(rsi, ma_align, cross, bb, volume)
+def get_all_indicators(df: pd.DataFrame, fund: dict = None, investor: dict = None) -> dict:
+    """Phase 1+2 지표를 한 번에 계산해서 반환."""
+    fund     = fund or {}
+    investor = investor or {}
+
+    ma         = calc_ma(df)
+    rsi        = calc_rsi(df)
+    ma_align   = calc_ma_alignment(ma)
+    cross      = calc_cross(df)
+    bb         = calc_bollinger(df)
+    atr        = calc_atr(df)
+    volume     = calc_volume(df)
+    price      = calc_price_change(df)
+    macd       = calc_macd(df)
+    inv_signal = calc_investor_signal(investor)
+    factor     = calc_factor_score(df, fund)
+    composite  = calc_composite_signal(rsi, ma_align, cross, bb, volume,
+                                        macd, inv_signal, factor)
 
     return {
-        "price":     price,
-        "ma":        ma,
-        "ma_align":  ma_align,
-        "cross":     cross,
-        "rsi":       rsi,
-        "bollinger": bb,
-        "atr":       atr,
-        "volume":    volume,
-        "composite": composite,
+        "price":          price,
+        "ma":             ma,
+        "ma_align":       ma_align,
+        "cross":          cross,
+        "rsi":            rsi,
+        "bollinger":      bb,
+        "macd":           macd,
+        "atr":            atr,
+        "volume":         volume,
+        "investor_signal": inv_signal,
+        "factor":         factor,
+        "composite":      composite,
     }
