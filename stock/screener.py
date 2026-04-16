@@ -81,16 +81,24 @@ def enrich_stock(stock: dict) -> dict:
             cleaned = re.sub(r"[^\d.\-]", "", str(s).replace(",", ""))
             return float(cleaned) if cleaned else 0.0
 
-        # 거래대금 — "7,527,020만원" 형태
+        # 거래대금 파싱 — 단위: 백만 / 만원 / 조 / 억 / 원
+        import re as _re
         tv_raw = infos.get("accumulatedTradingValue", "0")
-        if "조" in tv_raw:
-            import re
-            jo  = re.search(r"([\d,]+)조", tv_raw)
-            man = re.search(r"([\d,]+)만", tv_raw)
-            tv  = int(jo.group(1).replace(",","")) * 1_000_000_000_000 if jo else 0
-            tv += int(man.group(1).replace(",","")) * 10_000 if man else 0
-        elif "만원" in tv_raw:
-            tv = int(strip_num(tv_raw.replace("만원","").replace(",","").strip()) * 10_000)
+        tv = 0
+        if "백만" in tv_raw:
+            # "14,458백만" → 14458 * 1,000,000
+            tv = int(strip_num(tv_raw.replace("백만","")) * 1_000_000)
+        elif "조" in tv_raw:
+            jo  = _re.search(r"([\d,]+)조", tv_raw)
+            eok = _re.search(r"([\d,]+)억", tv_raw)
+            man = _re.search(r"([\d,]+)만", tv_raw)
+            tv  = int(jo.group(1).replace(",",""))  * 1_000_000_000_000 if jo  else 0
+            tv += int(eok.group(1).replace(",","")) * 100_000_000        if eok else 0
+            tv += int(man.group(1).replace(",","")) * 10_000              if man else 0
+        elif "억" in tv_raw:
+            tv = int(strip_num(tv_raw.replace("억","")) * 100_000_000)
+        elif "만원" in tv_raw or "만" in tv_raw:
+            tv = int(strip_num(tv_raw.replace("만원","").replace("만","")) * 10_000)
         else:
             tv = int(strip_num(tv_raw))
 
