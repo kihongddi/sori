@@ -10,59 +10,55 @@ from stock.indicators import get_all_indicators
 logger = logging.getLogger("sori.stock.analyzer")
 
 
-def build_prompt(name: str, code: str, indicators: dict, fund: dict, investor: dict, realtime: dict, news: list[str]) -> str:
-    rsi   = indicators.get("rsi", "N/A")
-    ma    = indicators.get("ma", {})
-    vol   = indicators.get("volume", {})
-    price = indicators.get("price", {})
+def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, realtime: dict, news: list[str]) -> str:
+    price    = ind.get("price", {})
+    ma       = ind.get("ma", {})
+    ma_align = ind.get("ma_align", {})
+    cross    = ind.get("cross", {})
+    rsi      = ind.get("rsi", "N/A")
+    bb       = ind.get("bollinger", {})
+    atr      = ind.get("atr", {})
+    vol      = ind.get("volume", {})
+    comp     = ind.get("composite", {})
 
-    # 이동평균 정배열 판단
-    ma_signal = "N/A"
-    if ma.get(5) and ma.get(20) and ma.get(60):
-        if ma[5] > ma[20] > ma[60]:
-            ma_signal = "정배열 (단기 강세)"
-        elif ma[5] < ma[20] < ma[60]:
-            ma_signal = "역배열 (단기 약세)"
-        else:
-            ma_signal = "혼조"
-    elif ma.get(5) and ma.get(20):
-        ma_signal = "정배열" if ma[5] > ma[20] else "역배열"
-
-    # 실시간 vs 종가 현재가
     curr_price = realtime.get("price") or price.get("current", "N/A")
     change_pct = realtime.get("change_pct") or price.get("change_pct", "N/A")
+    inv_lines  = "\n".join(f"  - {k}: {v}원" for k, v in investor.items()) if investor else "  - 데이터 없음"
+    news_text  = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
 
-    # 투자자 동향
-    inv_lines = "\n".join(f"  - {k}: {v}원" for k, v in investor.items()) if investor else "  - 데이터 없음"
+    cross_str = f"{cross.get('type','없음')} ({cross.get('days_ago','-')}일 전)" if cross.get('type') else "없음"
+    bb_str    = f"%B={bb.get('pct_b','N/A')} | {bb.get('label','N/A')}" + (" 🔥스퀴즈" if bb.get("squeeze") else "")
 
-    # 뉴스 RAG
-    news_text = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
+    return f"""당신은 한국 주식 전문 애널리스트입니다. 아래 Phase 1 기술 지표를 분석해서 매수/매도/관망을 추천하세요.
 
-    return f"""당신은 한국 주식 전문 애널리스트입니다. 아래 데이터를 분석해서 매수/매도/관망을 추천하세요.
+## 종목: {name}
+- 현재가: {curr_price}원 ({change_pct}%)
+- 시가총액: {fund.get("market_cap_str","N/A")} | PER {fund.get("per","N/A")} | PBR {fund.get("pbr","N/A")}
 
-## 종목: {name} ({code})
-- 현재가: {curr_price}원  ({change_pct}%)
-- 시가총액: {fund.get("market_cap_str", "N/A")}
-- PER: {fund.get("per", "N/A")} | PBR: {fund.get("pbr", "N/A")} | 배당률: {fund.get("div", "N/A")}%
-
-## 기술적 지표 (최근 3개월)
-- RSI(14): {rsi} {"⚠️ 과매수" if isinstance(rsi, float) and rsi > 70 else "⚠️ 과매도" if isinstance(rsi, float) and rsi < 30 else ""}
-- 이동평균: MA5={ma.get(5,"N/A")} / MA20={ma.get(20,"N/A")} / MA60={ma.get(60,"N/A")} → {ma_signal}
-- 거래량: {vol.get("today","N/A"):,}주 (5일 평균 대비 {vol.get("ratio","N/A")}배 — {vol.get("signal","N/A")})
+## Phase 1 기술 지표
+- 📊 복합 신호: {comp.get("action","N/A")} (신뢰도 {comp.get("confidence","N/A")}, 스코어 {comp.get("score","N/A")})
+- 📈 MA 배열도: {ma_align.get("label","N/A")} ({ma_align.get("score","N/A")}/{ma_align.get("max","N/A")}점)
+  MA5={ma.get(5,"N/A")} / MA20={ma.get(20,"N/A")} / MA60={ma.get(60,"N/A")} / MA120={ma.get(120,"N/A")}
+- 🔀 크로스: {cross_str}
+- 💪 RSI(14): {rsi} {"→ 과매수 주의" if isinstance(rsi, float) and rsi > 70 else "→ 과매도 반등 구간" if isinstance(rsi, float) and rsi < 30 else ""}
+- 📉 볼린저밴드: {bb_str}
+- 📦 ATR(14): {atr.get("atr","N/A")}원 ({atr.get("atr_pct","N/A")}%) | 손절가 {atr.get("stop_normal","N/A")}원 (ATR×1.5)
+- 🔊 거래량: {vol.get("today","N/A"):,}주 (5일평균 대비 {vol.get("ratio5","N/A")}배 — {vol.get("label","N/A")})
 
 ## 최근 5일 투자자별 순매수
 {inv_lines}
 
-## 관련 뉴스 (RAG)
+## 관련 뉴스
 {news_text}
 
-## 답변 형식
+## 답변 형식 (간결하게)
 1. **판단**: 매수 / 매도 / 관망
 2. **신뢰도**: 높음 / 중간 / 낮음
-3. **핵심 근거**: 3줄 이내
-4. **주의사항**: 주요 리스크
+3. **근거**: 지표 중심으로 3줄 이내
+4. **손절가**: ATR 기반 {atr.get("stop_normal","N/A")}원 참고
+5. **리스크**: 한 줄
 
-※ 간결하게, 한국어로 답변하세요."""
+한국어로만 답변하세요."""
 
 
 async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
