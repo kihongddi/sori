@@ -60,6 +60,85 @@
 
 ---
 
+## 2026-04-16 — Opus 중간점검 보고서
+
+### 1. 유사 프로그램 대비 장단점
+
+| 항목 | SORI | 유사 프로그램 (TradingAgents, QuantConnect, zipline, 증권사 HTS 알림봇) |
+|------|------|------------|
+| 테마 연동 | ✅ 핀업 API로 실시간 테마 추적 — 국내 유일 수준 | ❌ 대부분 미지원 |
+| 뉴스 RAG | ✅ 텔레그램 채널 → DB → 종목 매칭 | △ 일부만 뉴스 연동 |
+| 매매 기법 | ✅ 오버나이트 스윙에 특화 (2-bucket, catch-up gap) | 대부분 장기/일반 전략 |
+| 배포 | ✅ Railway + 로컬 양쪽 작동 | 대부분 서버 전용 |
+| 백테스트 | ❌ 없음 | ✅ QuantConnect/zipline은 강력 |
+| 자동 매매 | ❌ 아직 추천만 | ✅ 증권사 API 연동 프로그램 다수 |
+| 데이터 소스 | △ 네이버+핀업 (무료 한계) | ✅ 유료 데이터피드 사용 |
+| 체결강도 | △ OHLCV 근사값 | ✅ HTS는 실시간 틱데이터 |
+
+**강점:** 국내 테마주 + 텔레그램 뉴스 조합은 기존 오픈소스에 없는 독자 영역. 핀업 테마 API + 2-bucket(2차 수혜주/상한가 분리) 구조는 어디에도 없음.
+**약점:** 백테스트 없이 실전 투입, 체결강도 근사값 한계, AI 토큰 제한(Groq 일일 100k).
+
+### 2. 코드 컨디션 점검
+
+**🔴 심각 (반드시 수정)**
+
+- **이벤트 루프 충돌** (`main.py` + `bot.py` + `channel_reader.py`)
+  - channel_reader(Telethon)와 telegram-bot이 각자 별도 이벤트 루프를 생성
+  - 둘이 `sender.py`의 aiohttp 세션을 공유하는데, aiohttp.ClientSession은 스레드 안전하지 않음
+  - 실운용 시 간헐적 HTTP 커넥션 깨짐, 세션 메모리 누수 가능
+  - 수정: 하나의 이벤트 루프에서 통합, 또는 aiohttp 세션에 asyncio.Lock() 추가
+
+- **async 함수 안에서 동기 블로킹 호출** (`bot.py:52`, `scheduler.py:29-31`)
+  - `search_news()`가 SQLite 동기 쿼리하는 동안 텔레그램 봇 전체가 멈춤
+  - scheduler에서 `summarize_catchup()` (AI API), `send_message()` 연속 블로킹 3개
+  - 수정: 전부 `await loop.run_in_executor()` 로 감싸야 함
+
+**🟡 중요 (순차 수정)**
+
+- **catch-up 한계** (`channel_reader.py`): 채널당 500개 메시지 제한 → 하루 600개면 100개 유실. limit 증가 + `offset_date=last_seen` 직접 전달 필요
+- **news_db 검색 비효율** (`news_db.py`): 세 컬럼에 `LIKE '%keyword%'` → 인덱스 못 탐. 뉴스 1만건 넘으면 느려짐. SQLite FTS5 도입 필요
+- **Groq 토큰 추적 없음** (`summarizer.py`): 일일 100k 토큰 제한인데 사용량 카운터 없음. 7종목 분석 시 ~17,500토큰, 하루 몇 번이면 소진
+
+**🟢 경미**
+
+- `_load_ticker_map()` lru_cache — 상장/폐지 반영 안 됨 (프로세스 재시작 시만 갱신)
+- 로깅 불일치: `bot.py`는 print(), 나머지는 logger 사용
+- `requirements.txt`에 plotly 있는데 코드에서 안 쓰임
+
+### 3. 전반적 진행 점검
+
+**잘 하고 있는 것:**
+- 아키텍처 방향 명확: 뉴스수집 → 테마분석 → 스크리닝 → AI분석 → 알림
+- 2-bucket 구조(메인/상한가 분리)는 실전 매매 관점에서 훌륭한 설계
+- 네이버 API 통합으로 pykrx 의존성을 줄인 것 좋음
+- devlog 습관 + `.env`/`.gitignore` 보안 기본기 잘 되어 있음
+
+**우려되는 점:**
+- 백테스트 없이 실전 매매 → 전략 검증이 "직접 해보면서" 방식
+- async/sync 경계 미정리 → 운용 중 간헐적 먹통 예상
+- AI 토큰 관리 없이 Groq 무한 호출 → 어느 날 갑자기 추천 불가
+
+### 4. 앞으로의 코딩 방향
+
+| 우선순위 | 작업 | 이유 |
+|---------|------|------|
+| 1 | 이벤트 루프 통합 | 현재 구조는 운용 중 세션 깨질 수 있음 |
+| 2 | 블로킹 호출 전부 executor 감싸기 | 봇 먹통 방지 |
+| 3 | catch-up limit 증가 + offset_date 적용 | 뉴스 유실 방지 |
+| 4 | Groq 토큰 카운터 | 한도 초과 시 경고 |
+| 5 | news_db FTS5 | 뉴스 쌓이면 검색 느려짐 |
+| 6 | 간단 백테스트 | "어제 추천했으면 수익 났을까?" 검증 |
+| 7 | 체결강도 실데이터 | OHLCV 근사보다 정확한 소스 확보 |
+
+### 5. 추가 보고
+
+- Gemini fallback 사실상 사망 (CLAUDE.md에 "limit:0 미해결"). Groq 죽으면 AI 분석 전체 불가. 대안 AI 추가하거나 Gemini 이슈 해결 필수.
+- DART 공시 비활성화 상태. 공시 데이터는 테마주 매매에 도움 가능 (감사보고서 지연, 대규모 계약 등).
+- Railway 트라이얼 ~24일 후 만료. Oracle Cloud Free Tier나 fly.io 무료 플랜 검토 필요.
+- SORI와 YouTube Pipeline이 Groq API 키를 공유하고 있음. 일일 100k 토큰 한도를 둘이 나눠쓰는 상황 — 토큰 할당 전략 필요.
+
+---
+
 ## 2026-04-16 (5차)
 
 ### 시스템 전환 — 오버나이트 스윙 종목 추천 자동화
