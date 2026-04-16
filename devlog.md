@@ -59,3 +59,39 @@
 - `run_nvidia_gpu.bat`에 `--xformers` 플래그 추가 (GPU 연산 효율 향상)
 
 ---
+
+## 2026-04-16
+
+### 소리봇 전면 리모델링 시작 — GitHub 레포 분석 & 기반 구조 구축
+
+**방향 전환**
+- 기존: 텔레그램 채널 뉴스를 사용자에게 전달하는 포워더
+- 신규: 사용자가 종목을 보내면 뉴스(RAG) + 기술적 지표 분석 → 매수/매도/관망 추천
+
+**채널 리더 일시 비활성화**
+- `main.py`에서 `run_channel_reader()` 주석 처리
+- 리모델링 완료 후 뉴스 DB 수집기로 역할 변경 예정
+
+**GitHub 레포 분석 및 적용**
+
+| 레포 | 적용 내용 |
+|------|---------|
+| [yfinance](https://github.com/ranaroussi/yfinance) | `pip install yfinance` 완료, `requirements.txt` 추가 — B파트 주가 데이터 소스 |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 멀티 에이전트 분석 구조 참고 → `stock/analyzer.py` 설계에 적용 |
+| [worldmonitor](https://github.com/koala73/worldmonitor) | 뉴스 피드 분류 구조 참고 → `news/news_db.py` 설계에 반영 |
+| [hermes-agent](https://github.com/NousResearch/hermes-agent) | FTS5 세션 메모리 구조 참고 → `news_db.py` SQLite 검색 설계 |
+
+**신규 생성 파일**
+- `stock/__init__.py` — 주식 분석 모듈 패키지
+- `stock/data.py` — yfinance OHLCV 수집, 한국 종목(.KS/.KQ) 지원
+- `stock/indicators.py` — RSI(14), 이동평균(5/20/60), 거래량 신호, 등락률
+- `stock/analyzer.py` — 기술적 지표 + 뉴스 RAG → AI 매수/매도 판단 프롬프트
+- `news/news_db.py` — SQLite 뉴스 저장소 + 키워드 검색 (FAISS 확장 예정)
+- `data/` — 뉴스 DB 저장 디렉토리 (news.db 자동 생성)
+
+**다음 작업**
+- 텔레그램 봇에 종목 분석 명령 핸들러 추가
+- 뉴스 수집 시 `news_db.save_news()` 연동
+- FAISS 벡터 검색 추가 (sentence-transformers)
+
+---

@@ -26,3 +26,10 @@ google-genai==1.70.0
 
 # 시간대 처리 (한국 KST)
 pytz==2026.1
+
+# 주가 데이터 수집 (B파트 — 차트 & 기술적 지표)
+yfinance>=1.2.2
+
+# 뉴스 벡터 DB (RAG — 뉴스 학습 & 종목 검색)
+faiss-cpu>=1.7.4
+sentence-transformers>=3.0.0
