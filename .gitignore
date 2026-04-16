@@ -15,6 +15,13 @@ __pycache__/
 *.pyo
 .Python
 
+# 런타임 데이터 (DB, 세션 상태)
+data/
+last_seen.json
+
+# Claude 내부 메모리
+.claude/
+
 # 기타
 *.pdf
 목차/
