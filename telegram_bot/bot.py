@@ -51,7 +51,17 @@ async def _run_analysis(update: Update, query: str):
 
         news_snippets = search_news(query, limit=5)
         result = await analyze_stock(query, news_snippets)
-        await msg.edit_text(result, parse_mode="HTML")
+
+        # Telegram editMessage 한도: 4096자 → 초과 시 분할 전송
+        if len(result) <= 4096:
+            await msg.edit_text(result, parse_mode="HTML")
+        else:
+            # 첫 파트는 edit, 나머지는 reply
+            await msg.edit_text(result[:4096], parse_mode="HTML")
+            remaining = result[4096:]
+            while remaining:
+                await update.message.reply_text(remaining[:4096], parse_mode="HTML")
+                remaining = remaining[4096:]
 
     except Exception as e:
         import traceback

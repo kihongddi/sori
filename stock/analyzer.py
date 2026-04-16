@@ -67,7 +67,8 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
 
 [거래량]
 - 오늘 거래량: {vol.get("today","N/A"):,}주
-- 5일 평균 대비: {vol.get("ratio5","N/A")}배 | 20일 평균 대비: {vol.get("ratio20","N/A")}배
+- 5일 평균 대비: {vol.get("ratio5","N/A")}배 (1.0=평균, 1.0 미만=평균 이하, 1.0 초과=평균 이상)
+- 20일 평균 대비: {vol.get("ratio20","N/A")}배 (1.0=평균, 1.0 미만=평균 이하, 1.0 초과=평균 이상)
 - 신호: {vol.get("label","N/A")}
 
 ## Phase 2 — 수급 & 팩터 원문
@@ -135,7 +136,7 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
         from news.summarizer import call_ai
         result = await loop.run_in_executor(
             None,
-            lambda: call_ai("너는 한국 주식 전문 애널리스트야. 한국어로 답변해.", prompt, max_tokens=600)
+            lambda: call_ai("너는 한국 주식 전문 애널리스트야. 한국어로 답변해.", prompt, max_tokens=2500)
         )
         if not result:
             return "❌ AI 분석 결과를 받지 못했어요."
