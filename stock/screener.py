@@ -85,8 +85,32 @@ def _strip_num(s: str) -> float:
     return float(cleaned) if cleaned else 0.0
 
 
-def _calc_execution_strength(row) -> float:
-    """체결강도 근사: (종가-저가)/(고가-저가)*100. 100=완전 매수세."""
+def _get_buy_ratio(code: str) -> float:
+    """
+    네이버 호가 API에서 매수비율 계산 (실데이터).
+    = 매수잔량 / (매수잔량 + 매도잔량) × 100
+    100% = 완전 매수세 (상한가), 0% = 완전 매도세, 50% = 균형.
+    """
+    try:
+        import requests
+        r = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/askingPrice",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=5,
+        )
+        if r.status_code != 200:
+            return 50.0
+        d = r.json()
+        sell = int(str(d.get("totalSell", "0")).replace(",", "") or 0)
+        buy  = int(str(d.get("totalBuy",  "0")).replace(",", "") or 0)
+        total = sell + buy
+        return round(buy / total * 100, 1) if total > 0 else 50.0
+    except Exception:
+        return 50.0
+
+
+def _calc_execution_strength_fallback(row) -> float:
+    """OHLCV 기반 체결강도 폴백: (종가-저가)/(고가-저가)*100."""
     try:
         h, l, c = float(row["High"]), float(row["Low"]), float(row["Close"])
         rng = h - l
@@ -125,12 +149,17 @@ def enrich_stock(stock: dict) -> dict:
         enriched.setdefault("volume", 0)
         enriched.setdefault("market_cap_raw", 0)
 
-    # ── OHLCV — 체결강도 + 거래량비율 ────────
+    # ── 체결강도 (네이버 호가 실데이터 우선, OHLCV 폴백) ──
+    enriched["execution_strength"] = _get_buy_ratio(code)
+
+    # ── OHLCV — 거래량비율 ────────────────────
     try:
         df = get_ohlcv(code, days=30)
         if not df.empty:
             latest = df.iloc[-1]
-            enriched["execution_strength"] = _calc_execution_strength(latest)
+            # 호가 API 실패 시 OHLCV 폴백
+            if enriched["execution_strength"] == 50.0:
+                enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
             avg20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
             today_vol = float(latest["Volume"]) if float(latest["Volume"]) > 0 else float(enriched.get("volume", 0))
             enriched["volume_ratio20"] = round(today_vol / avg20, 2) if avg20 > 0 else 0
