@@ -74,7 +74,7 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
     # 1. 종목코드 + 종목명 확인
     code, name = await loop.run_in_executor(None, lambda: resolve_code(query))
     if not code:
-        return f"❌ <b>'{query}'</b> 종목을 찾을 수 없어요.\n6자리 종목코드(예: 005930)로 다시 시도해보세요."
+        return f"❌ <b>'{query}'</b> 종목을 찾을 수 없어요.\n정확한 종목명으로 다시 입력해주세요. (예: 삼성전자, LG에너지솔루션)"
 
     # 2. 데이터 병렬 수집
     df, fund, investor, realtime = await asyncio.gather(
@@ -85,7 +85,7 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
     )
 
     if df.empty:
-        return f"❌ <b>{name}({code})</b> 주가 데이터를 가져올 수 없어요."
+        return f"❌ <b>{name}</b> 주가 데이터를 가져올 수 없어요."
 
     # 3. 기술적 지표 계산
     indicators = get_all_indicators(df)
@@ -102,7 +102,7 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
             return "❌ AI 분석 결과를 받지 못했어요."
 
         # 헤더 붙여서 반환
-        header = f"📊 <b>{name} ({code})</b>\n현재가 {realtime.get('price', indicators.get('price',{}).get('current','N/A'))}원  {realtime.get('change_pct', indicators.get('price',{}).get('change_pct',''))}%\n\n"
+        header = f"📊 <b>{name}</b>\n현재가 {realtime.get('price', indicators.get('price',{}).get('current','N/A'))}원  {realtime.get('change_pct', indicators.get('price',{}).get('change_pct',''))}%\n\n"
         return header + result
 
     except Exception as e:

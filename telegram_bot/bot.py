@@ -24,11 +24,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     await update.message.reply_text(
         "안녕하세요! 저는 소리(SORI)예요 🎵\n"
-        "종목명이나 코드를 보내면 매수/매도/관망을 분석해드려요!\n\n"
-        "사용 가능한 명령어:\n"
-        "/analyze [종목명or코드] - 종목 분석\n"
-        "/ping - 봇 상태 확인\n\n"
-        "예시: 삼성전자 / 005930 / 삼성전자 분석해줘"
+        "종목명을 보내면 매수/매도/관망을 분석해드려요!\n\n"
+        "예시: 삼성전자 / 삼성전자 분석해줘 / LG에너지솔루션 어때"
     )
 
 
