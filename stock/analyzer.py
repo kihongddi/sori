@@ -33,41 +33,75 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
     bb_str     = f"%B={bb.get('pct_b','N/A')} | {bb.get('label','N/A')}" + (" 🔥스퀴즈" if bb.get("squeeze") else "")
     macd_str   = f"히스토그램 {macd.get('histogram','N/A')} | {macd.get('trend','N/A')}" + (f" → {macd.get('cross','')}" if macd.get('cross') else "")
 
-    return f"""당신은 한국 주식 전문 애널리스트입니다. 아래 Phase 1+2 지표를 분석해서 매수/매도/관망을 추천하세요.
+    return f"""당신은 한국 주식 전문 애널리스트입니다. 아래 지표 데이터를 바탕으로 상세한 분석 리포트를 작성하세요.
+요약하지 말고, 각 지표가 왜 그 값이 나왔는지, 그것이 매매 판단에 어떤 의미인지 전부 서술하세요.
 
 ## 종목: {name}
 - 현재가: {curr_price}원 ({change_pct}%)
-- 시가총액: {fund.get("market_cap_str","N/A")} | PER {fund.get("per","N/A")} | PBR {fund.get("pbr","N/A")} | 배당 {fund.get("div","N/A")}%
+- 시가총액: {fund.get("market_cap_str","N/A")} | PER {fund.get("per","N/A")} | PBR {fund.get("pbr","N/A")} | 배당수익률 {fund.get("div","N/A")}%
 
-## 복합 신호 (Phase 1+2)
-- 📊 종합 판단: {comp.get("action","N/A")} | 신뢰도 {comp.get("confidence","N/A")} | 스코어 {comp.get("score","N/A")}점
-- 🔍 근거: {comp.get("breakdown","N/A")}
+## 복합 신호
+- 종합 판단: {comp.get("action","N/A")} | 신뢰도 {comp.get("confidence","N/A")} | 스코어 {comp.get("score","N/A")}점
+- 스코어 구성: {comp.get("breakdown","N/A")}
 
-## Phase 1 — 기술적 지표
-- MA 배열도: {ma_align.get("label","N/A")} ({ma_align.get("score","N/A")}/{ma_align.get("max","N/A")}점) | MA5={ma.get(5,"N/A")} / MA20={ma.get(20,"N/A")} / MA60={ma.get(60,"N/A")} / MA120={ma.get(120,"N/A")}
+## Phase 1 — 기술적 지표 원문
+[MA 이동평균]
+- MA5={ma.get(5,"N/A")}원 / MA20={ma.get(20,"N/A")}원 / MA60={ma.get(60,"N/A")}원 / MA120={ma.get(120,"N/A")}원
+- 배열도: {ma_align.get("label","N/A")} ({ma_align.get("score","N/A")}/{ma_align.get("max","N/A")}점)
 - MA 크로스: {cross_str}
-- RSI(14): {rsi} {"→ 과매수" if isinstance(rsi, float) and rsi > 70 else "→ 과매도 반등" if isinstance(rsi, float) and rsi < 30 else ""}
-- 볼린저밴드: {bb_str}
-- 거래량: {vol.get("today","N/A"):,}주 (5일평균 {vol.get("ratio5","N/A")}배 — {vol.get("label","N/A")})
-- ATR 손절가: {atr.get("stop_normal","N/A")}원 (ATR {atr.get("atr","N/A")}원×1.5)
 
-## Phase 2 — 수급 & 팩터
-- MACD: {macd_str}
-- 투자자 수급: {inv_sig.get("label","N/A")} | {inv_sig.get("details","N/A")}
-- 팩터 스코어: {factor.get("composite","N/A")}점 — {factor.get("label","N/A")}
-  (모멘텀 {factor.get("momentum","N/A")} / 퀄리티 {factor.get("quality","N/A")} / 밸류 {factor.get("value","N/A")} / 저변동성 {factor.get("low_vol","N/A")})
+[RSI]
+- RSI(14) = {rsi}
+- 해석 기준: 30 이하=과매도, 70 이상=과매수, 현재={"과매수 구간" if isinstance(rsi, float) and rsi > 70 else "과매도 구간" if isinstance(rsi, float) and rsi < 30 else "중립 구간"}
 
-## 관련 뉴스
+[볼린저밴드]
+- 상단={bb.get("upper","N/A")}원 / 중심={bb.get("middle","N/A")}원 / 하단={bb.get("lower","N/A")}원
+- %B={bb.get("pct_b","N/A")} (0=하단, 0.5=중심, 1=상단) | 밴드폭={bb.get("band_width","N/A")}%
+- 상태: {bb.get("label","N/A")} {"| 🔥 스퀴즈 — 변동성 폭발 직전" if bb.get("squeeze") else ""}
+
+[ATR — 변동성 기반 손절가]
+- ATR(14) = {atr.get("atr","N/A")}원 (현재가 대비 {atr.get("atr_pct","N/A")}%)
+- 타이트 손절 (ATR×1.0): {atr.get("stop_tight","N/A")}원
+- 표준 손절 (ATR×1.5): {atr.get("stop_normal","N/A")}원
+- 여유 손절 (ATR×2.0): {atr.get("stop_wide","N/A")}원
+
+[거래량]
+- 오늘 거래량: {vol.get("today","N/A"):,}주
+- 5일 평균 대비: {vol.get("ratio5","N/A")}배 | 20일 평균 대비: {vol.get("ratio20","N/A")}배
+- 신호: {vol.get("label","N/A")}
+
+## Phase 2 — 수급 & 팩터 원문
+[MACD(12/26/9)]
+- MACD선={macd.get("macd","N/A")} / 시그널선={macd.get("signal","N/A")} / 히스토그램={macd.get("histogram","N/A")}
+- 추세: {macd.get("trend","N/A")} | 크로스: {macd.get("cross","없음") or "없음"}
+
+[투자자별 수급 (최근 5일 순매수 합계)]
+- {inv_sig.get("details","데이터 없음")}
+- 수급 판정: {inv_sig.get("label","N/A")} (스코어 {inv_sig.get("score","N/A")}점)
+
+[팩터 스코어 (0~100점)]
+- 종합: {factor.get("composite","N/A")}점 — {factor.get("label","N/A")}
+- 모멘텀(3개월 수익률 기반, 35%): {factor.get("momentum","N/A")}점
+- 퀄리티(PER/배당 기반, 30%): {factor.get("quality","N/A")}점
+- 밸류(PBR 기반, 20%): {factor.get("value","N/A")}점
+- 저변동성(60일 표준편차 기반, 15%): {factor.get("low_vol","N/A")}점
+
+## 관련 뉴스 (RAG)
 {news_text}
 
-## 답변 형식
-1. **판단**: 매수 / 매도 / 관망
-2. **신뢰도**: 높음 / 중간 / 낮음
-3. **근거**: 핵심 지표 3가지 중심으로
-4. **손절가**: {atr.get("stop_normal","N/A")}원
-5. **리스크**: 한 줄
+## 분석 리포트 작성 지침
+위 데이터를 바탕으로 아래 항목을 전부 상세히 서술하세요. 절대 요약하지 마세요.
 
-한국어로만, 간결하게 답변하세요."""
+1. **종합 판단** (매수 / 매도 / 관망) + 신뢰도
+2. **추세 분석**: MA 배열도와 크로스가 현재 추세에 대해 말하는 것
+3. **모멘텀 분석**: RSI, MACD, 볼린저밴드 각각의 의미와 상호 관계
+4. **수급 분석**: 거래량 변화, 투자자별 순매수가 의미하는 것
+5. **밸류에이션**: PER, PBR, 팩터 스코어로 본 종목의 가치 판단
+6. **손절가 산정 근거**: ATR 기반 손절가를 왜 이 수준으로 잡는지 설명
+7. **진입 시나리오**: 어떤 조건이 추가로 충족되면 더 확신할 수 있는지
+8. **리스크 요인**: 이 판단이 틀릴 수 있는 시나리오
+
+한국어로 작성하세요."""
 
 
 async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
