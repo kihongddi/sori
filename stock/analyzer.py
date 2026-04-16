@@ -148,3 +148,167 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
     except Exception as e:
         logger.error("AI 분석 실패: %s", e)
         return "❌ 분석 중 오류가 발생했어요."
+
+
+def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news: list[str]) -> str:
+    """
+    오버나이트 스윙 전용 프롬프트.
+    관점: 오늘 종가에 사서 내일 아침(프장/본장)에 팔 수 있느냐.
+    PER/PBR 등 장기지표는 최하단 참고용으로만.
+    """
+    name       = stock.get("name", "")
+    code       = stock.get("stock_code", "")
+    theme      = stock.get("theme", "")
+    theme_diff = stock.get("theme_diff", 0)
+    stock_diff = stock.get("stock_diff", 0)
+    tv_str     = stock.get("trading_value_str", "N/A")
+    volume     = stock.get("volume", 0)
+    vr20       = stock.get("volume_ratio20", 0)
+    es         = stock.get("execution_strength", 50)
+    price      = stock.get("current_price") or stock.get("close_price", "N/A")
+    th_hours   = stock.get("trading_hours", {})
+
+    ma         = ind.get("ma", {})
+    ma_align   = ind.get("ma_align", {})
+    rsi        = ind.get("rsi", "N/A")
+    bb         = ind.get("bollinger", {})
+    macd       = ind.get("macd", {})
+    atr        = ind.get("atr", {})
+    vol        = ind.get("volume", {})
+    comp       = ind.get("composite", {})
+    inv_sig    = ind.get("investor_signal", {})
+
+    news_text = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
+
+    return f"""당신은 단기 스윙 트레이더 전문 애널리스트입니다.
+분석 관점: 오늘 종가에 매수 → 내일 프리마켓(08:00) 또는 본장(09:00) 시작 후 급등 시 매도.
+모든 분석을 이 단기 관점에서 서술하고, 절대 요약하지 마세요.
+
+## 종목: {name} ({code})
+- 소속 테마: {theme} (오늘 테마 등락률 {theme_diff:+.2f}%)
+- 오늘 종가: {price}원 (등락률 {stock_diff:+.2f}%)
+- 거래대금: {tv_str} | 거래량: {volume:,}주 (20일 평균 대비 {vr20}배)
+- 체결강도(근사): {es}점 (100 초과=매수세 우위, 50=중립, 50 미만=매도세)
+
+## 매매 가능 시간
+- 프리마켓(시간외 단일가): {th_hours.get('premarket_start','08:00')}~09:00
+- 정규장: 09:00~15:30
+- {th_hours.get('note', '')}
+
+## 복합 신호
+- 종합 판단: {comp.get('action','N/A')} | 신뢰도 {comp.get('confidence','N/A')} | 스코어 {comp.get('score','N/A')}점
+- 스코어 구성: {comp.get('breakdown','N/A')}
+
+## 단기 지표 원문
+
+[MA 이동평균 — 추세 방향]
+- MA5={ma.get(5,'N/A')}원 / MA20={ma.get(20,'N/A')}원 / MA60={ma.get(60,'N/A')}원
+- 배열도: {ma_align.get('label','N/A')} ({ma_align.get('score','N/A')}/{ma_align.get('max','N/A')}점)
+
+[RSI(14) — 단기 모멘텀]
+- RSI={rsi} | 70↑=과매수(단기 고점 주의), 30↓=과매도(반등 기대), 50~70=상승 모멘텀 진행 중
+
+[볼린저밴드 — 가격 위치]
+- 상단={bb.get('upper','N/A')}원 / 중심={bb.get('middle','N/A')}원 / 하단={bb.get('lower','N/A')}원
+- %B={bb.get('pct_b','N/A')} | 상태: {bb.get('label','N/A')} {"| 🔥 스퀴즈(변동성 폭발 직전)" if bb.get('squeeze') else ''}
+
+[MACD — 모멘텀 지속 여부]
+- 히스토그램={macd.get('histogram','N/A')} | 추세={macd.get('trend','N/A')}
+- 크로스: {macd.get('cross','없음') or '없음'}
+
+[ATR — 손절선 계산]
+- ATR(14)={atr.get('atr','N/A')}원 ({atr.get('atr_pct','N/A')}%)
+- -5% 손절가: {int(price * 0.95) if isinstance(price, (int,float)) else 'N/A'}원
+- ATR 타이트 손절(×1.0): {atr.get('stop_tight','N/A')}원
+- ATR 표준 손절(×1.5): {atr.get('stop_normal','N/A')}원
+
+[거래량 분석]
+- 오늘 거래량: {vol.get('today','N/A'):,}주
+- 5일 평균 대비: {vol.get('ratio5','N/A')}배 (1.0 미만=평균 이하, 1.0 초과=평균 이상)
+- 20일 평균 대비: {vol.get('ratio20','N/A')}배
+- 신호: {vol.get('label','N/A')}
+
+[투자자 수급 — 오늘 외국인/기관 방향]
+- {inv_sig.get('details','데이터 없음')}
+- 수급 판정: {inv_sig.get('label','N/A')} (스코어 {inv_sig.get('score','N/A')}점)
+
+## 관련 뉴스 (오늘 수집)
+{news_text}
+
+## 리포트 작성 지침
+아래 항목을 전부 상세히 서술하세요. 절대 요약하지 마세요.
+
+1. **오버나이트 진입 판단** (매수 적합 / 보류 / 위험) + 판단 근거
+2. **테마 모멘텀** — 이 테마가 내일도 이어질 가능성, 테마 내 선도/후행 종목 여부
+3. **단기 기술 분석** — RSI, MACD, 볼린저밴드가 말하는 단기(1~2일) 모멘텀
+4. **거래량/체결강도 해석** — 오늘 수급이 내일 갭상승을 뒷받침하는지
+5. **매매 전략**
+   - 진입가: 종가 기준 {price}원
+   - 목표가 1차 (+3%): {int(price * 1.03) if isinstance(price, (int,float)) else 'N/A'}원
+   - 목표가 2차 (+5%): {int(price * 1.05) if isinstance(price, (int,float)) else 'N/A'}원
+   - 손절가 (-5%): {int(price * 0.95) if isinstance(price, (int,float)) else 'N/A'}원
+   - 매도 타이밍: 프리마켓 vs 본장 개장 어느 시점이 유리한지
+6. **뉴스/이슈 연결** — 오늘 뉴스가 이 종목 상승의 직접 원인인지, 지속 가능성
+7. **리스크 요인** — 이 판단이 틀릴 수 있는 시나리오 (테마 소멸, 차익실현, 외국인 이탈 등)
+
+---
+## 참고 — 기본 밸류에이션 (장기 관점)
+- 시가총액: {stock.get('market_cap','N/A')} | PER: {stock.get('per','N/A')} | PBR: {stock.get('pbr','N/A')}
+- 배당수익률: {stock.get('div','N/A')} | EPS: {stock.get('eps','N/A')}
+- 52주 고가: {stock.get('high_52w','N/A')} | 52주 저가: {stock.get('low_52w','N/A')}
+- 외국인지분율: {stock.get('foreign_rate','N/A')}
+
+한국어로 작성하세요."""
+
+
+async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
+    """
+    오버나이트 스윙 전용 분석.
+    stock: screener.py가 반환한 enrich된 종목 dict
+    """
+    if news_snippets is None:
+        news_snippets = []
+
+    loop = asyncio.get_event_loop()
+    code = stock.get("stock_code", "")
+    name = stock.get("name", code)
+
+    try:
+        df, fund, investor = await asyncio.gather(
+            loop.run_in_executor(None, lambda: get_ohlcv(code, days=90)),
+            loop.run_in_executor(None, lambda: get_fundamental(code)),
+            loop.run_in_executor(None, lambda: get_investor_trading(code, days=5)),
+        )
+
+        if df.empty:
+            return f"❌ <b>{name}</b> 주가 데이터를 가져올 수 없어요."
+
+        indicators = get_all_indicators(df, fund=fund, investor=investor)
+        prompt     = build_swing_prompt(stock, indicators, fund, investor, news_snippets)
+
+        from news.summarizer import call_ai
+        result = await loop.run_in_executor(
+            None,
+            lambda: call_ai(
+                "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해.",
+                prompt,
+                max_tokens=2500,
+            )
+        )
+        if not result:
+            return f"❌ <b>{name}</b> AI 분석 결과를 받지 못했어요."
+
+        th = stock.get("trading_hours", {})
+        header = (
+            f"📈 <b>{name}</b> ({code})\n"
+            f"테마: {stock.get('theme','N/A')} ({stock.get('theme_diff',0):+.1f}%)\n"
+            f"종가: {stock.get('current_price','N/A')}원 | 거래대금: {stock.get('trading_value_str','N/A')}\n"
+            f"거래량: {stock.get('volume',0):,}주 (20일평균 {stock.get('volume_ratio20',0)}배)\n"
+            f"체결강도: {stock.get('execution_strength',50)}점\n"
+            f"매매시간: 프장 {th.get('premarket_start','08:00')} / 본장 09:00\n\n"
+        )
+        return header + result
+
+    except Exception as e:
+        logger.error("swing 분석 실패 (%s): %s", code, e)
+        return f"❌ <b>{name}</b> 분석 중 오류 발생"

@@ -1,14 +1,19 @@
 # channel_reader.py
-# 텔레그램 속보 채널을 실시간으로 읽는 파일
+# 텔레그램 속보 채널 실시간 감시 + catch-up(컴퓨터 꺼진 동안 쌓인 메시지 복구)
 #
 # 동작 방식:
-#   - 07:00~24:00: 속보 즉시 전달
-#   - 00:00~07:00: 버퍼에 저장 → 07:00 아침 요약에 포함
+#   1. 시작 시: last_seen.json 기준으로 쌓인 메시지 일괄 수집 (catch-up)
+#   2. catch-up 완료 후: 실시간 이벤트 리스너로 신규 메시지 감시
+#   3. 모든 메시지 → news_db에 저장 (오후 3시 추천에 활용)
+#   4. 07:00~24:00: 속보 즉시 전달
+#   5. 00:00~07:00: 버퍼에 저장 → 07:00 아침 요약에 포함
 
 import asyncio
 import logging
 import threading
-from datetime import datetime
+import json
+from datetime import datetime, timezone
+from pathlib import Path
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 import pytz
@@ -41,6 +46,30 @@ CHANNEL_TOPIC = {
 
 _client = None
 
+_LAST_SEEN_PATH = Path(__file__).parent.parent / "data" / "last_seen.json"
+
+
+def _load_last_seen() -> datetime | None:
+    """마지막으로 읽은 메시지 시각 로드."""
+    try:
+        if _LAST_SEEN_PATH.exists():
+            data = json.loads(_LAST_SEEN_PATH.read_text())
+            ts = data.get("timestamp")
+            if ts:
+                return datetime.fromisoformat(ts).replace(tzinfo=timezone.utc)
+    except Exception:
+        pass
+    return None
+
+
+def _save_last_seen(dt: datetime):
+    """마지막으로 읽은 메시지 시각 저장."""
+    try:
+        _LAST_SEEN_PATH.parent.mkdir(exist_ok=True)
+        _LAST_SEEN_PATH.write_text(json.dumps({"timestamp": dt.isoformat()}))
+    except Exception as e:
+        logger.warning("last_seen 저장 실패: %s", e)
+
 
 def _is_quiet_hours() -> bool:
     """KST 00:00~07:00 사이면 True"""
@@ -53,6 +82,30 @@ def flush_overnight_buffer() -> list[dict]:
         items = list(_overnight_buffer)
         _overnight_buffer.clear()
     return items
+
+
+def _save_to_news_db(text: str, topic: str):
+    """메시지를 news_db에 저장 — 오후 3시 추천 분석에 활용."""
+    if not text or len(text.strip()) < 5:
+        return
+    try:
+        from news.news_db import save_news
+        import re
+        # 종목코드 패턴 추출 (6자리 숫자)
+        codes = re.findall(r'\b\d{6}\b', text)
+        # 한국어 2글자 이상 단어 추출 (키워드 후보)
+        keywords = re.findall(r'[가-힣]{2,}', text)[:10]
+        if codes:
+            keywords = codes + keywords
+        save_news(
+            title=text[:200],
+            body=text,
+            source=f"텔레그램:{topic}",
+            url=f"tg:{topic}:{hash(text)}",
+            keywords=keywords,
+        )
+    except Exception as e:
+        logger.debug("news_db 저장 실패: %s", e)
 
 
 async def start_channel_reader():
@@ -84,6 +137,29 @@ async def start_channel_reader():
             id_to_topic[eid] = topic
 
     print(f"   감시 채널 {len(entities)}개 등록 완료")
+
+    # ── catch-up: 꺼진 동안 쌓인 메시지 복구 ──────────
+    last_seen = _load_last_seen()
+    if last_seen:
+        print(f"🔄 catch-up 시작 (기준: {last_seen.strftime('%Y-%m-%d %H:%M KST')})")
+        total_catchup = 0
+        for entity in entities:
+            topic = id_to_topic.get(entity.id, "속보")
+            try:
+                async for msg in _client.iter_messages(entity, offset_date=None, reverse=False, limit=500):
+                    if msg.date and msg.date.replace(tzinfo=timezone.utc) <= last_seen:
+                        break
+                    text = msg.text or ""
+                    if text:
+                        _save_to_news_db(text, topic)
+                        total_catchup += 1
+            except Exception as e:
+                logger.warning("catch-up 실패 (%s): %s", topic, e)
+        print(f"   catch-up 완료: {total_catchup}건 복구 → news_db 저장")
+    else:
+        print("   (최초 실행 — catch-up 건너뜀)")
+
+    _save_last_seen(datetime.now(timezone.utc))
     print("✅ 채널 리더 연결 완료!")
 
     @_client.on(events.NewMessage)
@@ -111,6 +187,11 @@ async def _handle_channel_message(event, topic: str):
                     _overnight_buffer.append({"topic": topic, "text": message_text})
                 print(f"🌙 [{topic}] 새벽 버퍼 저장 ({len(_overnight_buffer)}건)")
             return
+
+        # 모든 메시지 → news_db 저장 (시간대 무관)
+        if message_text:
+            _save_to_news_db(message_text, topic)
+            _save_last_seen(datetime.now(timezone.utc))
 
         # 주간(07:00~24:00): 즉시 전달
         header = f"⚡️ <b>[{topic}]</b>"

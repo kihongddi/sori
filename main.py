@@ -69,10 +69,10 @@ def main():
     except Exception as e:
         print(f"⚠️ 시작 알림 전송 실패: {e}")
 
-    # ── 3. 텔레그램 채널 리더 (일시 비활성화 — 리모델링 중)
-    # from news.channel_reader import run_channel_reader
-    # channel_thread = threading.Thread(target=run_channel_reader, daemon=True)
-    # channel_thread.start()
+    # ── 3. 텔레그램 채널 리더 (뉴스 수집 + catch-up)
+    from news.channel_reader import run_channel_reader
+    channel_thread = threading.Thread(target=run_channel_reader, daemon=True)
+    channel_thread.start()
 
     # ── 4. 봇 실행 ──────────────────────────
     try:
