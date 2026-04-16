@@ -146,9 +146,15 @@ async def start_channel_reader():
         for entity in entities:
             topic = id_to_topic.get(entity.id, "속보")
             try:
-                async for msg in _client.iter_messages(entity, offset_date=None, reverse=False, limit=500):
-                    if msg.date and msg.date.replace(tzinfo=timezone.utc) <= last_seen:
-                        break
+                # offset_date=last_seen → 그 시점 이후 메시지만 가져옴
+                # reverse=True → 오래된 것부터 순서대로 (시간순 보장)
+                # limit=2000 → 500개 한계 해소 (하루 분량 충분)
+                async for msg in _client.iter_messages(
+                    entity,
+                    offset_date=last_seen,
+                    reverse=True,
+                    limit=2000,
+                ):
                     text = msg.text or ""
                     if text:
                         _save_to_news_db(text, topic)

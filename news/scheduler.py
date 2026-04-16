@@ -5,6 +5,7 @@
 #   07:00 — 새벽 속보 요약 (00:00~07:00 버퍼) + RSS 뉴스 브리핑
 #   15:00 — 오버나이트 스윙 종목 추천 (핀업 테마 + 뉴스 분석)
 
+import asyncio
 from datetime import time
 from telegram.ext import ContextTypes
 from news.rss import get_rss_news
@@ -17,6 +18,12 @@ _sent_rss_hashes = set()
 _KST = pytz.timezone("Asia/Seoul")
 
 
+def _run_sync(func, *args):
+    """동기 함수를 executor에서 실행 (이벤트 루프 블로킹 방지)."""
+    loop = asyncio.get_event_loop()
+    return loop.run_in_executor(None, func, *args)
+
+
 async def job_overnight_summary(context: ContextTypes.DEFAULT_TYPE):
     """매일 07:00 — 새벽(00:00~07:00) 동안 버퍼에 쌓인 속보 요약"""
     from news.channel_reader import flush_overnight_buffer
@@ -26,21 +33,22 @@ async def job_overnight_summary(context: ContextTypes.DEFAULT_TYPE):
     if not texts:
         return
 
-    summary = summarize_catchup(texts)
+    # AI 요약은 무거운 블로킹 호출 → executor
+    summary = await _run_sync(summarize_catchup, texts)
     if summary:
-        send_message(f"🌙 <b>[새벽 속보 요약 {len(texts)}건]</b>\n\n{summary}")
+        await _run_sync(send_message, f"🌙 <b>[새벽 속보 요약 {len(texts)}건]</b>\n\n{summary}")
 
 
 async def job_rss_check(context: ContextTypes.DEFAULT_TYPE):
     """매일 07:00 — RSS 뉴스 브리핑"""
-    articles = get_rss_news(max_articles=30)
+    articles = await _run_sync(get_rss_news, 30)
 
     new_articles = [a for a in articles if a.get("hash") and a["hash"] not in _sent_rss_hashes]
     for a in new_articles:
         _sent_rss_hashes.add(a["hash"])
 
     if new_articles:
-        _send_rss_briefing(new_articles)
+        await _run_sync(_send_rss_briefing, new_articles)
 
 
 async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
@@ -55,10 +63,9 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
       5. AI 분석 → 종목별 단기 매매 리포트
       6. 텔레그램 전송
     """
-    import asyncio
     loop = asyncio.get_event_loop()
 
-    send_message("⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
+    await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
 
     try:
         # 1. 테마 + 구성 종목 수집
@@ -68,7 +75,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         )
 
         if not candidates:
-            send_message("⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
+            await _run_sync(send_message, "⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
             return
 
         # 2. 스크리닝 — 2-bucket (메인 + 상한가 고위험)
@@ -81,7 +88,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         sanghan_stocks = buckets.get("sanghan", [])
 
         if not main_stocks and not sanghan_stocks:
-            send_message("⚠️ 오늘은 스크리닝 조건을 통과한 종목이 없어요. (거래대금 50억↑, 거래량 2배↑)")
+            await _run_sync(send_message, "⚠️ 오늘은 스크리닝 조건을 통과한 종목이 없어요. (거래대금 50억↑, 거래량 2배↑)")
             return
 
         # 3. 오늘 상승 테마 요약 헤더
@@ -98,7 +105,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"📌 메인 추천 {len(main_stocks)}종목 (테마 2차 수혜주) + "
             f"⚠️ 고위험 {len(sanghan_stocks)}종목 (상한가 연속)"
         )
-        send_message(header)
+        await _run_sync(send_message, header)
 
         # 4. 종목별 리포트
         from stock.analyzer import analyze_swing
@@ -110,24 +117,19 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             )
             report = await analyze_swing(stock, news_snippets)
             full = label + report
-            if len(full) <= 4096:
-                send_message(full)
-            else:
-                send_message(full[:4096])
-                rem = full[4096:]
-                while rem:
-                    send_message(rem[:4096])
-                    rem = rem[4096:]
+            chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
+            for chunk in chunks:
+                await _run_sync(send_message, chunk)
 
         # 메인 추천
         if main_stocks:
-            send_message(f"━━━━━━━━━━━━━━━━━━━━\n📈 <b>메인 추천 — 테마 2차 수혜주</b>\n(테마는 뜨겁지만 아직 덜 오른 종목)")
+            await _run_sync(send_message, f"━━━━━━━━━━━━━━━━━━━━\n📈 <b>메인 추천 — 테마 2차 수혜주</b>\n(테마는 뜨겁지만 아직 덜 오른 종목)")
             for i, stock in enumerate(main_stocks, 1):
                 await _send_report(stock, f"<b>[메인 {i}/{len(main_stocks)}]</b> ")
 
         # 고위험 상한가
         if sanghan_stocks:
-            send_message(
+            await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ <b>고위험 — 상한가 연속 도박</b>\n"
                 f"(+29~30% 종목 / 내일 갭상승 vs 차익실현 반반)\n"
@@ -136,7 +138,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             for i, stock in enumerate(sanghan_stocks, 1):
                 await _send_report(stock, f"<b>[고위험 {i}/{len(sanghan_stocks)}]</b> ")
 
-        send_message(
+        await _run_sync(send_message,
             "✅ <b>추천 완료</b>\n\n"
             "📌 <b>매매 원칙 리마인드</b>\n"
             "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
@@ -147,7 +149,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         import traceback
         traceback.print_exc()
-        send_message(f"❌ 추천 생성 중 오류: {e}")
+        await _run_sync(send_message, f"❌ 추천 생성 중 오류: {e}")
 
 
 def _get_today_str() -> str:

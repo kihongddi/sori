@@ -46,10 +46,13 @@ async def _run_analysis(update: Update, query: str):
     msg = await update.message.reply_text(f"⏳ <b>{query}</b> 분석 중...", parse_mode="HTML")
 
     try:
+        import asyncio
         from stock.analyzer import analyze_stock
         from news.news_db import search_news
 
-        news_snippets = search_news(query, limit=5)
+        # search_news는 SQLite 동기 호출 → executor로 감싸서 봇 멈춤 방지
+        loop = asyncio.get_event_loop()
+        news_snippets = await loop.run_in_executor(None, search_news, query, 5)
         result = await analyze_stock(query, news_snippets)
 
         # Telegram editMessage 한도: 4096자 → 초과 시 분할 전송

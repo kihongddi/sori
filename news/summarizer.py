@@ -1,9 +1,67 @@
 # summarizer.py
-# AI를 이용해서 뉴스를 처리하는 파일
-# 우선순위: Groq → Gemini → 원문 그대로
+# AI LLM 관리 — Token Bucket + Auto-Fallback
+#
+# 우선순위: Groq (속도) → Gemini (신뢰성) → None
+# Token Bucket: 일일 100k 토큰 한도 추적, 초과 시 자동 Gemini 전환
+# SORI + YouTube Pipeline 공유 자원이므로 보수적 관리
 
+import os
+import logging
+from datetime import date
 from groq import Groq
 from config import GROQ_API_KEY, GEMINI_API_KEY
+
+logger = logging.getLogger("sori.llm")
+
+# ─────────────────────────────────────────
+# Token Bucket — 일일 Groq 토큰 한도 관리
+# ─────────────────────────────────────────
+
+GROQ_DAILY_LIMIT  = 90_000   # 100k 중 90k만 사용 (여유분 10k)
+GROQ_WARN_THRESHOLD = 70_000  # 70% 소진 시 경고
+
+_token_count = 0
+_token_date  = date.today()
+
+
+def _check_token_reset():
+    """자정 지나면 카운터 리셋."""
+    global _token_count, _token_date
+    if date.today() != _token_date:
+        logger.info("Token Bucket 리셋 (어제 사용: %d토큰)", _token_count)
+        _token_count = 0
+        _token_date = date.today()
+
+
+def _add_tokens(n: int):
+    """사용 토큰 누적."""
+    global _token_count
+    _token_count += n
+    if _token_count >= GROQ_WARN_THRESHOLD:
+        logger.warning("Groq 토큰 %d/%d 사용 (%.0f%%)", _token_count, GROQ_DAILY_LIMIT,
+                        _token_count / GROQ_DAILY_LIMIT * 100)
+
+
+def _has_groq_budget(max_tokens: int) -> bool:
+    """요청할 토큰 여유가 있는지."""
+    _check_token_reset()
+    return _token_count + max_tokens <= GROQ_DAILY_LIMIT
+
+
+def get_token_usage() -> dict:
+    """현재 토큰 사용량 조회 (외부용)."""
+    _check_token_reset()
+    return {
+        "used": _token_count,
+        "limit": GROQ_DAILY_LIMIT,
+        "remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
+        "pct": round(_token_count / GROQ_DAILY_LIMIT * 100, 1),
+    }
+
+
+# ─────────────────────────────────────────
+# AI 호출 — Groq / Gemini
+# ─────────────────────────────────────────
 
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
@@ -23,17 +81,22 @@ _SYSTEM_TERM = """
 """
 
 
-
 def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
     response = _groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[
             {"role": "system", "content": system},
-            {"role": "user", "content": user},
+            {"role": "user",   "content": user},
         ],
         max_tokens=max_tokens,
         temperature=0.1,
     )
+    # 실제 사용 토큰 추적 (응답에 포함됨)
+    usage = getattr(response, "usage", None)
+    if usage:
+        _add_tokens(usage.total_tokens)
+    else:
+        _add_tokens(max_tokens)  # 추정치
     return response.choices[0].message.content.strip()
 
 
@@ -54,29 +117,47 @@ def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
 
 
 def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
-    """Groq → Gemini 순으로 폴백"""
-    if _groq_client:
+    """
+    Token Bucket 기반 Auto-Fallback.
+    1. Groq 토큰 여유 있음 → Groq 시도
+    2. Groq 실패 or 토큰 소진 → Gemini 자동 전환
+    3. 둘 다 실패 → None
+    """
+    # ── Groq 시도 (토큰 여유 있을 때만) ──────
+    if _groq_client and _has_groq_budget(max_tokens):
         try:
             return _call_groq(system, user, max_tokens)
         except Exception as e:
-            print(f"⚠️ Groq 실패: {e}")
+            err = str(e).lower()
+            if "429" in str(e) or "rate" in err or "quota" in err:
+                logger.warning("Groq rate limit → Gemini fallback")
+            else:
+                logger.error("Groq 오류: %s", e)
+    elif _groq_client and not _has_groq_budget(max_tokens):
+        logger.info("Groq 토큰 한도 도달 (%d/%d) → Gemini fallback",
+                     _token_count, GROQ_DAILY_LIMIT)
 
+    # ── Gemini 폴백 ──────────────────────────
     if GEMINI_API_KEY:
         try:
             return _call_gemini(system, user, max_tokens)
         except Exception as e:
-            print(f"⚠️ Gemini 실패: {e}")
+            logger.error("Gemini 실패: %s", e)
 
     return None
 
 
 def call_ai(system: str, user: str, max_tokens: int = 1500) -> str:
-    """외부에서 AI 폴백 체인을 직접 호출할 때 사용 (analyzer.py 등)"""
+    """외부에서 AI 폴백 체인을 직접 호출할 때 사용 (analyzer.py 등)."""
     return _call_ai(system, user, max_tokens)
 
 
+# ─────────────────────────────────────────
+# 공개 함수 — 뉴스 처리용
+# ─────────────────────────────────────────
+
 def simplify(text: str) -> str:
-    """RSS/브리핑용: 어려운 용어에만 (뜻) 추가"""
+    """RSS/브리핑용: 어려운 용어에만 (뜻) 추가."""
     if not text or not text.strip():
         return text
     result = _call_ai(_SYSTEM_TERM, text)
@@ -84,13 +165,10 @@ def simplify(text: str) -> str:
 
 
 def summarize_catchup(messages: list[str]) -> str:
-    """
-    오프라인 동안 쌓인 채널 메시지들을 종합 요약.
-    재접속 시 한 번 호출.
-    """
+    """오프라인 동안 쌓인 채널 메시지들을 종합 요약."""
     if not messages:
         return ""
-    combined = "\n\n---\n\n".join(messages[:30])  # 최대 30개
+    combined = "\n\n---\n\n".join(messages[:30])
     prompt = f"""아래는 내가 오프라인인 동안 주식/경제 채널들에 올라온 속보들이야.
 투자자 관점에서 핵심만 골라 종합 정리해줘. 한국어로.
 
@@ -109,10 +187,7 @@ def summarize_catchup(messages: list[str]) -> str:
 
 
 def simplify_batch(titles: list[str]) -> list[str]:
-    """
-    제목 여러 개를 한 번의 AI 호출로 처리.
-    토큰 절약용 — 개별 simplify() 대신 이걸 쓰세요.
-    """
+    """제목 여러 개를 한 번의 AI 호출로 처리 (토큰 절약)."""
     if not titles:
         return titles
 
@@ -127,8 +202,7 @@ def simplify_batch(titles: list[str]) -> list[str]:
     if not result:
         return titles
 
-    # 번호 파싱해서 원래 리스트 길이에 맞게 반환
-    out = list(titles)  # 실패 시 원문 유지
+    out = list(titles)
     for line in result.splitlines():
         line = line.strip()
         if not line:
