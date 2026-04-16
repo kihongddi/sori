@@ -65,7 +65,7 @@ async def analyze_stock(symbol: str, news_snippets: list[str] = None) -> str:
     종목 분석 메인 함수.
     텔레그램 봇에서 사용자가 종목명/코드를 보내면 호출됨.
     """
-    from news.summarizer import call_groq  # 기존 AI 폴백 체인 재사용
+    from news.summarizer import call_ai
 
     if news_snippets is None:
         news_snippets = []
