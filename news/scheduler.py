@@ -71,14 +71,17 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             send_message("⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
             return
 
-        # 2. 스크리닝 (거래대금 50억 이상 + 복합점수 정렬)
+        # 2. 스크리닝 — 2-bucket (메인 + 상한가 고위험)
         from stock.screener import screen_stocks
-        screened = await loop.run_in_executor(
-            None, lambda: screen_stocks(candidates, top_n=7)
+        buckets = await loop.run_in_executor(
+            None, lambda: screen_stocks(candidates, main_top_n=5, sanghan_top_n=3)
         )
 
-        if not screened:
-            send_message("⚠️ 스크리닝 조건(거래대금 50억↑)을 통과한 종목이 없어요.")
+        main_stocks    = buckets.get("main", [])
+        sanghan_stocks = buckets.get("sanghan", [])
+
+        if not main_stocks and not sanghan_stocks:
+            send_message("⚠️ 오늘은 스크리닝 조건을 통과한 종목이 없어요. (거래대금 50억↑, 거래량 2배↑)")
             return
 
         # 3. 오늘 상승 테마 요약 헤더
@@ -91,43 +94,54 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"📊 <b>[오버나이트 추천] {_get_today_str()}</b>\n\n"
             f"🔥 오늘 상승 테마\n{theme_summary}\n\n"
             f"─────────────────────\n"
-            f"아래 종목을 <b>오늘 종가(15:20~15:30)</b>에 매수하고\n"
-            f"내일 <b>08:00 시간외</b> 또는 <b>09:00 본장 시작</b> 후 급등 시 매도"
+            f"오늘 종가(15:20~15:30) 매수 → 내일 <b>08:00 프장</b> 또는 <b>09:00 본장</b> 급등 시 매도\n\n"
+            f"📌 메인 추천 {len(main_stocks)}종목 (테마 2차 수혜주) + "
+            f"⚠️ 고위험 {len(sanghan_stocks)}종목 (상한가 연속)"
         )
         send_message(header)
 
-        # 4. 종목별 리포트 생성 + 전송
+        # 4. 종목별 리포트
         from stock.analyzer import analyze_swing
         from news.news_db import search_news
 
-        for i, stock in enumerate(screened, 1):
-            code = stock["stock_code"]
-            name = stock["name"]
-
+        async def _send_report(stock, label):
             news_snippets = await loop.run_in_executor(
-                None, lambda n=name: search_news(n, limit=5)
+                None, lambda n=stock["name"]: search_news(n, limit=5)
             )
-
             report = await analyze_swing(stock, news_snippets)
-            prefix = f"<b>[{i}/{len(screened)}]</b> "
-
-            # 4096자 초과 시 분할
-            full = prefix + report
+            full = label + report
             if len(full) <= 4096:
                 send_message(full)
             else:
                 send_message(full[:4096])
-                remaining = full[4096:]
-                while remaining:
-                    send_message(remaining[:4096])
-                    remaining = remaining[4096:]
+                rem = full[4096:]
+                while rem:
+                    send_message(rem[:4096])
+                    rem = rem[4096:]
+
+        # 메인 추천
+        if main_stocks:
+            send_message(f"━━━━━━━━━━━━━━━━━━━━\n📈 <b>메인 추천 — 테마 2차 수혜주</b>\n(테마는 뜨겁지만 아직 덜 오른 종목)")
+            for i, stock in enumerate(main_stocks, 1):
+                await _send_report(stock, f"<b>[메인 {i}/{len(main_stocks)}]</b> ")
+
+        # 고위험 상한가
+        if sanghan_stocks:
+            send_message(
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ <b>고위험 — 상한가 연속 도박</b>\n"
+                f"(+29~30% 종목 / 내일 갭상승 vs 차익실현 반반)\n"
+                f"시드의 10% 이하로만 접근 권장"
+            )
+            for i, stock in enumerate(sanghan_stocks, 1):
+                await _send_report(stock, f"<b>[고위험 {i}/{len(sanghan_stocks)}]</b> ")
 
         send_message(
             "✅ <b>추천 완료</b>\n\n"
-            "⚠️ <b>매매 원칙 리마인드</b>\n"
-            "• 진입 전 반드시 <b>-5% 손절 조건주문</b> 설정\n"
-            "• 한 종목에 시드의 <b>51% 이상 투자 금지</b>\n"
-            "• 매도는 <b>20% 단위 분할매도</b>"
+            "📌 <b>매매 원칙 리마인드</b>\n"
+            "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
+            "2. 한 종목 시드의 <b>51% 이상 투자 금지</b>\n"
+            "3. 매도는 <b>최대 보유수량 20% 단위</b> 분할매도"
         )
 
     except Exception as e:

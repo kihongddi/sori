@@ -180,11 +180,38 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 
     news_text = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
 
+    is_sanghan = stock.get("is_sanghan", False)
+    catchup_gap = stock.get("catchup_gap", 0)
+    bucket = stock.get("bucket", "main")
+
+    rsi_context = (
+        f"※ 상한가 종목 특성: RSI 과매수({rsi})는 매도 신호가 아님. 상한가는 구조적으로 RSI가 높게 나타남. "
+        f"핵심은 내일 추가 매수세가 유입될 뉴스/테마 모멘텀이 있느냐임."
+        if is_sanghan else
+        f"RSI={rsi} — 70 이상=단기 과열 주의, 50~70=상승 모멘텀 진행 중, 30 이하=반등 기대"
+    )
+
+    bucket_context = (
+        f"⚠️ 분류: 상한가 고위험 종목 (+{stock.get('stock_diff',0):.1f}%). "
+        f"오늘 이미 최대치 상승. 내일 갭상승 연속 vs 차익실현 갭다운 모두 가능. "
+        f"시드 10% 이하 소액 접근만 권장."
+        if is_sanghan else
+        f"분류: 테마 2차 수혜주. 테마 등락 {stock.get('theme_diff',0):+.1f}% 대비 "
+        f"종목 등락 {stock.get('stock_diff',0):+.1f}%. "
+        f"catch-up 여지 {catchup_gap:+.1f}%p — 내일 테마 따라잡기 기대."
+    )
+
     return f"""당신은 단기 스윙 트레이더 전문 애널리스트입니다.
 분석 관점: 오늘 종가에 매수 → 내일 프리마켓(08:00) 또는 본장(09:00) 시작 후 급등 시 매도.
-모든 분석을 이 단기 관점에서 서술하고, 절대 요약하지 마세요.
+
+⚠️ 작성 규칙 (반드시 준수):
+- 각 항목에서 같은 근거를 반복 서술 금지. 한 번 언급한 내용은 다시 쓰지 말 것.
+- "~가능성이 높습니다"를 연속으로 쓰지 말 것. 구체적 수치와 근거로 대체할 것.
+- 각 항목은 해당 지표만 집중 분석할 것.
 
 ## 종목: {name} ({code})
+{bucket_context}
+
 - 소속 테마: {theme} (오늘 테마 등락률 {theme_diff:+.2f}%)
 - 오늘 종가: {price}원 (등락률 {stock_diff:+.2f}%)
 - 거래대금: {tv_str} | 거래량: {volume:,}주 (20일 평균 대비 {vr20}배)
@@ -206,7 +233,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 - 배열도: {ma_align.get('label','N/A')} ({ma_align.get('score','N/A')}/{ma_align.get('max','N/A')}점)
 
 [RSI(14) — 단기 모멘텀]
-- RSI={rsi} | 70↑=과매수(단기 고점 주의), 30↓=과매도(반등 기대), 50~70=상승 모멘텀 진행 중
+- RSI={rsi} | {rsi_context}
 
 [볼린저밴드 — 가격 위치]
 - 상단={bb.get('upper','N/A')}원 / 중심={bb.get('middle','N/A')}원 / 하단={bb.get('lower','N/A')}원
