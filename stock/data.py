@@ -117,10 +117,73 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
 # 펀더멘탈 (PER, PBR, 시가총액)
 # ─────────────────────────────────────────
 
+def _get_naver_integration(code: str) -> dict:
+    """네이버 모바일 통합 API — PER/PBR/EPS/시가총액/투자자 동향 원본 반환."""
+    try:
+        url = f"https://m.stock.naver.com/api/stock/{code}/integration"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        res = requests.get(url, headers=headers, timeout=5)
+        if res.status_code != 200:
+            return {}
+        return res.json()
+    except Exception as e:
+        logger.warning("네이버 통합 API 실패 (%s): %s", code, e)
+        return {}
+
+
 def get_fundamental(code: str) -> dict:
-    """PER, PBR, EPS, DIV, 시가총액 반환."""
-    today = datetime.today().strftime("%Y%m%d")
+    """PER, PBR, EPS, DIV, 시가총액 반환.
+    우선순위: 네이버 모바일 API → pykrx fallback
+    """
+    # ── 네이버 모바일 API (우선) ──────────────
+    try:
+        data = _get_naver_integration(code)
+        infos = {item["code"]: item["value"] for item in data.get("totalInfos", [])}
+
+        def parse_num(val: str) -> float:
+            """'33.14배' → 33.14, '0.77%' → 0.77, '6,564원' → 6564"""
+            if not val:
+                return 0.0
+            import re
+            # 숫자/점/마이너스만 남기기
+            cleaned = re.sub(r"[^\d.\-]", "", val.replace(",", ""))
+            return float(cleaned) if cleaned else 0.0
+
+        def parse_cap(val: str) -> int:
+            """'1,271조 5,656억' → 원 단위 정수"""
+            import re
+            if not val:
+                return 0
+            jo   = re.search(r"([\d,]+)조", val)
+            eok  = re.search(r"([\d,]+)억", val)
+            total = 0
+            if jo:
+                total += int(jo.group(1).replace(",", "")) * 1_000_000_000_000
+            if eok:
+                total += int(eok.group(1).replace(",", "")) * 100_000_000
+            return total
+
+        per = parse_num(infos.get("per", ""))
+        pbr = parse_num(infos.get("pbr", ""))
+        eps = parse_num(infos.get("eps", ""))
+        div = parse_num(infos.get("dividendYieldRatio", ""))
+        cap = parse_cap(infos.get("marketValue", ""))
+
+        if per or pbr:
+            return {
+                "per": round(per, 2),
+                "pbr": round(pbr, 2),
+                "eps": round(eps, 0),
+                "div": round(div, 2),
+                "market_cap": cap,
+                "market_cap_str": f"{cap // 100_000_000:,}억원" if cap else "N/A",
+            }
+    except Exception as e:
+        logger.warning("네이버 펀더멘탈 파싱 실패 (%s): %s", code, e)
+
+    # ── pykrx fallback ────────────────────────
     if _PYKRX:
+        today = datetime.today().strftime("%Y%m%d")
         try:
             df = krx.get_market_fundamental(today, today, code)
             if not df.empty:
@@ -145,7 +208,38 @@ def get_fundamental(code: str) -> dict:
 # ─────────────────────────────────────────
 
 def get_investor_trading(code: str, days: int = 5) -> dict:
-    """최근 N일 외국인/기관/개인 순매수 합계."""
+    """최근 N일 외국인/기관/개인 순매수 수량.
+    우선순위: 네이버 모바일 API → pykrx fallback
+    """
+    # ── 네이버 모바일 API (우선) ──────────────
+    try:
+        data = _get_naver_integration(code)
+        trends = data.get("dealTrendInfos", [])
+        if trends:
+            # 최근 days일치 합산
+            recent = trends[:days]
+            def sum_quant(key: str) -> int:
+                total = 0
+                for row in recent:
+                    val = str(row.get(key, "0")).replace(",", "").replace("+", "")
+                    try:
+                        total += int(val)
+                    except ValueError:
+                        pass
+                return total
+
+            foreign = sum_quant("foreignerPureBuyQuant")
+            inst    = sum_quant("organPureBuyQuant")
+            indiv   = sum_quant("individualPureBuyQuant")
+
+            def fmt(v: int) -> str:
+                return ("+" if v >= 0 else "") + f"{v:,}"
+
+            return {"외국인": fmt(foreign), "기관": fmt(inst), "개인": fmt(indiv)}
+    except Exception as e:
+        logger.warning("네이버 투자자 동향 파싱 실패 (%s): %s", code, e)
+
+    # ── pykrx fallback ────────────────────────
     if not _PYKRX:
         return {}
     end   = datetime.today()
