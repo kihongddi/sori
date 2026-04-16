@@ -7,6 +7,7 @@
 # - 최종 결정은 모든 신호를 종합한 LLM 호출
 # 소리봇 적용: 에이전트 분리 대신 단일 프롬프트에 역할 구분으로 단순화
 
+import asyncio
 import logging
 from stock.data import get_ohlcv, get_info
 from stock.indicators import get_all_indicators
@@ -69,8 +70,9 @@ async def analyze_stock(symbol: str, news_snippets: list[str] = None) -> str:
     if news_snippets is None:
         news_snippets = []
 
-    # 1. 주가 데이터 수집
-    df = get_ohlcv(symbol, period="3mo")
+    # 1. 주가 데이터 수집 (blocking → 스레드풀에서 실행)
+    loop = asyncio.get_event_loop()
+    df = await loop.run_in_executor(None, lambda: get_ohlcv(symbol, period="3mo"))
     if df.empty:
         return f"❌ '{symbol}' 종목 데이터를 가져올 수 없어요. 종목코드(6자리)로 다시 시도해보세요."
 
@@ -78,15 +80,19 @@ async def analyze_stock(symbol: str, news_snippets: list[str] = None) -> str:
     indicators = get_all_indicators(df)
 
     # 3. 종목 기본 정보
-    info = get_info(symbol)
+    info = await loop.run_in_executor(None, lambda: get_info(symbol))
 
     # 4. 분석 프롬프트 생성
     prompt = build_analysis_prompt(symbol, indicators, news_snippets, info)
 
-    # 5. AI 분석 (기존 Groq 폴백 체인 사용)
+    # 5. AI 분석 (기존 Groq → Gemini 폴백 체인 사용)
     try:
-        result = call_groq(prompt)
-        return result
+        from news.summarizer import call_ai
+        result = await loop.run_in_executor(
+            None,
+            lambda: call_ai("너는 주식 분석 전문가야. 한국어로 답변해.", prompt, max_tokens=800)
+        )
+        return result or "❌ AI 분석 결과를 받지 못했어요."
     except Exception as e:
         logger.error("종목 분석 AI 호출 실패: %s", e)
         return "❌ 분석 중 오류가 발생했어요. 잠시 후 다시 시도해주세요."

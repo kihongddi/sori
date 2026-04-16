@@ -70,6 +70,11 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     return None
 
 
+def call_ai(system: str, user: str, max_tokens: int = 1500) -> str:
+    """외부에서 AI 폴백 체인을 직접 호출할 때 사용 (analyzer.py 등)"""
+    return _call_ai(system, user, max_tokens)
+
+
 def simplify(text: str) -> str:
     """RSS/브리핑용: 어려운 용어에만 (뜻) 추가"""
     if not text or not text.strip():

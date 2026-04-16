@@ -17,7 +17,7 @@ def calc_rsi(df: pd.DataFrame, period: int = 14) -> float:
     loss = (-delta.clip(upper=0)).rolling(period).mean()
     rs = gain / loss
     rsi = 100 - (100 / (1 + rs))
-    return round(rsi.iloc[-1], 2)
+    return round(float(rsi.iloc[-1]), 2)
 
 
 def calc_ma(df: pd.DataFrame, windows: list[int] = [5, 20, 60]) -> dict:
@@ -27,7 +27,7 @@ def calc_ma(df: pd.DataFrame, windows: list[int] = [5, 20, 60]) -> dict:
     result = {}
     for w in windows:
         if len(df) >= w:
-            result[w] = round(df["Close"].rolling(w).mean().iloc[-1], 2)
+            result[w] = round(float(df["Close"].rolling(w).mean().iloc[-1]), 2)
     return result
 
 
@@ -41,7 +41,7 @@ def calc_volume_signal(df: pd.DataFrame) -> dict:
     return {
         "today": int(recent_vol),
         "avg5": int(avg_vol),
-        "ratio": ratio,
+        "ratio": float(ratio),
         "signal": "급등" if ratio >= 2.0 else "증가" if ratio >= 1.3 else "보통",
     }
 
@@ -54,9 +54,9 @@ def calc_price_change(df: pd.DataFrame) -> dict:
     curr = df["Close"].iloc[-1]
     change_pct = round((curr - prev) / prev * 100, 2)
     return {
-        "current": round(curr, 0),
-        "prev": round(prev, 0),
-        "change_pct": change_pct,
+        "current": int(round(float(curr), 0)),
+        "prev": int(round(float(prev), 0)),
+        "change_pct": float(change_pct),
         "signal": "상승" if change_pct > 0 else "하락" if change_pct < 0 else "보합",
     }
 

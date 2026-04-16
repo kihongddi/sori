@@ -1,15 +1,16 @@
 # bot.py
 # 나 → 로봇 방향으로 메시지를 받아서 처리하는 파일
-# 내가 텔레그램에서 메시지를 보내면 봇이 읽고 응답해요
-#
-# 나중에 H파트(종목 상세 분석 대화형)에서 이 파일을 확장할 거예요
-# 예: "삼성전자 분석해줘" → A~G 종합 분석 답변
+# 종목명/코드를 보내면 뉴스 RAG + 기술적 지표 분석 → 매수/매도/관망 추천
 
 import asyncio
+import re
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
 from config import TELEGRAM_BOT_TOKEN
 from telegram_bot.sender import send_message
+
+# 한국 종목코드 패턴 (6자리 숫자)
+_STOCK_CODE_RE = re.compile(r"^\d{6}$")
 
 
 # ─────────────────────────────────────────
@@ -38,36 +39,77 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🟢 소리가 잘 듣고 있어요! 정상 작동 중입니다.")
 
 
+async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /분석 [종목명or코드] 또는 그냥 종목명/코드 입력 시 실행.
+    예: /분석 삼성전자  /  005930  /  삼성전자
+    """
+    # /분석 뒤 인자 or 메시지 전체
+    if context.args:
+        query = " ".join(context.args).strip()
+    else:
+        query = update.message.text.strip()
+
+    if not query:
+        await update.message.reply_text("종목명 또는 종목코드를 입력해주세요.\n예: 삼성전자 / 005930")
+        return
+
+    # 분석 시작 알림
+    msg = await update.message.reply_text(f"⏳ <b>{query}</b> 분석 중...", parse_mode="HTML")
+
+    try:
+        from stock.analyzer import analyze_stock
+        from news.news_db import search_news
+
+        # RAG: 관련 뉴스 검색
+        news_snippets = search_news(query, limit=5)
+
+        # 종목 분석 실행
+        result = await analyze_stock(query, news_snippets)
+
+        await msg.edit_text(result, parse_mode="HTML")
+
+    except Exception as e:
+        await msg.edit_text(f"❌ 분석 중 오류 발생: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    명령어(/로 시작)가 아닌 일반 텍스트 메시지를 받으면 실행돼요.
-    나중에 H파트(대화형 분석)에서 이 부분을 확장할 거예요.
-
-    지금은 간단한 테스트 응답만 합니다:
-    - "테스트" → "소리가 잘 듣고 있어요! 🎵"
-    - 그 외 → 에코(그대로 따라함)
+    일반 텍스트 메시지 처리.
+    - 6자리 숫자 → 종목코드로 바로 분석
+    - "삼성전자", "삼성전자 분석", "005930 분석해줘" → 종목 분석
+    - 그 외 → 안내 메시지
     """
-    # 내가 보낸 메시지 텍스트 가져오기
-    received_text = update.message.text
-
-    # 누가 보냈는지 터미널에 출력 (확인용)
+    text = update.message.text.strip()
     user_name = update.effective_user.first_name
-    print(f"📩 '{user_name}'님이 보낸 메시지: {received_text}")
+    print(f"📩 '{user_name}'님: {text}")
 
-    # ── 응답 로직 ──────────────────────────
-    # "테스트" 라고 보내면 정해진 응답
-    if "테스트" in received_text:
-        await update.message.reply_text("소리가 잘 듣고 있어요! 🎵")
+    # 종목코드(6자리) 또는 "분석" 키워드 포함 시 분석 실행
+    is_stock_code = bool(_STOCK_CODE_RE.match(text))
+    has_analyze_keyword = any(kw in text for kw in ["분석", "봐줘", "어때", "매수", "매도"])
 
-    # TODO: 나중에 여기에 H파트 로직 추가 예정
-    # 예: "삼성전자 분석해줘" → analyze_stock("삼성전자") 호출
+    if is_stock_code or has_analyze_keyword:
+        # "삼성전자 분석해줘" → "삼성전자" 추출
+        query = re.sub(r"(분석|봐줘|해줘|어때|매수|매도|알려줘)", "", text).strip()
+        if not query:
+            query = text
+
+        context.args = None
+        update.message.text = query
+        await analyze_command(update, context)
     else:
-        # 그 외 메시지는 일단 따라함 (나중에 제거 예정)
-        await update.message.reply_text(f"받았어요: {received_text}")
+        await update.message.reply_text(
+            "종목명이나 종목코드를 보내주세요!\n"
+            "예시:\n"
+            "• <code>005930</code>\n"
+            "• <code>삼성전자</code>\n"
+            "• <code>삼성전자 분석해줘</code>",
+            parse_mode="HTML"
+        )
 
 
 # ─────────────────────────────────────────
@@ -88,9 +130,10 @@ def run_bot():
         # 봇 애플리케이션 만들기
         app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-        # 명령어 핸들러 등록 (/start, /ping)
+        # 명령어 핸들러 등록
         app.add_handler(CommandHandler("start", start_command))
         app.add_handler(CommandHandler("ping", ping_command))
+        app.add_handler(CommandHandler("분석", analyze_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
