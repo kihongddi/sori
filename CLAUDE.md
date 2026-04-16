@@ -1,49 +1,101 @@
-# SORI 프로젝트 - Claude 컨텍스트
+# SORI 프로젝트 — 에이전트 지침서
 
 ## 프로젝트 개요
-소리(SORI) — 주식 자동매매 알림봇. 텔레그램으로 뉴스/공시를 수집해 알림 전송.
-현재 **프로그램 A** 개발 중.
+주식 자동매매 알림봇 "소리(SORI)".
+**최종 목표:** 뉴스/공시 수집 → 종목 분석 → AI 추천 → 자율 매매까지 수행하는 완전 자동화 투자 시스템.
 
-## 폴더 구조
-```
-sori/
-├── main.py              # 실행 진입점
-├── config.py            # 환경변수 로드 (.env)
-├── requirements.txt
-├── .env                 # 시크릿 키 모음 (git 제외)
-├── telegram_bot/
-│   ├── bot.py           # 텔레그램 봇 실행
-│   └── sender.py        # 메시지 전송
-└── news/
-    ├── collector.py     # 뉴스 수집 (모닝 브리핑)
-    ├── rss.py           # RSS 파싱 (한경 등)
-    ├── dart.py          # DART 공시 API
-    ├── summarizer.py    # 뉴스 요약
-    ├── channel_reader.py # 텔레그램 채널 리더 (Telethon)
-    └── scheduler.py     # 스케줄 관리
-```
+**실행:** `cd "C:/Users/k1203/OneDrive/Desktop/sori" && py main.py`
+**테스트:** `py main.py --test`
+**로그:** `Get-Content sori.log -Wait -Tail 30`
 
-## 실행 방법
-```
-py main.py          # 봇 정상 실행
-py main.py --test   # 뉴스 수집 테스트만 (봇 안 켜짐)
-```
+---
 
-## 기술 스택
-- Python
-- python-telegram-bot 21.6 (job-queue 포함)
-- Telethon (텔레그램 채널 리더)
-- DART API (금융감독원 공시)
-- feedparser (RSS)
-- Gemini / Groq / DeepSeek API (AI 요약)
+## 전체 로드맵 (대목차)
 
-## 환경변수 (.env)
-- `TELEGRAM_BOT_TOKEN` — BotFather 발급
-- `TELEGRAM_CHAT_ID` — 메시지 수신 채팅 ID
-- `DART_API_KEY` — opendart.fss.or.kr
-- `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` — my.telegram.org (Telethon용)
-- `GEMINI_API_KEY` / `GROQ_API_KEY` / `DEEPSEEK_API_KEY` — AI 요약용
+### 1번 파트 — 투자 정보 센터
+| 파트 | 이름 | 설명 | 상태 |
+|------|------|------|------|
+| A | 뉴스 & 이슈 수집기 | DART, 한경, Reuters 등 자동 수집 → 요약 → 속보 대응 | ✅ 완료 |
+| B | 차트 & 기술적 지표 | 급등 신호 — 거래량, 캔들, 이동평균선, RSI 등 | 🔄 진행 중 |
+| C | 테마 & 종목 스캐너 | 거래량 급증, 상한가/하한가, 테마별 묶음, 수급 | ⏳ 대기 |
+| D | AI 정리 & 요약 | A~C 정보 종합해서 쉬운 말로 정리 | ⏳ 대기 |
+| E | 커뮤니티 감성분석 | 언급량 추적 + 키워드 긍정/부정 판단 | ⏳ 대기 |
+| F | 텔레그램 알림 | 아침 브리핑 + 장중 속보 + 매매 알림 + 마감 보고 | ⏳ 대기 |
+| G | AI 종목 피커 | A~F 분석 후 카테고리별 종목 추천 + "오늘은 쉬자" | ⏳ 대기 |
+| H | 종목 상세 분석 | 텔레그램에서 "A전자 분석해줘" → 종합 분석 답변 | ⏳ 대기 |
 
-## 아키텍처 메모
-- 봇과 채널 리더는 별도 스레드로 동시 실행 (main.py 참고)
-- `channel_reader`는 daemon=True 스레드로 실행
+### 2번 파트 — 매매 로봇 ⭐
+전략 + 안전장치 + 서버/인프라. **자율 매매 실행 파트.**
+
+### 3번 파트 — 테스트 시스템
+백테스트 + 모의투자
+
+### 4번 파트 — 복기 & 학습 시스템
+성적표 + 성공/실패 분석 + 전략 수명 관리 + 로봇 진화
+
+---
+
+## 현재 파일 구조
+- `main.py` — 진입점, 로깅 설정, 시작🟢/종료🔴 전송
+- `config.py` — .env에서 설정 로드
+- `telegram_bot/bot.py` — 텔레그램 봇 실행
+- `telegram_bot/sender.py` — send_message(동기) / send_message_async(비동기) / send_photo_async / close_session
+- `news/channel_reader.py` — Telethon 채널 실시간 감시
+- `news/collector.py` — RSS 수집 + 신문 형식 브리핑
+- `news/rss.py` — RSS 파싱 (한국경제, 연합뉴스 활성)
+- `news/summarizer.py` — AI 요약 (simplify_batch로 1회 호출 처리)
+- `news/scheduler.py` — 스케줄러 (07:00 브리핑, 20:00 마감)
+- `news/dart.py` — DART 공시 (비활성화 중)
+- `last_seen.json` — catch-up용 마지막 접속 시간
+- `devlog.md` — 개발 일지 (작업 마무리마다 자동 업데이트)
+
+---
+
+## AI 폴백 체인
+Groq → Gemini → 원문
+- Groq: llama-3.3-70b-versatile, 하루 100k 토큰 (자정 리셋)
+- Gemini: gemini-2.0-flash-lite (⚠️ limit:0 문제 미해결)
+- simplify_batch()로 RSS 제목 전체를 1회 호출 처리 (토큰 절약)
+
+---
+
+## 감시 채널
+- @FastStockNews — 국내 속보
+- @moneythemestock — 테마주
+- @FastStockNewsUSA — 미국 속보
+- @bornlupin — 속보
+- @insidertracking — 프리마켓 뉴스
+
+---
+
+## 절대 하면 안 되는 것
+- API 키, 토큰 등 시크릿 값 코드 하드코딩 금지 (.env만 사용)
+- sender.py 동기/비동기 함수 역할 혼용 금지 (channel_reader=비동기, 스케줄러=동기)
+- 운영 중인 감시 채널 목록 임의 수정 금지 (사용자 확인 필수)
+- `--test` 플래그 없이 운영 봇 직접 실행해서 테스트 금지
+
+---
+
+## 미완료 이슈
+- Gemini 할당량 문제 (limit:0)
+- catch-up `limit=100` → `iter_messages` 교체 필요
+- RSS 중복 체크 URL 기반으로 개선 필요
+
+---
+
+## AI 고도화 로드맵 (수츠케버 논문 기반)
+- [단기] 임베딩 기반 중복 뉴스 필터 (faiss + SQLite)
+- [단기] RAG 맥락형 요약 (과거 뉴스 + 주가 흐름 함께 전달)
+- [중기] 태스크별 모델 분기 (복잡도에 맞는 모델 선택)
+- [중기] 시간대별 채널 동적 가중치
+
+---
+
+## 작업 워크플로
+1. 작업 후: `devlog.md` 하단에 날짜 항목 추가 → `git add devlog.md && git commit && git push`
+2. 실수 발생 시: 아래 목록에 즉시 추가
+
+---
+
+## 하지 않을 것 (실수 누적 목록)
+<!-- 실수가 생길 때마다 여기에 한 줄씩 추가 -->
