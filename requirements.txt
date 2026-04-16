@@ -31,5 +31,4 @@ pytz==2026.1
 yfinance>=1.2.2
 
 # 뉴스 벡터 DB (RAG — 뉴스 학습 & 종목 검색)
-faiss-cpu>=1.7.4
-sentence-transformers>=3.0.0
+# faiss-cpu, sentence-transformers — FAISS 벡터 검색 구현 시 추가 예정
