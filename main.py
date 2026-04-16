@@ -69,12 +69,10 @@ def main():
     except Exception as e:
         print(f"⚠️ 시작 알림 전송 실패: {e}")
 
-    # ── 3. 텔레그램 채널 리더 실행 (별도 스레드) ──
-    # 봇과 채널 리더가 동시에 돌아야 해서 스레드로 분리해요
-    # 스레드 = 두 가지 일을 동시에 처리하는 방법
-    from news.channel_reader import run_channel_reader
-    channel_thread = threading.Thread(target=run_channel_reader, daemon=True)
-    channel_thread.start()
+    # ── 3. 텔레그램 채널 리더 (일시 비활성화 — 리모델링 중)
+    # from news.channel_reader import run_channel_reader
+    # channel_thread = threading.Thread(target=run_channel_reader, daemon=True)
+    # channel_thread.start()
 
     # ── 4. 봇 실행 ──────────────────────────
     try:
