@@ -24,10 +24,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     await update.message.reply_text(
         "안녕하세요! 저는 소리(SORI)예요 🎵\n"
-        "주식 정보를 실시간으로 알려드릴게요!\n\n"
+        "종목명이나 코드를 보내면 매수/매도/관망을 분석해드려요!\n\n"
         "사용 가능한 명령어:\n"
-        "/start - 봇 시작\n"
-        "/ping - 봇이 살아있는지 확인"
+        "/analyze [종목명or코드] - 종목 분석\n"
+        "/ping - 봇 상태 확인\n\n"
+        "예시: 삼성전자 / 005930 / 삼성전자 분석해줘"
     )
 
 
@@ -41,8 +42,8 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /분석 [종목명or코드] 또는 그냥 종목명/코드 입력 시 실행.
-    예: /분석 삼성전자  /  005930  /  삼성전자
+    /analyze [종목명or코드] 또는 그냥 종목명/코드 입력 시 실행.
+    예: /analyze 삼성전자  /  005930  /  삼성전자
     """
     # /분석 뒤 인자 or 메시지 전체
     if context.args:
@@ -133,7 +134,7 @@ def run_bot():
         # 명령어 핸들러 등록
         app.add_handler(CommandHandler("start", start_command))
         app.add_handler(CommandHandler("ping", ping_command))
-        app.add_handler(CommandHandler("분석", analyze_command))
+        app.add_handler(CommandHandler("analyze", analyze_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
