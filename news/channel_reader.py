@@ -1,32 +1,23 @@
 # channel_reader.py
-# 텔레그램 속보 채널 실시간 감시 + catch-up(컴퓨터 꺼진 동안 쌓인 메시지 복구)
+# 텔레그램 속보 채널 ��시 → news_db 저장 전용
 #
 # 동작 방식:
 #   1. 시작 시: last_seen.json 기준으로 쌓인 메시지 일괄 수집 (catch-up)
 #   2. catch-up 완료 후: 실시간 이벤트 리스너로 신규 메시지 감시
-#   3. 모든 메시지 → news_db에 저장 (오후 3시 추천에 활용)
-#   4. 07:00~24:00: 속보 즉시 전달
-#   5. 00:00~07:00: 버퍼에 저장 → 07:00 아침 요약에 포함
+#   3. 모든 메시지 → news_db에 저장 (스케줄 잡에서 활용)
+#
+# ※ 유저에게 직접 전송하지 않음 — 스케줄러(07:00/14:00/15:00)에서 분석 후 전달
 
 import asyncio
 import logging
-import threading
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-import pytz
 from config import TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_SESSION_STRING
-from telegram_bot.sender import send_message_async, send_photo_async, close_session
 
 logger = logging.getLogger("sori.channel_reader")
-
-_KST = pytz.timezone("Asia/Seoul")
-
-# 새벽 버퍼 (00:00~07:00 KST 동안 쌓인 메시지)
-_overnight_buffer: list[dict] = []
-_overnight_lock = threading.Lock()
 
 WATCH_CHANNELS = [
     "@FastStockNews",       # 🔴 최우선 — 국내 주식 속보
@@ -70,18 +61,6 @@ def _save_last_seen(dt: datetime):
     except Exception as e:
         logger.warning("last_seen 저장 실패: %s", e)
 
-
-def _is_quiet_hours() -> bool:
-    """KST 00:00~07:00 사이면 True"""
-    return 0 <= datetime.now(tz=_KST).hour < 7
-
-
-def flush_overnight_buffer() -> list[dict]:
-    """새벽 버퍼 반환 후 초기화 — scheduler에서 07:00에 호출"""
-    with _overnight_lock:
-        items = list(_overnight_buffer)
-        _overnight_buffer.clear()
-    return items
 
 
 def _save_to_news_db(text: str, topic: str):
@@ -181,37 +160,14 @@ async def start_channel_reader():
 
 
 async def _handle_channel_message(event, topic: str):
+    """채널 메시지 → news_db에 저장만. 유저에게 직접 전송 안 함."""
     try:
-        msg = event.message
-        message_text = msg.text or ""
-        has_photo = msg.photo is not None
-
-        # 새벽(00:00~07:00): 버퍼에 저장, 07:00 요약으로 전달
-        if _is_quiet_hours():
-            if message_text or has_photo:
-                with _overnight_lock:
-                    _overnight_buffer.append({"topic": topic, "text": message_text})
-                print(f"🌙 [{topic}] 새벽 버퍼 저장 ({len(_overnight_buffer)}건)")
-            return
-
-        # 모든 메시지 → news_db 저장 (시간대 무관)
+        message_text = event.message.text or ""
         if message_text:
             _save_to_news_db(message_text, topic)
             _save_last_seen(datetime.now(timezone.utc))
-
-        # 주간(07:00~24:00): 즉시 전달
-        header = f"⚡️ <b>[{topic}]</b>"
-        if has_photo:
-            print(f"📸 [{topic}] 사진 메시지")
-            photo_bytes = await _client.download_media(msg, bytes)
-            caption = f"{header}\n\n{message_text}" if message_text else header
-            await send_photo_async(photo_bytes, caption)
-        elif message_text:
-            print(f"📩 [{topic}] {message_text[:80]}...")
-            await send_message_async(f"{header}\n\n{message_text}")
-
     except Exception as e:
-        logger.error("채널 메시지 처리 오류: %s", e, exc_info=True)
+        logger.error("채널 메시지 처리 오류: %s", e)
 
 
 def run_channel_reader():
@@ -222,5 +178,4 @@ def run_channel_reader():
     except KeyboardInterrupt:
         pass
     finally:
-        loop.run_until_complete(close_session())
         loop.close()

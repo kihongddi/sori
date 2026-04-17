@@ -1,11 +1,10 @@
 # scheduler.py
-# 자동 스케줄 관리
+# 자동 스케줄 관리 — 하루 3회
 #
 # 타임라인:
-#   07:00 — 새벽 속보 요약 (00:00~07:00 버퍼) + 아침 브리핑 (텔레그램 뉴스 DB)
-#   14:50 — 뉴스 다이제스트 (AI 종목별 호재/악재 맵)
-#   15:00 — 오버나이트 스윙 종목 추천 (핀업 테마 + 뉴스 + 학습 반영)
-#   16:00 — T+1 백테스트 + AI 학습 보고서
+#   07:00 — 아침 리뷰 (전날 추천 백테스트 + 학습 보고서 + 뉴스 요약)
+#   14:00 — 뉴스 다이제스트 (AI 종목별 호재/악재 맵)
+#   15:00 — 오버나이트 스윙 종목 추천 (테마 + 뉴스 + 학습 반영)
 
 import asyncio
 from datetime import time
@@ -23,41 +22,43 @@ def _run_sync(func, *args):
     return loop.run_in_executor(None, func, *args)
 
 
-async def job_overnight_summary(context: ContextTypes.DEFAULT_TYPE):
-    """매일 07:00 — 새벽(00:00~07:00) 동안 버퍼에 쌓인 속보 요약"""
-    from news.channel_reader import flush_overnight_buffer
-    items = flush_overnight_buffer()
+async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
+    """
+    매일 07:00 — 아침 리뷰
+    1. 전날 추천 종목 T+1 백테스트 결과 (있으면)
+    2. 학습 보고서
+    3. 뉴스 요약 (전날 15:00 이후 ~ 오늘 07:00)
+    """
+    # 1. 백테스트 평가
+    from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
 
-    texts = [f"[{item['topic']}] {item['text']}" for item in items if item.get("text")]
-    if not texts:
-        return
+    results = await _run_sync(evaluate_yesterday)
+    if results:
+        report = await _run_sync(get_report, 7)
+        if report:
+            await _run_sync(send_message, report)
 
-    # AI 요약은 무거운 블로킹 호출 → executor
-    summary = await _run_sync(summarize_catchup, texts)
-    if summary:
-        await _run_sync(send_message, f"🌙 <b>[새벽 속보 요약 {len(texts)}건]</b>\n\n{summary}")
+        learning = await _run_sync(generate_learning_report, results)
+        if learning:
+            header = "🎓 <b>[학습 보고서]</b> 어제 추천 분석\n\n"
+            full = header + learning
+            chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
+            for chunk in chunks:
+                await _run_sync(send_message, chunk)
 
-
-async def job_morning_briefing(context: ContextTypes.DEFAULT_TYPE):
-    """매일 07:00 — 텔레그램 뉴스 DB 기반 아침 브리핑."""
+    # 2. 뉴스 요약
     from news.news_db import get_today_news
-    from datetime import datetime, timedelta
-
-    # 어제 15:00 ~ 오늘 07:00 사이 뉴스 (전날 장후 + 새벽)
     news = await _run_sync(get_today_news, 50)
-    if not news:
-        # 오늘 뉴스 없으면 어제 뉴스라도
-        return
+    if news:
+        texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
+        if texts:
+            summary = await _run_sync(summarize_catchup, texts)
+            if summary:
+                await _run_sync(send_message,
+                    f"📰 <b>[아침 뉴스 요약]</b> {len(texts)}건\n\n{summary}"
+                )
 
-    texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
-    if not texts:
-        return
 
-    summary = await _run_sync(summarize_catchup, texts)
-    if summary:
-        await _run_sync(send_message,
-            f"📰 <b>[아침 브리핑]</b> 뉴스 {len(texts)}건 요약\n\n{summary}"
-        )
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
@@ -235,40 +236,16 @@ def _get_today_str() -> str:
     return datetime.now(tz=_KST).strftime("%Y-%m-%d (%a)")
 
 
-async def job_backtest_evaluate(context: ContextTypes.DEFAULT_TYPE):
-    """매일 16:00 — 어제 추천 T+1 평가 + 학습 보고서 생성."""
-    from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
-
-    results = await _run_sync(evaluate_yesterday)
-    if not results:
-        return  # 어제 추천 없거나 이미 평가됨
-
-    # 1. 성적표 전송
-    report = await _run_sync(get_report, 7)
-    if report:
-        await _run_sync(send_message, report)
-
-    # 2. AI 학습 보고서 생성 + 전송
-    learning = await _run_sync(generate_learning_report, results)
-    if learning:
-        header = "🎓 <b>[학습 보고서]</b> 어제 추천 분석\n\n"
-        full = header + learning
-        chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
-        for chunk in chunks:
-            await _run_sync(send_message, chunk)
 
 
 def setup_jobs(application):
     job_queue = application.job_queue
 
-    job_queue.run_daily(job_overnight_summary,    time=time(7, 0,   tzinfo=_KST), name="새벽속보요약")
-    job_queue.run_daily(job_morning_briefing,     time=time(7, 5,   tzinfo=_KST), name="아침브리핑")
-    job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), name="뉴스다이제스트")
+    job_queue.run_daily(job_morning_review,       time=time(7, 0,   tzinfo=_KST), name="아침리뷰")
+    job_queue.run_daily(job_news_digest,          time=time(14, 0,  tzinfo=_KST), name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), name="오버나이트추천")
-    job_queue.run_daily(job_backtest_evaluate,    time=time(16, 0,  tzinfo=_KST), name="백테스트평가")
 
     print("✅ 자동 스케줄 등록 완료!")
-    print("   - 07:00 새벽 속보 요약 + 아침 브리핑 (텔레그램 뉴스 기반)")
-    print("   - 14:50 뉴스 다이제스트 생성 (AI 종목별 호재/악재)")
-    print("   - 15:00 오버나이트 스윙 종목 추천")
-    print("   - 16:00 T+1 백테스트 + 학습 보고서")
+    print("   - 07:00 아침 리뷰 (전날 ��천 백테스트 + 학습 보고서 + 뉴스 요약)")
+    print("   - 14:00 뉴스 다이제스트 (AI 종목별 호재/악재)")
+    print("   - 15:00 오버나이트 스윙 종목 추���")
