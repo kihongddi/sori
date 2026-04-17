@@ -2,19 +2,18 @@
 # 자동 스케줄 관리
 #
 # 타임라인:
-#   07:00 — 새벽 속보 요약 (00:00~07:00 버퍼) + RSS 뉴스 브리핑
-#   15:00 — 오버나이트 스윙 종목 추천 (핀업 테마 + 뉴스 분석)
+#   07:00 — 새벽 속보 요약 (00:00~07:00 버퍼) + 아침 브리핑 (텔레그램 뉴스 DB)
+#   14:50 — 뉴스 다이제스트 (AI 종목별 호재/악재 맵)
+#   15:00 — 오버나이트 스윙 종목 추천 (핀업 테마 + 뉴스 + 학습 반영)
+#   16:00 — T+1 백테스트 + AI 학습 보고서
 
 import asyncio
 from datetime import time
 from telegram.ext import ContextTypes
-from news.rss import get_rss_news
-from news.collector import _send_rss_briefing
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message
 import pytz
 
-_sent_rss_hashes = set()
 _KST = pytz.timezone("Asia/Seoul")
 
 
@@ -39,16 +38,26 @@ async def job_overnight_summary(context: ContextTypes.DEFAULT_TYPE):
         await _run_sync(send_message, f"🌙 <b>[새벽 속보 요약 {len(texts)}건]</b>\n\n{summary}")
 
 
-async def job_rss_check(context: ContextTypes.DEFAULT_TYPE):
-    """매일 07:00 — RSS 뉴스 브리핑"""
-    articles = await _run_sync(get_rss_news, 30)
+async def job_morning_briefing(context: ContextTypes.DEFAULT_TYPE):
+    """매일 07:00 — 텔레그램 뉴스 DB 기반 아침 브리핑."""
+    from news.news_db import get_today_news
+    from datetime import datetime, timedelta
 
-    new_articles = [a for a in articles if a.get("hash") and a["hash"] not in _sent_rss_hashes]
-    for a in new_articles:
-        _sent_rss_hashes.add(a["hash"])
+    # 어제 15:00 ~ 오늘 07:00 사이 뉴스 (전날 장후 + 새벽)
+    news = await _run_sync(get_today_news, 50)
+    if not news:
+        # 오늘 뉴스 없으면 어제 뉴스라도
+        return
 
-    if new_articles:
-        await _run_sync(_send_rss_briefing, new_articles)
+    texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
+    if not texts:
+        return
+
+    summary = await _run_sync(summarize_catchup, texts)
+    if summary:
+        await _run_sync(send_message,
+            f"📰 <b>[아침 브리핑]</b> 뉴스 {len(texts)}건 요약\n\n{summary}"
+        )
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
@@ -253,13 +262,13 @@ def setup_jobs(application):
     job_queue = application.job_queue
 
     job_queue.run_daily(job_overnight_summary,    time=time(7, 0,   tzinfo=_KST), name="새벽속보요약")
-    job_queue.run_daily(job_rss_check,            time=time(7, 0,   tzinfo=_KST), name="RSS체크")
+    job_queue.run_daily(job_morning_briefing,     time=time(7, 5,   tzinfo=_KST), name="아침브리핑")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), name="오버나이트추천")
     job_queue.run_daily(job_backtest_evaluate,    time=time(16, 0,  tzinfo=_KST), name="백테스트평가")
 
     print("✅ 자동 스케줄 등록 완료!")
-    print("   - 07:00 새벽 속보 요약 + RSS 브리핑")
+    print("   - 07:00 새벽 속보 요약 + 아침 브리핑 (텔레그램 뉴스 기반)")
     print("   - 14:50 뉴스 다이제스트 생성 (AI 종목별 호재/악재)")
     print("   - 15:00 오버나이트 스윙 종목 추천")
-    print("   - 16:00 전일 추천 T+1 백테스트 평가")
+    print("   - 16:00 T+1 백테스트 + 학습 보고서")

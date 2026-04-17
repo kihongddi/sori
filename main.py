@@ -83,18 +83,21 @@ def main():
 
 def run_news_test():
     """
-    뉴스 수집 테스트 함수예요.
-    DART API 키 발급 후 이걸로 먼저 테스트해보세요.
+    뉴스 테스트 — 텔레그램 news_db 기반 브리핑.
 
     실행: py main.py --test
     """
-    print("\n🧪 뉴스 수집 테스트 모드")
+    print("\n🧪 뉴스 테스트 모드")
     print("-" * 40)
 
-    from news.collector import run_morning_briefing
-    run_morning_briefing()
+    from news.news_db import get_today_news, get_news_count
+    print(f"news_db 전체: {get_news_count()}건")
+    today = get_today_news(20)
+    print(f"오늘 뉴스: {len(today)}건")
+    for n in today[:10]:
+        print(f"  [{n.get('source','')}] {n['title'][:60]}")
 
-    print("\n✅ 테스트 완료! 텔레그램을 확인해보세요.")
+    print("\n✅ 테스트 완료!")
 
 
 if __name__ == "__main__":
