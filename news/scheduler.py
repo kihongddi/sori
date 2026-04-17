@@ -51,15 +51,25 @@ async def job_rss_check(context: ContextTypes.DEFAULT_TYPE):
         await _run_sync(_send_rss_briefing, new_articles)
 
 
+async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
+    """매일 14:50 — 뉴스 다이제스트 생성 (AI 1회 호출)."""
+    from news.digest import build_daily_digest, get_digest_summary
+
+    digest = await _run_sync(build_daily_digest)
+    if digest:
+        summary = get_digest_summary()
+        await _run_sync(send_message, summary)
+
+
 async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     """
     매일 15:00 — 오버나이트 스윙 종목 추천.
 
     흐름:
-      1. 핀업 → 오늘 상승 테마 목록 수집
-      2. 테마 구성 종목 수집
-      3. 거래대금/거래량/체결강도로 스크리닝
-      4. 뉴스 DB에서 관련 뉴스 검색 (RAG)
+      1. 뉴스 다이제스트 확인 (14:50에 생성됨)
+      2. 핀업 → 오늘 상승 테마 목록 수집
+      3. 테마 구성 종목 수집
+      4. 거래대금/거래량/체결강도/수급/뉴스로 스크리닝
       5. AI 분석 → 종목별 단기 매매 리포트
       6. 텔레그램 전송
     """
@@ -78,17 +88,27 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             await _run_sync(send_message, "⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
             return
 
-        # 2. 스크리닝 — 2-bucket (메인 + 상한가 고위험)
+        # 2. 스크리닝 (메인 + 고위험 + 하드 제외)
         from stock.screener import screen_stocks
         buckets = await loop.run_in_executor(
-            None, lambda: screen_stocks(candidates, main_top_n=5, sanghan_top_n=3)
+            None, lambda: screen_stocks(candidates, main_top_n=5, high_risk_top_n=3)
         )
 
         main_stocks    = buckets.get("main", [])
-        sanghan_stocks = buckets.get("sanghan", [])
+        high_risk      = buckets.get("high_risk", [])
+        filtered_out   = buckets.get("filtered_out", [])
 
-        if not main_stocks and not sanghan_stocks:
-            await _run_sync(send_message, "⚠️ 오늘은 스크리닝 조건을 통과한 종목이 없어요. (거래대금 50억↑, 거래량 2배↑)")
+        if not main_stocks and not high_risk:
+            filter_summary = ""
+            if filtered_out:
+                filter_summary = "\n\n<b>필터링 사유:</b>\n" + "\n".join(
+                    f"  ✗ {f['name']}: {f['reason']}" for f in filtered_out[:10]
+                )
+            await _run_sync(send_message,
+                f"⚠️ 오늘은 필터를 통과한 종목이 없어요.\n"
+                f"(거래대금↑ + 거래량↑ + 수급↑ + MA5↑ + 상한가✗)"
+                f"{filter_summary}"
+            )
             return
 
         # 3. 오늘 상승 테마 요약 헤더
@@ -97,59 +117,103 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"  #{t['rank']} {t['keyword']} <b>{t['diff']:+.1f}%</b>"
             for t in themes
         )
+
+        filter_note = ""
+        if filtered_out:
+            filter_note = f"\n🚫 하드 필터 제외 {len(filtered_out)}종목"
+
         header = (
             f"📊 <b>[오버나이트 추천] {_get_today_str()}</b>\n\n"
             f"🔥 오늘 상승 테마\n{theme_summary}\n\n"
             f"─────────────────────\n"
             f"오늘 종가(15:20~15:30) 매수 → 내일 <b>08:00 프장</b> 또는 <b>09:00 본장</b> 급등 시 매도\n\n"
-            f"📌 메인 추천 {len(main_stocks)}종목 (테마 2차 수혜주) + "
-            f"⚠️ 고위험 {len(sanghan_stocks)}종목 (상한가 연속)"
+            f"📌 메인 추천 {len(main_stocks)}종목"
+            + (f" + ⚠️ 고위험 {len(high_risk)}종목" if high_risk else "")
+            + filter_note
         )
         await _run_sync(send_message, header)
 
-        # 4. 종목별 리포트
+        # 4. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
         from stock.analyzer import analyze_swing
         from news.news_db import search_news
+        from stock.backtest import record_recommendation
 
-        async def _send_report(stock, label):
+        async def _analyze_and_send(stock, label_prefix, is_high_risk=False):
+            """AI 리포트 생성 + 보류 판정 체크 + 전송. 승인되면 True 반환."""
             news_snippets = await loop.run_in_executor(
                 None, lambda n=stock["name"]: search_news(n, limit=5)
             )
             report = await analyze_swing(stock, news_snippets)
-            full = label + report
-            chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
-            for chunk in chunks:
-                await _run_sync(send_message, chunk)
 
-        # 추천 기록 → 백테스트용
-        from stock.backtest import record_recommendation
-        for stock in main_stocks + sanghan_stocks:
+            # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크
+            first_300 = report[:300] if report else ""
+            is_rejected = any(kw in first_300 for kw in ["보류", "위험", "매수 부적합", "진입 부적합"])
+
+            if is_rejected:
+                reject_line = report.split("\n")[0] if report else "AI 판정: 보류"
+                await _run_sync(send_message,
+                    f"🚫 <b>{label_prefix} {stock.get('name','?')}</b> — AI 판정 보류\n{reject_line}"
+                )
+                return False
+
+            # 승인 → 백테스트 기록 + 리포트 전송
             await _run_sync(record_recommendation, stock)
 
-        # 메인 추천
-        if main_stocks:
-            await _run_sync(send_message, f"━━━━━━━━━━━━━━━━━━━━\n📈 <b>메인 추천 — 테마 2차 수혜주</b>\n(테마는 뜨겁지만 아직 덜 오른 종목)")
-            for i, stock in enumerate(main_stocks, 1):
-                await _send_report(stock, f"<b>[메인 {i}/{len(main_stocks)}]</b> ")
+            # 고위험이면 경고 딱지 추가
+            warning_tag = ""
+            if is_high_risk and stock.get("risk_warnings"):
+                warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
-        # 고위험 상한가
-        if sanghan_stocks:
+            full = f"<b>{label_prefix}</b> {warning_tag}" + report
+            chunks = [full[j:j+4096] for j in range(0, len(full), 4096)]
+            for chunk in chunks:
+                await _run_sync(send_message, chunk)
+            return True
+
+        # ── 메인 추천 ──
+        approved_main = 0
+        if main_stocks:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚠️ <b>고위험 — 상한가 연속 도박</b>\n"
-                f"(+29~30% 종목 / 내일 갭상승 vs 차익실현 반반)\n"
-                f"시드의 10% 이하로만 접근 권장"
+                f"📈 <b>메인 추천 — 안전 필터 통과</b>\n"
+                f"(수급 양호 + RSI 정상 + 급등 미해당)"
             )
-            for i, stock in enumerate(sanghan_stocks, 1):
-                await _send_report(stock, f"<b>[고위험 {i}/{len(sanghan_stocks)}]</b> ")
+            for i, stock in enumerate(main_stocks, 1):
+                ok = await _analyze_and_send(stock, f"[메인 {i}/{len(main_stocks)}]")
+                if ok:
+                    approved_main += 1
 
-        await _run_sync(send_message,
-            "✅ <b>추천 완료</b>\n\n"
-            "📌 <b>매매 원칙 리마인드</b>\n"
-            "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
-            "2. 한 종목 시드의 <b>51% 이상 투자 금지</b>\n"
-            "3. 매도는 <b>최대 보유수량 20% 단위</b> 분할매도"
-        )
+        # ── 고위험 종목 ──
+        approved_risk = 0
+        if high_risk:
+            await _run_sync(send_message,
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ <b>고위험 — 되돌림 주의</b>\n"
+                f"(RSI 과매수 또는 당일 +15%↑ 급등)\n"
+                f"<b>소액만 접근, 프장 즉시 매도 권장</b>"
+            )
+            for i, stock in enumerate(high_risk, 1):
+                ok = await _analyze_and_send(
+                    stock, f"[고위험 {i}/{len(high_risk)}]", is_high_risk=True
+                )
+                if ok:
+                    approved_risk += 1
+
+        total_approved = approved_main + approved_risk
+        if total_approved == 0:
+            await _run_sync(send_message,
+                "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
+                "오늘은 쉬어가는 날!"
+            )
+        else:
+            await _run_sync(send_message,
+                f"✅ <b>추천 완료 (메인 {approved_main} + 고위험 {approved_risk})</b>\n\n"
+                "📌 <b>매매 원칙 리마인드</b>\n"
+                "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
+                "2. 한 종목 시드의 <b>51% 이상 투자 금지</b>\n"
+                "3. 매도는 <b>최대 보유수량 20% 단위</b> 분할매도\n"
+                "4. ⚠️ 고위험 종목은 <b>시드 10% 이하</b>, 프장 즉시 매도"
+            )
 
     except Exception as e:
         import traceback
@@ -163,27 +227,39 @@ def _get_today_str() -> str:
 
 
 async def job_backtest_evaluate(context: ContextTypes.DEFAULT_TYPE):
-    """매일 16:00 — 어제 추천 종목 T+1 결과 평가 + 성적표 전송."""
-    from stock.backtest import evaluate_yesterday, get_report
+    """매일 16:00 — 어제 추천 T+1 평가 + 학습 보고서 생성."""
+    from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
 
     results = await _run_sync(evaluate_yesterday)
     if not results:
         return  # 어제 추천 없거나 이미 평가됨
 
+    # 1. 성적표 전송
     report = await _run_sync(get_report, 7)
     if report:
         await _run_sync(send_message, report)
+
+    # 2. AI 학습 보고서 생성 + 전송
+    learning = await _run_sync(generate_learning_report, results)
+    if learning:
+        header = "🎓 <b>[학습 보고서]</b> 어제 추천 분석\n\n"
+        full = header + learning
+        chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
+        for chunk in chunks:
+            await _run_sync(send_message, chunk)
 
 
 def setup_jobs(application):
     job_queue = application.job_queue
 
-    job_queue.run_daily(job_overnight_summary,    time=time(7, 0,  tzinfo=_KST), name="새벽속보요약")
-    job_queue.run_daily(job_rss_check,            time=time(7, 0,  tzinfo=_KST), name="RSS체크")
-    job_queue.run_daily(job_swing_recommendation, time=time(15, 0, tzinfo=_KST), name="오버나이트추천")
-    job_queue.run_daily(job_backtest_evaluate,    time=time(16, 0, tzinfo=_KST), name="백테스트평가")
+    job_queue.run_daily(job_overnight_summary,    time=time(7, 0,   tzinfo=_KST), name="새벽속보요약")
+    job_queue.run_daily(job_rss_check,            time=time(7, 0,   tzinfo=_KST), name="RSS체크")
+    job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), name="뉴스다이제스트")
+    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), name="오버나이트추천")
+    job_queue.run_daily(job_backtest_evaluate,    time=time(16, 0,  tzinfo=_KST), name="백테스트평가")
 
     print("✅ 자동 스케줄 등록 완료!")
     print("   - 07:00 새벽 속보 요약 + RSS 브리핑")
+    print("   - 14:50 뉴스 다이제스트 생성 (AI 종목별 호재/악재)")
     print("   - 15:00 오버나이트 스윙 종목 추천")
     print("   - 16:00 전일 추천 T+1 백테스트 평가")

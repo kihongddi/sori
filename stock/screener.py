@@ -1,15 +1,17 @@
 # stock/screener.py
 # 오버나이트 스윙 종목 스크리너
 #
-# 2-Bucket 구조:
-#   [메인] 테마 2차 수혜주 — 테마는 뜨겁지만 종목은 아직 덜 오른 것 (catch-up 기대)
-#          조건: stock_diff < 29%, catch_up_gap(테마-종목) > 5%p, 거래량 3배↑
-#   [고위험] 상한가 연속 — +29~30% 종목 별도 표시 + 경고
-#          내일 갭상승 vs 차익실현 갭다운 반반, 시총 500억 이상만
+# 단일 버킷 구조 (2026-04-17 개편):
+#   테마 2차 수혜주 — 테마는 뜨겁지만 종목은 아직 덜 오른 것 (catch-up 기대)
+#
+# 안전 필터 (04-17 추가):
+#   1. 외국인+기관 순매수 체크 — 둘 다 순매도면 제외 (개미 추격매수 방지)
+#   2. 종가 > MA5 — 단기 추세 이탈 종목 제외
+#   3. RSI < 75 — 과매수 구간 진입 종목 제외
+#   4. 상한가(+29%↑) 종목 전면 제외 — 기대값 음수
 #
 # 정렬 기준:
-#   메인: catch_up_gap(30%) + 거래대금(35%) + 거래량비율(25%) + 체결강도(10%)
-#   고위험: 거래대금(50%) + 시가총액(30%) + 거래량비율(20%)
+#   수급점수(30%) + catch_up_gap(20%) + 거래대금(25%) + 거래량비율(15%) + 체결강도(10%)
 #
 # 시간외 거래 가능 시간:
 #   일반 종목: 장전 08:00~09:00, 장후 15:40~18:00
@@ -18,15 +20,17 @@
 
 import re
 import logging
-from stock.data import get_ohlcv, _get_naver_integration
+from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw
+from news.digest import lookup_stock as lookup_news_digest
 
 logger = logging.getLogger("sori.stock.screener")
 
 MIN_TRADING_VALUE   = 5_000_000_000    # 50억 이상 (유동성 필터)
-SANGHAN_THRESHOLD   = 29.0             # 상한가 기준 등락률
+SANGHAN_THRESHOLD   = 29.0             # 상한가 → 전면 제외
 MIN_CATCHUP_GAP     = 3.0             # 테마-종목 최소 gap (메인 조건)
 MIN_VOLUME_RATIO    = 2.0             # 20일 평균 대비 최소 거래량 배율
-MIN_MARKET_CAP_SANGHAN = 50_000_000_000  # 상한가 종목 최소 시총 500억
+MAX_RSI_MAIN        = 75.0             # RSI 이 이상 → 고위험 분류
+HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위험 분류
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
 
@@ -120,7 +124,7 @@ def _calc_execution_strength_fallback(row) -> float:
 
 
 def enrich_stock(stock: dict) -> dict:
-    """Naver API + OHLCV로 거래대금/거래량/체결강도/시총 보강."""
+    """Naver API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
     code     = stock["stock_code"]
     enriched = dict(stock)
 
@@ -152,7 +156,18 @@ def enrich_stock(stock: dict) -> dict:
     # ── 체결강도 (네이버 호가 실데이터 우선, OHLCV 폴백) ──
     enriched["execution_strength"] = _get_buy_ratio(code)
 
-    # ── OHLCV — 거래량비율 ────────────────────
+    # ── 투자자 수급 (외국인/기관/개인 raw int) ──
+    try:
+        inv_raw = get_investor_trading_raw(code, days=3)
+        enriched["inv_foreign"] = inv_raw.get("foreign", 0)
+        enriched["inv_inst"]    = inv_raw.get("inst", 0)
+        enriched["inv_indiv"]   = inv_raw.get("indiv", 0)
+    except Exception:
+        enriched["inv_foreign"] = 0
+        enriched["inv_inst"]    = 0
+        enriched["inv_indiv"]   = 0
+
+    # ── OHLCV — 거래량비율 + RSI + MA5 ────────
     try:
         df = get_ohlcv(code, days=30)
         if not df.empty:
@@ -164,13 +179,36 @@ def enrich_stock(stock: dict) -> dict:
             today_vol = float(latest["Volume"]) if float(latest["Volume"]) > 0 else float(enriched.get("volume", 0))
             enriched["volume_ratio20"] = round(today_vol / avg20, 2) if avg20 > 0 else 0
             enriched["close_price"]    = int(latest["Close"])
+
+            # MA5 — 종가가 5일선 위인지
+            if len(df) >= 5:
+                ma5 = float(df["Close"].rolling(5).mean().iloc[-1])
+                enriched["ma5"] = round(ma5, 0)
+                enriched["above_ma5"] = float(latest["Close"]) > ma5
+            else:
+                enriched["above_ma5"] = True  # 데이터 부족 시 통과
+
+            # RSI(14) — 과매수 체크
+            if len(df) >= 15:
+                delta = df["Close"].diff()
+                gain  = delta.clip(lower=0).rolling(14).mean()
+                loss  = (-delta.clip(upper=0)).rolling(14).mean()
+                rs    = gain / loss
+                rsi_val = float((100 - 100 / (1 + rs)).iloc[-1])
+                enriched["rsi"] = round(rsi_val, 2)
+            else:
+                enriched["rsi"] = 50.0  # 데이터 부족 시 중립
         else:
             enriched.setdefault("execution_strength", 50.0)
             enriched.setdefault("volume_ratio20", 0)
+            enriched["above_ma5"] = True
+            enriched["rsi"] = 50.0
     except Exception as e:
         logger.warning("OHLCV enrich 실패 (%s): %s", code, e)
         enriched.setdefault("execution_strength", 50.0)
         enriched.setdefault("volume_ratio20", 0)
+        enriched["above_ma5"] = True
+        enriched["rsi"] = 50.0
 
     # ── 상한가 여부 ──────────────────────────
     enriched["is_sanghan"] = enriched.get("stock_diff", 0) >= SANGHAN_THRESHOLD
@@ -190,67 +228,147 @@ def screen_stocks(
     candidates: list[dict],
     min_trading_value: int = MIN_TRADING_VALUE,
     main_top_n: int = 5,
-    sanghan_top_n: int = 3,
+    high_risk_top_n: int = 3,
 ) -> dict:
     """
-    2-Bucket 스크리닝.
+    2-Bucket 스크리닝 (2026-04-17 개편).
+
+    하드 제외 (절대 추천 안 함):
+      1. 상한가(+29%↑) → 기대값 음수
+      2. 거래대금 50억 미만 → 유동성 부족
+      3. 거래량 20일평균 2배 미만 → 수급 미유입
+      4. 외국인+기관 둘 다 순매도 → 개미 추격매수
+      5. 종가 < MA5 → 단기 추세 이탈
+
+    소프트 경고 → 고위험 버킷 (제외 대신 경고 딱지):
+      - RSI > 75 → 과매수 경고
+      - 당일 등락률 +15%↑ → 급등 후 되돌림 경고
 
     반환:
       {
-        "main":    [...],   # 테마 2차 수혜주 (메인 추천)
-        "sanghan": [...],   # 상한가 고위험 종목
+        "main":         [...],  # 안전 필터 전체 통과
+        "high_risk":    [...],  # 하드 통과 + 소프트 경고
+        "filtered_out": [...],  # 하드 제외 사유 로그
       }
     """
-    main_pool    = []
-    sanghan_pool = []
+    main_pool     = []
+    high_risk_pool = []
+    filtered_out  = []
     total = len(candidates)
 
     for i, stock in enumerate(candidates, 1):
-        logger.info("스크리닝 중 (%d/%d): %s", i, total, stock.get("name", stock.get("stock_code")))
+        name = stock.get("name", stock.get("stock_code"))
+        logger.info("스크리닝 중 (%d/%d): %s", i, total, name)
         e = enrich_stock(stock)
 
         tv  = e.get("trading_value", 0)
         vr  = e.get("volume_ratio20", 0)
         es  = e.get("execution_strength", 50)
         gap = e.get("catchup_gap", 0)
-        cap = e.get("market_cap_raw", 0)
+        stock_diff = e.get("stock_diff", 0)
 
-        if tv < min_trading_value:
-            continue   # 유동성 부족 → 전면 제외
+        # ════════════════════════════════════
+        # 하드 제외 — 이건 진짜 안 된다
+        # ════════════════════════════════════
 
+        # 1. 상한가 전면 제외
         if e["is_sanghan"]:
-            # ── 상한가 버킷 ──────────────────
-            # 시총 500억 미만 소형 상한가 → 세력 조작 위험, 제외
-            if cap < MIN_MARKET_CAP_SANGHAN:
-                continue
-            score = (
-                min(100, tv / 1_000_000_000) * 0.50 +
-                min(100, cap / 10_000_000_000) * 0.30 +
-                min(100, vr * 20) * 0.20
-            )
-            e["screen_score"] = round(score, 1)
-            e["bucket"] = "sanghan"
-            sanghan_pool.append(e)
+            filtered_out.append({"name": name, "reason": f"상한가 제외 ({stock_diff:+.1f}%)"})
+            continue
 
+        # 2. 유동성 부족
+        if tv < min_trading_value:
+            filtered_out.append({"name": name, "reason": f"거래대금 부족 ({tv//100_000_000}억)"})
+            continue
+
+        # 3. 거래량 미달
+        if vr < MIN_VOLUME_RATIO:
+            filtered_out.append({"name": name, "reason": f"거래량 미달 (20일평균 {vr}배)"})
+            continue
+
+        # 4. 외국인+기관 둘 다 순매도
+        inv_f = e.get("inv_foreign", 0)
+        inv_i = e.get("inv_inst", 0)
+        if inv_f < 0 and inv_i < 0:
+            filtered_out.append({
+                "name": name,
+                "reason": f"외국인({inv_f:+,})+기관({inv_i:+,}) 동시 매도"
+            })
+            continue
+
+        # 5. MA5 아래 → 단기 추세 이탈
+        if not e.get("above_ma5", True):
+            filtered_out.append({"name": name, "reason": f"종가 < MA5({e.get('ma5',0):,.0f})"})
+            continue
+
+        # ════════════════════════════════════
+        # 뉴스 다이제스트 조회
+        # ════════════════════════════════════
+        news_info = lookup_news_digest(name)
+        e["news_sentiment"] = news_info.get("sentiment", "없음") if news_info else "없음"
+        e["news_reason"]    = news_info.get("reason", "") if news_info else ""
+
+        # ════════════════════════════════════
+        # 점수 계산 (하드 통과한 종목만)
+        # ════════════════════════════════════
+        supply_score = 0
+        if inv_f > 0:
+            supply_score += 15
+        if inv_i > 0:
+            supply_score += 15
+
+        # 뉴스 가산/감점
+        news_score = 0
+        if e["news_sentiment"] == "호재":
+            news_score = 10
+        elif e["news_sentiment"] == "악재":
+            news_score = -5
+
+        score = (
+            supply_score * 0.25 +
+            max(0, gap) * 0.15 +
+            min(100, tv / 1_000_000_000) * 0.20 +
+            min(100, vr * 20) * 0.15 +
+            es * 0.10 +
+            news_score * 0.15                              # 뉴스 반영 15%
+        )
+        e["screen_score"] = round(score, 1)
+
+        # ════════════════════════════════════
+        # 소프트 경고 → 고위험 버킷
+        # ════════════════════════════════════
+        rsi = e.get("rsi", 50.0)
+        warnings = []
+        if rsi > MAX_RSI_MAIN:
+            warnings.append(f"RSI {rsi:.1f} 과매수")
+        if stock_diff >= HIGH_DAILY_GAIN:
+            warnings.append(f"당일 {stock_diff:+.1f}% 급등")
+        if e["news_sentiment"] == "악재":
+            warnings.append(f"뉴스 악재: {e['news_reason']}")
+
+        if warnings:
+            e["bucket"] = "high_risk"
+            e["risk_warnings"] = warnings
+            high_risk_pool.append(e)
         else:
-            # ── 메인 버킷 (2차 수혜주) ───────
-            # 거래량 2배 미만 → 아직 수급 미유입, 제외
-            if vr < MIN_VOLUME_RATIO:
-                continue
-            score = (
-                max(0, gap) * 0.30 +                   # catch-up gap: 클수록 추격 여지
-                min(100, tv / 1_000_000_000) * 0.35 +  # 거래대금
-                min(100, vr * 20) * 0.25 +              # 거래량 배율
-                es * 0.10                                # 체결강도
-            )
-            e["screen_score"] = round(score, 1)
             e["bucket"] = "main"
             main_pool.append(e)
 
-    main_pool.sort(   key=lambda x: x["screen_score"], reverse=True)
-    sanghan_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+    main_pool.sort(     key=lambda x: x["screen_score"], reverse=True)
+    high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+
+    # 필터링 로그 출력
+    if filtered_out:
+        logger.info("-- hard filtered %d --", len(filtered_out))
+        for f in filtered_out:
+            logger.info("  X %s: %s", f["name"], f["reason"])
+    if high_risk_pool:
+        logger.info("-- high risk %d --", len(high_risk_pool))
+        for h in high_risk_pool:
+            logger.info("  ! %s: %s", h["name"], ", ".join(h.get("risk_warnings", [])))
 
     return {
-        "main":    main_pool[:main_top_n],
-        "sanghan": sanghan_pool[:sanghan_top_n],
+        "main":         main_pool[:main_top_n],
+        "high_risk":    high_risk_pool[:high_risk_top_n],
+        "filtered_out": filtered_out,
     }

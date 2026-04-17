@@ -10,6 +10,16 @@ from stock.indicators import get_all_indicators
 logger = logging.getLogger("sori.stock.analyzer")
 
 
+def _get_learning_context() -> str:
+    """과거 백테스트 학습 교훈을 프롬프트용 텍스트로 반환."""
+    try:
+        from stock.backtest import get_recent_learnings
+        lessons = get_recent_learnings(days=7)
+        return lessons if lessons else "(아직 학습 데이터 없음)"
+    except Exception:
+        return "(학습 데이터 조회 실패)"
+
+
 def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, realtime: dict, news: list[str]) -> str:
     price    = ind.get("price", {})
     ma       = ind.get("ma", {})
@@ -262,7 +272,15 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 ## 관련 뉴스 (오늘 수집)
 {news_text}
 
+## 과거 백테스트 학습 교훈
+{_get_learning_context()}
+
 ## 리포트 작성 지침
+⚠️ 위 학습 교훈을 반드시 반영하세요. 과거에 실패한 패턴과 동일하면 "보류"로 판단하세요.
+⚠️ 첫 줄은 반드시 다음 형식으로 시작하세요:
+"오버나이트 진입 판단: [매수 적합 / 보류 / 위험]"
+이 판단은 아래 지표를 종합한 결론이어야 합니다. 근거 없이 낙관하지 마세요.
+
 아래 항목을 전부 상세히 서술하세요. 절대 요약하지 마세요.
 
 1. **오버나이트 진입 판단** (매수 적합 / 보류 / 위험) + 판단 근거

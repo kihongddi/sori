@@ -207,16 +207,14 @@ def get_fundamental(code: str) -> dict:
 # 투자자별 매매동향 (외국인/기관/개인)
 # ─────────────────────────────────────────
 
-def get_investor_trading(code: str, days: int = 5) -> dict:
-    """최근 N일 외국인/기관/개인 순매수 수량.
-    우선순위: 네이버 모바일 API → pykrx fallback
+def get_investor_trading_raw(code: str, days: int = 5) -> dict:
+    """최근 N일 외국인/기관/개인 순매수 수량 (정수 반환).
+    반환: {"foreign": int, "inst": int, "indiv": int} 또는 빈 dict
     """
-    # ── 네이버 모바일 API (우선) ──────────────
     try:
         data = _get_naver_integration(code)
         trends = data.get("dealTrendInfos", [])
         if trends:
-            # 최근 days일치 합산
             recent = trends[:days]
             def sum_quant(key: str) -> int:
                 total = 0
@@ -227,17 +225,26 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
                     except ValueError:
                         pass
                 return total
-
-            foreign = sum_quant("foreignerPureBuyQuant")
-            inst    = sum_quant("organPureBuyQuant")
-            indiv   = sum_quant("individualPureBuyQuant")
-
-            def fmt(v: int) -> str:
-                return ("+" if v >= 0 else "") + f"{v:,}"
-
-            return {"외국인": fmt(foreign), "기관": fmt(inst), "개인": fmt(indiv)}
+            return {
+                "foreign": sum_quant("foreignerPureBuyQuant"),
+                "inst":    sum_quant("organPureBuyQuant"),
+                "indiv":   sum_quant("individualPureBuyQuant"),
+            }
     except Exception as e:
-        logger.warning("네이버 투자자 동향 파싱 실패 (%s): %s", code, e)
+        logger.warning("네이버 투자자 동향 raw 실패 (%s): %s", code, e)
+    return {}
+
+
+def get_investor_trading(code: str, days: int = 5) -> dict:
+    """최근 N일 외국인/기관/개인 순매수 수량.
+    우선순위: 네이버 모바일 API → pykrx fallback
+    """
+    # ── 네이버 모바일 API (우선) ──────────────
+    raw = get_investor_trading_raw(code, days)
+    if raw:
+        def fmt(v: int) -> str:
+            return ("+" if v >= 0 else "") + f"{v:,}"
+        return {"외국인": fmt(raw["foreign"]), "기관": fmt(raw["inst"]), "개인": fmt(raw["indiv"])}
 
     # ── pykrx fallback ────────────────────────
     if not _PYKRX:
