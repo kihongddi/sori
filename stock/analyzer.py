@@ -227,10 +227,9 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 - 거래대금: {tv_str} | 거래량: {volume:,}주 (20일 평균 대비 {vr20}배)
 - 체결강도(근사): {es}점 (100 초과=매수세 우위, 50=중립, 50 미만=매도세)
 
-## 매매 가능 시간
-- 프리마켓(시간외 단일가): {th_hours.get('premarket_start','08:00')}~09:00
-- 정규장: 09:00~15:30
-- {th_hours.get('note', '')}
+## 매매 가능 시간 ({th_hours.get('market','불명')}{"+ NXT" if th_hours.get('nxt') else ""})
+- 마지막 매수: {th_hours.get('last_buy', '오늘 18:00')}
+- 첫 매도: {th_hours.get('first_sell', '내일 08:30')}
 
 ## 복합 신호
 - 종합 판단: {comp.get('action','N/A')} | 신뢰도 {comp.get('confidence','N/A')} | 스코어 {comp.get('score','N/A')}점
@@ -344,13 +343,14 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             return f"❌ <b>{name}</b> AI 분석 결과를 받지 못했어요."
 
         th = stock.get("trading_hours", {})
+        nxt_tag = " + NXT" if th.get('nxt') else ""
         header = (
-            f"📈 <b>{name}</b> ({code})\n"
+            f"📈 <b>{name}</b> ({code}) [{th.get('market','불명')}{nxt_tag}]\n"
             f"테마: {stock.get('theme','N/A')} ({stock.get('theme_diff',0):+.1f}%)\n"
             f"종가: {stock.get('current_price','N/A')}원 | 거래대금: {stock.get('trading_value_str','N/A')}\n"
             f"거래량: {stock.get('volume',0):,}주 (20일평균 {stock.get('volume_ratio20',0)}배)\n"
             f"체결강도: {stock.get('execution_strength',50)}점\n"
-            f"매매시간: 프장 {th.get('premarket_start','08:00')} / 본장 09:00\n\n"
+            f"⏰ 매수 마감: {th.get('last_buy','')} / 매도 시작: {th.get('first_sell','')}\n\n"
         )
         return header + result
 

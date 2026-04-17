@@ -26,19 +26,44 @@ except ImportError:
 # ─────────────────────────────────────────
 
 @lru_cache(maxsize=1)
-def _load_ticker_map() -> dict:
-    """KOSPI + KOSDAQ 전 종목 이름→코드 매핑 (프로세스 기동 시 1회 캐시)
-    FinanceDataReader로 한 번에 로드 (pykrx 개별 조회는 너무 느림)
+def _load_stock_master():
+    """
+    전 종목 마스터 1회 로드. 반환: (ticker_map, market_map, nxt_set)
+      ticker_map — 종목명→코드
+      market_map — 코드→'KOSPI'/'KOSDAQ'
+      nxt_set    — NXT 거래 가능 종목코드 set (시총 상위 근사)
     """
     try:
         import FinanceDataReader as fdr
-        kospi  = fdr.StockListing("KOSPI")[["Code", "Name"]]
-        kosdaq = fdr.StockListing("KOSDAQ")[["Code", "Name"]]
-        df = pd.concat([kospi, kosdaq], ignore_index=True)
-        return dict(zip(df["Name"], df["Code"]))
+        df = fdr.StockListing("KRX-MARCAP")
+
+        ticker_map = dict(zip(df["Name"], df["Code"]))
+        market_map = dict(zip(df["Code"], df["Market"].str.replace(" GLOBAL", "")))
+
+        # NXT 거래대상: 코스피 시총 상위 ~380 + 코스닥 시총 상위 ~420 (총 ~800)
+        kospi = df[df["Market"] == "KOSPI"].nlargest(380, "Marcap")
+        kosdaq = df[df["Market"].str.startswith("KOSDAQ")].nlargest(420, "Marcap")
+        nxt_set = set(kospi["Code"]) | set(kosdaq["Code"])
+
+        return ticker_map, market_map, nxt_set
     except Exception as e:
-        logger.error("종목 리스트 로드 실패: %s", e)
-        return {}
+        logger.error("종목 마스터 로드 실패: %s", e)
+        return {}, {}, set()
+
+
+@lru_cache(maxsize=1)
+def _load_ticker_map() -> dict:
+    return _load_stock_master()[0]
+
+
+def get_market_type(code: str) -> str:
+    """종목코드 → 'KOSPI' / 'KOSDAQ' / 'UNKNOWN' 반환."""
+    return _load_stock_master()[1].get(code, "UNKNOWN")
+
+
+def is_nxt_eligible(code: str) -> bool:
+    """NXT(넥스트레이드) 거래 가능 종목인지 (시총 기준 근사)."""
+    return code in _load_stock_master()[2]
 
 
 def name_to_code(name: str) -> str | None:

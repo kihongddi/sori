@@ -39,18 +39,52 @@ def _is_etf(name: str) -> bool:
     return any(kw in name.upper() for kw in _ETF_KEYWORDS)
 
 
-def _get_trading_hours(name: str) -> dict:
+def _get_trading_hours(name: str, code: str = "") -> dict:
+    """
+    종목별 실제 매매 가능 시간 반환.
+
+    유저에게 딱 2가지만 전달:
+      1. 마지막 살 수 있는 시간 (last_buy)
+      2. 첫 팔 수 있는 시간 (first_sell)
+
+    KRX 시간외:
+      장전 시간외 종가: 08:30~08:40 / 정규장: 09:00~15:30
+      장후 시간외 종가: 15:40~16:00 / 시간외 단일가: 16:00~18:00
+
+    NXT (넥스트레이드, 시총 상위 ~800종목):
+      프리마켓: 08:00~08:50 / 메인: 09:00:30~15:20
+      애프터마켓: 15:40~20:00
+    """
+    from stock.data import get_market_type, is_nxt_eligible
+
+    market = get_market_type(code) if code else "UNKNOWN"
+    nxt = is_nxt_eligible(code) if code else False
+
     if _is_etf(name):
+        market_label = "ETF"
+    elif market == "KOSPI":
+        market_label = "코스피"
+    elif market in ("KOSDAQ", "KOSDAQ GLOBAL"):
+        market_label = "코스닥"
+    else:
+        market_label = "불명"
+
+    if nxt:
         return {
-            "premarket_start": "08:00",
-            "aftermarket_end": "20:00",
-            "note": "ETF/ETN — 야간 단일가 18:00~20:00 가능",
+            "market": market_label,
+            "nxt": True,
+            "last_buy": "오늘 20:00 (NXT 애프터마켓)",
+            "first_sell": "내일 08:00 (NXT 프리마켓)",
+            "note": f"{market_label} + NXT — 매수 마감 20:00 / 매도 시작 08:00",
         }
-    return {
-        "premarket_start": "08:00",
-        "aftermarket_end": "18:00",
-        "note": "시간외 단일가 장전 08:00~09:00 / 장후 15:40~18:00",
-    }
+    else:
+        return {
+            "market": market_label,
+            "nxt": False,
+            "last_buy": "오늘 18:00 (시간외 단일가)",
+            "first_sell": "내일 08:30 (장전 시간외)",
+            "note": f"{market_label} — 매수 마감 18:00 / 매도 시작 08:30",
+        }
 
 
 def _parse_trading_value(tv_raw: str) -> int:
@@ -219,7 +253,7 @@ def enrich_stock(stock: dict) -> dict:
     )
 
     # ── 매매 가능 시간 ───────────────────────
-    enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""))
+    enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code)
 
     return enriched
 
