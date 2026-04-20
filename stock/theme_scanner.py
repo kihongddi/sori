@@ -1,54 +1,83 @@
 # stock/theme_scanner.py
-# 핀업(finup.co.kr) 테마 데이터 수집
-# API: https://stockdata.finup.co.kr/api
-#   - ThemeCaptureChart  : 당일 테마 목록 (등락률, 스코어, 순위)
-#   - ThemeRelationStock : 테마 구성 종목 (종목코드, 등락률)
+# 테마 데이터 수집 — 네이버 금융 (핀업 API 2026-04 서비스 종료로 대체)
+# 소스: https://finance.naver.com/sise/theme.nhn
+#       https://finance.naver.com/sise/sise_group_detail.naver?type=theme&no={no}
 
-import requests
 import logging
-from datetime import datetime
+import requests
+from bs4 import BeautifulSoup
 
 logger = logging.getLogger("sori.stock.theme_scanner")
 
-_API_BASE   = "https://stockdata.finup.co.kr/api"
 _HEADERS = {
-    "User-Agent":   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Content-Type": "application/json; charset=utf-8",
-    "Origin":       "https://finance.finup.co.kr",
-    "Referer":      "https://finance.finup.co.kr/Lab/ThemeLog",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
 }
 
+_THEME_LIST_URL   = "https://finance.naver.com/sise/theme.nhn"
+_THEME_DETAIL_URL = "https://finance.naver.com/sise/sise_group_detail.naver"
 
-def get_today_themes(limit: int = 20) -> list[dict]:
+
+def _parse_float(s: str) -> float:
+    try:
+        return float(s.replace("%", "").replace(",", "").replace("+", "").strip())
+    except Exception:
+        return 0.0
+
+
+def get_today_themes(limit: int = 50) -> list[dict]:
     """
-    오늘 테마 목록 반환 (핀업 ThemeCaptureChart).
-    반환 필드:
-      keyword_idx, keyword, diff, score, rank, is_hot, is_new
+    오늘 테마 목록 반환 (네이버 금융).
+    반환 필드: no, keyword, diff(전일대비%), rank
     """
     try:
-        r = requests.post(
-            f"{_API_BASE}/ThemeCaptureChart",
-            headers=_HEADERS,
-            data='{"CaptureIdx":""}',
-            timeout=10,
-        )
-        r.encoding = "utf-8"
+        r = requests.get(_THEME_LIST_URL, headers=_HEADERS, timeout=10)
+        r.encoding = "euc-kr"
         if r.status_code != 200:
-            logger.warning("핀업 테마 API 실패: %d", r.status_code)
+            logger.warning("네이버 테마 페이지 실패: %d", r.status_code)
             return []
-        raw = r.json()
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        table = soup.select_one("table.type_1")
+        if not table:
+            logger.warning("네이버 테마 테이블을 찾을 수 없음")
+            return []
+
         themes = []
-        for item in raw[:limit]:
+        rank = 0
+        for row in table.select("tr"):
+            cols = row.select("td")
+            if not cols:
+                continue
+            a = cols[0].select_one("a")
+            if not a:
+                continue
+
+            href = a.get("href", "")
+            if "no=" not in href:
+                continue
+
+            no = int(href.split("no=")[-1].split("&")[0])
+            keyword = a.text.strip()
+            diff_str = cols[1].text.strip() if len(cols) > 1 else "0"
+            diff = _parse_float(diff_str)
+
+            rank += 1
             themes.append({
-                "keyword_idx": item.get("KeywordIdx"),
-                "keyword":     item.get("Keyword", ""),
-                "diff":        round(float(item.get("Diff", 0)), 2),
-                "score":       float(item.get("Score", 0)),
-                "rank":        int(item.get("Rank", 99)),
-                "is_hot":      bool(item.get("Hot", 0)),
-                "is_new":      bool(item.get("New", 0)),
+                "keyword_idx": no,
+                "keyword": keyword,
+                "diff": diff,
+                "score": abs(diff),
+                "rank": rank,
+                "is_hot": diff >= 5.0,
+                "is_new": False,
             })
+
+            if rank >= limit:
+                break
+
+        logger.info("네이버 테마 수집: %d개", len(themes))
         return themes
+
     except Exception as e:
         logger.error("get_today_themes 오류: %s", e)
         return []
@@ -56,8 +85,8 @@ def get_today_themes(limit: int = 20) -> list[dict]:
 
 def get_rising_themes(min_diff: float = 3.0, limit: int = 10) -> list[dict]:
     """
-    당일 상승 테마만 필터링 (min_diff% 이상 오른 테마).
-    오버나이트 스윙 전략용 — 오늘 오른 테마가 내일도 이어질 가능성 높음.
+    당일 상승 테마만 필터링 (min_diff% 이상).
+    오버나이트 스윙 전략용.
     """
     themes = get_today_themes(limit=50)
     rising = [t for t in themes if t["diff"] >= min_diff]
@@ -67,32 +96,52 @@ def get_rising_themes(min_diff: float = 3.0, limit: int = 10) -> list[dict]:
 
 def get_theme_stocks(keyword_idx: int) -> list[dict]:
     """
-    테마 구성 종목 반환 (ThemeRelationStock).
-    반환 필드: stock_code, name, diff
-    거래대금/거래량은 Naver API에서 별도 수집 (Finup은 장중만 제공)
+    테마 구성 종목 반환 (네이버 금융 테마 상세).
+    반환 필드: stock_code, name, diff(등락률%)
     """
     try:
-        import json
-        r = requests.post(
-            f"{_API_BASE}/ThemeRelationStock",
+        r = requests.get(
+            _THEME_DETAIL_URL,
+            params={"type": "theme", "no": keyword_idx},
             headers=_HEADERS,
-            data=json.dumps({"KeywordIdx": keyword_idx}),
             timeout=10,
         )
-        r.encoding = "utf-8"
+        r.encoding = "euc-kr"
         if r.status_code != 200:
             return []
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        table = soup.select_one("table.type_5")
+        if not table:
+            return []
+
         stocks = []
-        for item in r.json():
-            code = str(item.get("StockCode", "")).zfill(6)
-            if not code or code == "000000":
+        for row in table.select("tr"):
+            cols = row.select("td")
+            if len(cols) < 5:
                 continue
+            a = cols[0].select_one("a")
+            if not a:
+                continue
+
+            href = a.get("href", "")
+            code = href.split("code=")[-1][:6] if "code=" in href else ""
+            if not code or not code.isdigit():
+                continue
+
+            name = a.text.replace("*", "").strip()
+            # cols: [0]=종목명, [1]=관련정보, [2]=현재가, [3]=전일비, [4]=등락률
+            diff_str = cols[4].text.strip() if len(cols) > 4 else "0"
+            diff = _parse_float(diff_str)
+
             stocks.append({
                 "stock_code": code,
-                "name":       item.get("Keyword", ""),
-                "diff":       round(float(item.get("Diff", 0)), 2),
+                "name": name,
+                "diff": diff,
             })
+
         return stocks
+
     except Exception as e:
         logger.error("get_theme_stocks(%d) 오류: %s", keyword_idx, e)
         return []
@@ -122,13 +171,13 @@ def get_top_theme_stocks(
                 continue
             seen_codes.add(code)
             result.append({
-                "stock_code":  code,
-                "name":        s["name"],
-                "theme":       theme["keyword"],
-                "theme_diff":  theme["diff"],
+                "stock_code": code,
+                "name": s["name"],
+                "theme": theme["keyword"],
+                "theme_diff": theme["diff"],
                 "theme_score": theme["score"],
-                "theme_rank":  theme["rank"],
-                "stock_diff":  s["diff"],
+                "theme_rank": theme["rank"],
+                "stock_diff": s["diff"],
             })
 
     logger.info("테마 구성종목 수집 완료: %d개 테마 → %d종목", len(themes), len(result))
@@ -137,10 +186,6 @@ def get_top_theme_stocks(
 
 def get_theme_continuity(keyword_idx: int, days: int = 3) -> dict:
     """
-    테마 연속성 확인 — 며칠째 오르는 테마인지.
-    연속 상승 테마 = 더 안전한 오버나이트 (모멘텀 지속 가능성 높음).
-    단발 이슈 테마 = 리스크 높음.
+    테마 연속성 — 향후 news_db 히스토리 누적 후 확장 예정.
     """
-    # 현재 핀업 API는 당일 스냅샷만 제공 (과거 히스토리 미지원)
-    # → 향후 news_db에 테마 히스토리 누적 후 여기서 조회하도록 확장 예정
     return {"days_rising": None, "note": "테마 연속성 데이터 누적 중"}

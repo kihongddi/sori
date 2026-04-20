@@ -6,6 +6,14 @@
 
 ### 오늘 한 일
 
+**테마 스캐너 소스 교체 (theme_scanner.py)**
+- 핀업 API (`stockdata.finup.co.kr/api/ThemeCaptureChart`) 2026-04-20 기준 404 서비스 종료 확인
+- 네이버 금융 테마 페이지로 전면 교체
+  - 테마 목록: `https://finance.naver.com/sise/theme.nhn`
+  - 구성 종목: `https://finance.naver.com/sise/sise_group_detail.naver?type=theme&no={no}`
+- 반환 인터페이스 동일 유지 (`keyword_idx`, `keyword`, `diff`, `stock_code` 등) → scheduler/screener 수정 불필요
+- 실 데이터 검증: 오늘 상승 테마 10개 (자전거 +12.76%, 탄소나노튜브 +7.52% 등) 정상 수집
+
 **주말 스케줄러 버그 수정 (scheduler.py, news_db.py)**
 - 토/일에도 추천+백테스트가 돌아가는 버그 발견 → `days=_WEEKDAYS` (월~금만) 적용
 - 월요일 아침엔 `get_news_since(3)`으로 금~일 3일치 뉴스 포함 브리핑
