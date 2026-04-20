@@ -253,6 +253,9 @@ def enrich_stock(stock: dict) -> dict:
                 enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
             avg20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
             today_vol = float(latest["Volume"]) if float(latest["Volume"]) > 0 else float(enriched.get("volume", 0))
+            if today_vol <= 0 and len(df) >= 2:
+                # 장 전 or 오늘 거래 없음 — 전일 거래량으로 비율 계산
+                today_vol = float(df["Volume"].iloc[-2])
             enriched["volume_ratio20"] = round(today_vol / avg20, 2) if avg20 > 0 else 0
             enriched["close_price"]    = int(latest["Close"])
 

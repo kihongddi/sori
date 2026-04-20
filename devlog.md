@@ -2,6 +2,29 @@
 
 ---
 
+## 2026-04-20 (2차)
+
+### 오늘 한 일 (추가 버그 수정)
+
+**장 전 volume_ratio20=0 버그 수정 (screener.py)**
+- 원인: ka10081 일봉에서 오늘 Volume=0, ka10007 `trde_qty`도 장 전엔 0 → 전 종목 "거래량 미달" 필터아웃
+- 수정: `today_vol <= 0`이면 전일 일봉 거래량(`df["Volume"].iloc[-2]`)으로 fallback
+- 효과: 장 전 수동 트리거 또는 장 외 테스트에서도 정상 비율 계산
+
+**수동 추천 전송 스크립트 (send_today_recommendation.py 신규)**
+- `py send_today_recommendation.py` — 스케줄러 오류·미작동 시 수동 트리거
+- 봇 실행 없이 독립 실행 가능
+
+**삼성전자 데이터 진단 스크립트 (debug_samsung.py 신규)**
+- ka10003/ka10007/ka10081 원본 JSON 출력 → HTS 값과 직접 비교 가능
+- `py debug_samsung.py` 실행 후 코딩 어시스턴트에서 필드명 재검증 예정
+
+### 미해결 이슈
+- 삼성전자 `cur_prc: -214500` 값이 HTS와 일치하는지 검증 필요 (debug_samsung.py로 확인 예정)
+- ka10007 `trde_qty` 단위 재확인 필요 (백만원이 맞는지)
+
+---
+
 ## 2026-04-20
 
 ### 오늘 한 일
