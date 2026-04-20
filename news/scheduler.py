@@ -162,9 +162,24 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
         async def _analyze_and_send(stock, label_prefix, is_high_risk=False):
             """AI 리포트 생성 + 보류 판정 체크 + 전송. 승인되면 True 반환."""
-            news_snippets = await loop.run_in_executor(
-                None, lambda n=stock["name"]: search_news(n, limit=5)
+            # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
+            theme_name = stock.get("theme", "")
+            stock_name = stock["name"]
+            news_by_stock = await loop.run_in_executor(
+                None, lambda n=stock_name: search_news(n, limit=4)
             )
+            news_by_theme = await loop.run_in_executor(
+                None, lambda t=theme_name: search_news(t, limit=3)
+            ) if theme_name else []
+            # 중복 제거 후 합산
+            seen = set()
+            news_snippets = []
+            for s in news_by_stock + news_by_theme:
+                key = s[:40]
+                if key not in seen:
+                    seen.add(key)
+                    news_snippets.append(s)
+            news_snippets = news_snippets[:6]
             report = await analyze_swing(stock, news_snippets)
 
             # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크

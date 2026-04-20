@@ -198,6 +198,11 @@ def enrich_stock(stock: dict) -> dict:
                 _kiwoom_ok = True
     except Exception as e:
         logger.warning("키움 enrich 실패 (%s): %s — 네이버 fallback", code, e)
+        try:
+            from telegram_bot.sender import send_message
+            send_message(f"⚠️ [키움 fallback] <b>{code}</b> 데이터 수집 실패 → 네이버로 대체\n오류: {e}")
+        except Exception:
+            pass
 
     if not _kiwoom_ok:
         try:

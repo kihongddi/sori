@@ -336,7 +336,8 @@ def get_stock_info(code: str) -> dict:
         "high": _parse_price(body.get("high_pric")),
         "low": _parse_price(body.get("low_pric")),
         "volume": _parse_int(body.get("trde_qty")),
-        "value": _parse_int(body.get("trde_prica")),        # 거래대금 (백만원 단위)
+        # 거래대금: ka10007은 백만원 단위 → 원 변환. 장 전/후엔 0이므로 전일 값 폴백
+        "value": (_parse_int(body.get("trde_prica")) or _parse_int(body.get("pred_trde_prica"))) * 1_000_000,
         "prev_close": prev_close,
         "prev_volume": _parse_int(body.get("pred_trde_qty")),
         "shares": _parse_int(body.get("flo_stkcnt")),       # 상장주식수
