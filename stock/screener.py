@@ -125,10 +125,23 @@ def _strip_num(s: str) -> float:
 
 def _get_buy_ratio(code: str) -> float:
     """
-    네이버 호가 API에서 매수비율 계산 (실데이터).
+    호가 잔량에서 매수비율 계산.
     = 매수잔량 / (매수잔량 + 매도잔량) × 100
     100% = 완전 매수세 (상한가), 0% = 완전 매도세, 50% = 균형.
+    키움 API 우선, 네이버 fallback.
     """
+    # 키움 API 우선
+    try:
+        from stock import kiwoom_api as kw
+        from config import KIWOOM_APP_KEY
+        if KIWOOM_APP_KEY:
+            ob = kw.get_orderbook(code)
+            if ob.get("buy_total") or ob.get("sell_total"):
+                return ob["buy_ratio"]
+    except Exception:
+        pass
+
+    # 네이버 fallback
     try:
         import requests
         r = requests.get(
@@ -158,34 +171,58 @@ def _calc_execution_strength_fallback(row) -> float:
 
 
 def enrich_stock(stock: dict) -> dict:
-    """Naver API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
+    """키움 API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
     code     = stock["stock_code"]
     enriched = dict(stock)
 
-    # ── 네이버 통합 API ────────────────────────
+    # ── 시세 + 펀더멘탈 (키움 우선, 네이버 fallback) ────
+    _kiwoom_ok = False
     try:
-        naver = _get_naver_integration(code)
-        infos = {item["code"]: item["value"] for item in naver.get("totalInfos", [])}
-
-        tv = _parse_trading_value(infos.get("accumulatedTradingValue", "0"))
-        enriched["trading_value"]     = tv
-        enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
-        enriched["volume"]            = int(_strip_num(infos.get("accumulatedTradingVolume", "0")))
-        enriched["current_price"]     = int(_strip_num(infos.get("lastClosePrice", "0")))
-        enriched["market_cap_raw"]    = _parse_market_cap(infos.get("marketValue", "0"))
-        enriched["market_cap"]        = infos.get("marketValue", "N/A")
-        enriched["foreign_rate"]      = infos.get("foreignRate", "N/A")
-        enriched["high_52w"]          = infos.get("highPriceOf52Weeks", "N/A")
-        enriched["low_52w"]           = infos.get("lowPriceOf52Weeks", "N/A")
-        enriched["per"]               = infos.get("per", "N/A")
-        enriched["pbr"]               = infos.get("pbr", "N/A")
-        enriched["eps"]               = infos.get("eps", "N/A")
-        enriched["div"]               = infos.get("dividendYieldRatio", "N/A")
+        from stock import kiwoom_api as kw
+        from config import KIWOOM_APP_KEY
+        if KIWOOM_APP_KEY:
+            info = kw.get_stock_info(code)
+            if info.get("price"):
+                tv = info.get("value", 0)
+                enriched["trading_value"]     = tv
+                enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
+                enriched["volume"]            = info.get("volume", 0)
+                enriched["current_price"]     = info.get("price", 0)
+                shares = info.get("shares", 0)
+                cap = shares * info.get("price", 0)
+                enriched["market_cap_raw"]    = cap
+                enriched["market_cap"]        = f"{cap // 100_000_000:,}억원" if cap else "N/A"
+                enriched["per"]               = str(info.get("per", "N/A"))
+                enriched["pbr"]               = str(info.get("pbr", "N/A"))
+                enriched["eps"]               = str(info.get("eps", "N/A"))
+                _kiwoom_ok = True
     except Exception as e:
-        logger.warning("Naver enrich 실패 (%s): %s", code, e)
-        enriched.setdefault("trading_value", 0)
-        enriched.setdefault("volume", 0)
-        enriched.setdefault("market_cap_raw", 0)
+        logger.warning("키움 enrich 실패 (%s): %s — 네이버 fallback", code, e)
+
+    if not _kiwoom_ok:
+        try:
+            naver = _get_naver_integration(code)
+            infos = {item["code"]: item["value"] for item in naver.get("totalInfos", [])}
+
+            tv = _parse_trading_value(infos.get("accumulatedTradingValue", "0"))
+            enriched["trading_value"]     = tv
+            enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
+            enriched["volume"]            = int(_strip_num(infos.get("accumulatedTradingVolume", "0")))
+            enriched["current_price"]     = int(_strip_num(infos.get("lastClosePrice", "0")))
+            enriched["market_cap_raw"]    = _parse_market_cap(infos.get("marketValue", "0"))
+            enriched["market_cap"]        = infos.get("marketValue", "N/A")
+            enriched["foreign_rate"]      = infos.get("foreignRate", "N/A")
+            enriched["high_52w"]          = infos.get("highPriceOf52Weeks", "N/A")
+            enriched["low_52w"]           = infos.get("lowPriceOf52Weeks", "N/A")
+            enriched["per"]               = infos.get("per", "N/A")
+            enriched["pbr"]               = infos.get("pbr", "N/A")
+            enriched["eps"]               = infos.get("eps", "N/A")
+            enriched["div"]               = infos.get("dividendYieldRatio", "N/A")
+        except Exception as e:
+            logger.warning("Naver enrich 실패 (%s): %s", code, e)
+            enriched.setdefault("trading_value", 0)
+            enriched.setdefault("volume", 0)
+            enriched.setdefault("market_cap_raw", 0)
 
     # ── 체결강도 (네이버 호가 실데이터 우선, OHLCV 폴백) ──
     enriched["execution_strength"] = _get_buy_ratio(code)

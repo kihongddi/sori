@@ -24,8 +24,11 @@
 | G | AI 종목 피커 | A~F 분석 후 카테고리별 종목 추천 + "오늘은 쉬자" | ⏳ 대기 |
 | H | 종목 상세 분석 | 텔레그램에서 "A전자 분석해줘" → 종합 분석 답변 | ⏳ 대기 |
 
-### 2번 파트 — 매매 로봇 ⭐
+### 2번 파트 — 매매 로봇 ⭐ (키움 REST API 기반)
 전략 + 안전장치 + 서버/인프라. **자율 매매 실행 파트.**
+- 키움 REST API 클라이언트 구축 완료 (`stock/kiwoom_api.py`)
+- 데이터 수집 키움 전환 완료 (data.py, screener.py — 키움 우선 + 기존 fallback)
+- 주문 API (매수 kt10000 / 매도 kt10001) 구현 완료, 실전 연동 대기
 
 ### 3번 파트 — 테스트 시스템
 백테스트 + 모의투자
@@ -44,8 +47,9 @@
 - `news/collector.py` — RSS 수집 + 신문 형식 브리핑
 - `news/rss.py` — RSS 파싱 (한국경제, 연합뉴스 활성)
 - `news/summarizer.py` — AI 요약 (simplify_batch로 1회 호출 처리)
-- `news/scheduler.py` — 스케줄러 (07:00 브리핑, 20:00 마감)
+- `news/scheduler.py` — 스케줄러 (평일만: 07:00 브리핑 + 14:00 뉴스 + 15:00 추천, 월요일은 주말 뉴스 포함)
 - `news/dart.py` — DART 공시 (비활성화 중)
+- `stock/kiwoom_api.py` — 키움증권 REST API 클라이언트 (토큰 자동관리 + 시세/호가/투자자/주문)
 - `last_seen.json` — catch-up용 마지막 접속 시간
 - `devlog.md` — 개발 일지 (작업 마무리마다 자동 업데이트)
 

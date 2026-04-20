@@ -1,0 +1,539 @@
+# stock/kiwoom_api.py
+# 키움증권 REST API 클라이언트
+#
+# 토큰 자동 관리 (24시간 유효, 만료 1시간 전 자동 갱신)
+# 모든 국내주식 데이터를 키움 API로 통합
+#
+# 대체 대상:
+#   pykrx / FinanceDataReader → ka10081 (일봉), ka10099 (종목마스터)
+#   네이버 integration API    → ka10007 (시세표성정보)
+#   네이버 polling API        → ka10003 (체결정보)
+#   네이버 askingPrice API    → ka10004 (호가)
+#   pykrx 투자자별            → ka10066 (장마감후 투자자별 매매)
+#
+# 신규:
+#   kt10000/kt10001 (매수/매도 주문)
+#   ka00001 (계좌번호 조회)
+#
+# 엔드포인트 매핑 (키움 코딩 어시스턴트 확인):
+#   /oauth2/token      — au10001 토큰 발급
+#   /api/dostk/stkinfo — ka10099 종목마스터, ka10003 체결정보
+#   /api/dostk/chart   — ka10081 일봉차트
+#   /api/dostk/mrkcond — ka10004 호가, ka10007 시세표성정보, ka10066 투자자별
+#   /api/dostk/ordr    — kt10000 매수, kt10001 매도
+#   /api/dostk/acnt    — ka00001 계좌번호
+
+import logging
+import requests
+import time as _time
+from datetime import datetime, timedelta
+from config import KIWOOM_APP_KEY, KIWOOM_SECRET_KEY
+
+logger = logging.getLogger("sori.stock.kiwoom_api")
+
+_HOST = "https://api.kiwoom.com"
+
+# ─────────────────────────────────────────
+# 토큰 관리
+# ─────────────────────────────────────────
+
+_token: str | None = None
+_token_expires: datetime | None = None
+
+
+def _issue_token() -> str:
+    """접근토큰 발급 (au10001). 24시간 유효."""
+    global _token, _token_expires
+
+    res = requests.post(
+        f"{_HOST}/oauth2/token",
+        headers={"Content-Type": "application/json;charset=UTF-8"},
+        json={
+            "grant_type": "client_credentials",
+            "appkey": KIWOOM_APP_KEY,
+            "secretkey": KIWOOM_SECRET_KEY,
+        },
+        timeout=10,
+    )
+    res.raise_for_status()
+    body = res.json()
+
+    if body.get("return_code") != "0":
+        raise RuntimeError(f"토큰 발급 실패: {body.get('return_msg', body)}")
+
+    _token = body["token"]
+    # expires_dt: "YYYYMMDDHHMMSS"
+    exp_str = body.get("expires_dt", "")
+    if exp_str:
+        _token_expires = datetime.strptime(exp_str, "%Y%m%d%H%M%S")
+    else:
+        _token_expires = datetime.now() + timedelta(hours=23)
+
+    logger.info("키움 토큰 발급 완료 (만료: %s)", _token_expires.strftime("%m/%d %H:%M"))
+    return _token
+
+
+def get_token() -> str:
+    """유효한 토큰 반환. 만료 1시간 전이면 자동 갱신."""
+    global _token, _token_expires
+    if _token and _token_expires and datetime.now() < _token_expires - timedelta(hours=1):
+        return _token
+    return _issue_token()
+
+
+# ─────────────────────────────────────────
+# 공통 API 호출
+# ─────────────────────────────────────────
+
+def _parse_int(val) -> int:
+    """키움 응답값 → 정수 변환. 부호/콤마/공백 처리."""
+    s = str(val or "0").replace(",", "").replace("+", "").strip()
+    # 마이너스 부호 보존
+    try:
+        return int(s)
+    except ValueError:
+        return 0
+
+
+def _parse_float(val) -> float:
+    """키움 응답값 → 실수 변환."""
+    s = str(val or "0").replace(",", "").replace("+", "").strip()
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def _call(api_id: str, endpoint: str, data: dict,
+          cont_yn: str = "N", next_key: str = "") -> dict:
+    """키움 REST API 공통 호출."""
+    token = get_token()
+    headers = {
+        "Content-Type": "application/json;charset=UTF-8",
+        "authorization": f"Bearer {token}",
+        "cont-yn": cont_yn,
+        "next-key": next_key,
+        "api-id": api_id,
+    }
+    res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
+    res.raise_for_status()
+    body = res.json()
+
+    rc = body.get("return_code")
+    if rc not in ("0", 0, None):
+        logger.warning("키움 API %s 오류: [%s] %s", api_id, rc, body.get("return_msg", ""))
+
+    # 연속조회 키를 헤더에서 body로 병합 (편의)
+    for hk in ("cont-yn", "next-key"):
+        if hk in res.headers:
+            body[hk] = res.headers[hk]
+
+    return body
+
+
+def _call_all(api_id: str, endpoint: str, data: dict, list_key: str = "list") -> list:
+    """연속 조회까지 처리하여 전체 리스트 반환."""
+    all_items = []
+    next_key = ""
+    cont_yn = "N"
+
+    while True:
+        body = _call(api_id, endpoint, data, cont_yn=cont_yn, next_key=next_key)
+        items = body.get(list_key, [])
+        all_items.extend(items)
+
+        # 연속 조회 체크
+        if body.get("cont-yn") == "Y":
+            next_key = body.get("next-key", "")
+            cont_yn = "Y"
+            if not next_key:
+                break
+        else:
+            break
+
+    return all_items
+
+
+# ─────────────────────────────────────────
+# 계좌번호 조회 (ka00001)
+# ─────────────────────────────────────────
+
+def get_account() -> str:
+    """
+    계좌번호 조회.
+    엔드포인트: /api/dostk/acnt
+    요청: 없음 (빈 dict)
+    응답: acctNo
+    """
+    body = _call("ka00001", "/api/dostk/acnt", {})
+    return body.get("acctNo", "")
+
+
+# ─────────────────────────────────────────
+# 종목 마스터 (ka10099)
+# ─────────────────────────────────────────
+
+_master_cache: dict | None = None
+_master_ts: float = 0
+
+
+def get_stock_master(refresh: bool = False) -> dict:
+    """
+    전 종목 마스터. 1일 1회 캐시.
+    엔드포인트: /api/dostk/stkinfo
+    요청: mrkt_tp (0=코스피, 10=코스닥)
+    응답: list[{code, name, listCount, marketName, ...}]
+    반환: {code: {"name": str, "market": str, "shares": int}, ...}
+    """
+    global _master_cache, _master_ts
+
+    if not refresh and _master_cache and (_time.time() - _master_ts < 86400):
+        return _master_cache
+
+    master = {}
+    for mrkt_tp in ("0", "10"):  # 코스피, 코스닥
+        items = _call_all("ka10099", "/api/dostk/stkinfo", {"mrkt_tp": mrkt_tp})
+        for item in items:
+            code = item.get("code", "").strip()
+            if code:
+                master[code] = {
+                    "name": item.get("name", "").strip(),
+                    "market": item.get("marketName", "").strip(),
+                    "shares": _parse_int(item.get("listCount", "0")),
+                }
+
+    _master_cache = master
+    _master_ts = _time.time()
+    logger.info("키움 종목 마스터 로드: %d종목", len(master))
+    return master
+
+
+def name_to_code(name: str) -> str | None:
+    """종목명 → 종목코드."""
+    name = name.strip()
+    if name.isdigit() and len(name) == 6:
+        return name
+    master = get_stock_master()
+    # 완전 일치
+    for code, info in master.items():
+        if info["name"] == name:
+            return code
+    # 부분 일치
+    for code, info in master.items():
+        if name in info["name"]:
+            return code
+    return None
+
+
+def code_to_name(code: str) -> str:
+    """종목코드 → 종목명."""
+    master = get_stock_master()
+    return master.get(code, {}).get("name", code)
+
+
+def get_market_type(code: str) -> str:
+    """종목코드 → 'KOSPI' / 'KOSDAQ' / 'UNKNOWN'."""
+    master = get_stock_master()
+    market = master.get(code, {}).get("market", "")
+    if "코스피" in market:
+        return "KOSPI"
+    elif "코스닥" in market:
+        return "KOSDAQ"
+    return "UNKNOWN"
+
+
+# ─────────────────────────────────────────
+# 일봉 차트 (ka10081)
+# ─────────────────────────────────────────
+
+def get_ohlcv(code: str, days: int = 90) -> list[dict]:
+    """
+    일봉 OHLCV 반환.
+    엔드포인트: /api/dostk/chart
+    요청: stk_cd, base_dt (YYYYMMDD), upd_stkpc_tp (0/1)
+    응답: stk_dt_pole_chart_qry[{dt, open_pric, high_pric, low_pric, cur_prc, trde_qty, trde_prica}]
+    """
+    base_dt = datetime.today().strftime("%Y%m%d")
+    items = _call_all(
+        "ka10081", "/api/dostk/chart",
+        {"stk_cd": code, "base_dt": base_dt, "upd_stkpc_tp": "1"},
+        list_key="stk_dt_pole_chart_qry",
+    )
+
+    rows = []
+    for item in items:
+        rows.append({
+            "date": item.get("dt", "").strip(),
+            "open": _parse_int(item.get("open_pric")),
+            "high": _parse_int(item.get("high_pric")),
+            "low": _parse_int(item.get("low_pric")),
+            "close": _parse_int(item.get("cur_prc")),
+            "volume": _parse_int(item.get("trde_qty")),
+            "value": _parse_int(item.get("trde_prica")),  # 거래대금
+        })
+
+    rows.sort(key=lambda r: r["date"])
+    return rows[-days:]
+
+
+def get_ohlcv_df(code: str, days: int = 90):
+    """일봉 OHLCV를 pandas DataFrame으로 반환 (기존 data.py 호환)."""
+    import pandas as pd
+
+    rows = get_ohlcv(code, days)
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(rows)
+    df.index = pd.to_datetime(df["date"], format="%Y%m%d")
+    df = df[["open", "high", "low", "close", "volume"]]
+    df.columns = ["Open", "High", "Low", "Close", "Volume"]
+    return df
+
+
+# ─────────────────────────────────────────
+# 시세표성정보 (ka10007) — PER/PBR/시가총액/현재가
+# ─────────────────────────────────────────
+
+def get_stock_info(code: str) -> dict:
+    """
+    종목 시세 + 펀더멘탈 통합 조회.
+    엔드포인트: /api/dostk/mrkcond
+    요청: stk_cd
+    응답: cur_prc, flu_rt, open_pric, high_pric, low_pric, trde_qty, trde_prica,
+          per, pbr, eps, flo_stkcnt, pred_close_pric, ...
+    """
+    body = _call("ka10007", "/api/dostk/mrkcond", {"stk_cd": code})
+
+    price = _parse_int(body.get("cur_prc"))
+    prev_close = _parse_int(body.get("pred_close_pric"))
+    change = price - prev_close if price and prev_close else 0
+
+    return {
+        # 시세
+        "price": price,
+        "change": change,
+        "change_pct": _parse_float(body.get("flu_rt")),
+        "open": _parse_int(body.get("open_pric")),
+        "high": _parse_int(body.get("high_pric")),
+        "low": _parse_int(body.get("low_pric")),
+        "volume": _parse_int(body.get("trde_qty")),
+        "value": _parse_int(body.get("trde_prica")),      # 거래대금
+        "prev_close": prev_close,
+        "prev_volume": _parse_int(body.get("pred_trde_qty")),
+        "shares": _parse_int(body.get("flo_stkcnt")),      # 상장주식수
+        # 펀더멘탈
+        "per": _parse_float(body.get("per")),
+        "pbr": _parse_float(body.get("pbr")),
+        "eps": _parse_float(body.get("eps")),
+        # 한도가
+        "upper_limit": _parse_int(body.get("upl_pric")),
+        "lower_limit": _parse_int(body.get("lst_pric")),
+        # 신호
+        "signal": "상승" if change > 0 else "하락" if change < 0 else "보합",
+        "name": body.get("stk_nm", "").strip(),
+    }
+
+
+def get_fundamental(code: str) -> dict:
+    """PER, PBR, EPS, 시가총액 반환 (기존 data.py 호환)."""
+    info = get_stock_info(code)
+    shares = info.get("shares", 0)
+    price = info.get("price", 0)
+    market_cap = shares * price
+
+    return {
+        "per": round(info.get("per", 0), 2),
+        "pbr": round(info.get("pbr", 0), 2),
+        "eps": round(info.get("eps", 0), 0),
+        "div": 0,  # ka10007에 배당수익률 없음 — 필요 시 별도 API
+        "market_cap": market_cap,
+        "market_cap_str": f"{market_cap // 100_000_000:,}억원" if market_cap else "N/A",
+    }
+
+
+# ─────────────────────────────────────────
+# 현재가 / 체결정보 (ka10003)
+# ─────────────────────────────────────────
+
+def get_current_price(code: str) -> dict:
+    """
+    체결정보 조회 (실시간 현재가).
+    엔드포인트: /api/dostk/stkinfo
+    요청: stk_cd
+    응답: cntr_infr[{cur_prc, pred_pre, pre_rt, acc_trde_qty, cntr_str, ...}]
+    """
+    body = _call("ka10003", "/api/dostk/stkinfo", {"stk_cd": code})
+    items = body.get("cntr_infr", [])
+
+    if not items:
+        return {}
+
+    latest = items[0]  # 최신 체결
+    price = _parse_int(latest.get("cur_prc"))
+    change = _parse_int(latest.get("pred_pre"))
+    change_pct = _parse_float(latest.get("pre_rt"))
+    volume = _parse_int(latest.get("acc_trde_qty"))
+    strength = _parse_float(latest.get("cntr_str"))  # 체결강도
+
+    return {
+        "price": price,
+        "change": change,
+        "change_pct": change_pct,
+        "volume": volume,
+        "strength": strength,
+        "signal": "상승" if change > 0 else "하락" if change < 0 else "보합",
+    }
+
+
+# ─────────────────────────────────────────
+# 호가 (ka10004)
+# ─────────────────────────────────────────
+
+def get_orderbook(code: str) -> dict:
+    """
+    호가 잔량 조회.
+    엔드포인트: /api/dostk/mrkcond
+    요청: stk_cd
+    응답: tot_sel_req (총매도잔량), tot_buy_req (총매수잔량),
+          sel_1th_pre_bid~10th, buy_1th_pre_bid~10th (호가/잔량)
+    """
+    body = _call("ka10004", "/api/dostk/mrkcond", {"stk_cd": code})
+
+    sell_total = _parse_int(body.get("tot_sel_req"))
+    buy_total = _parse_int(body.get("tot_buy_req"))
+    total = buy_total + sell_total
+
+    # 10단계 호가
+    asks = []
+    bids = []
+    for i in range(1, 11):
+        asks.append({
+            "price": _parse_int(body.get(f"sel_{i}th_pre_bid")),
+            "qty": _parse_int(body.get(f"sel_{i}th_pre_req")),
+        })
+        bids.append({
+            "price": _parse_int(body.get(f"buy_{i}th_pre_bid")),
+            "qty": _parse_int(body.get(f"buy_{i}th_pre_req")),
+        })
+
+    return {
+        "buy_total": buy_total,
+        "sell_total": sell_total,
+        "buy_ratio": round(buy_total / total * 100, 1) if total > 0 else 50.0,
+        "asks": asks,   # 매도호가 1~10단계
+        "bids": bids,   # 매수호가 1~10단계
+    }
+
+
+# ─────────────────────────────────────────
+# 투자자별 매매동향 (ka10066)
+# ─────────────────────────────────────────
+# 주의: 시장 전체 조회 API (종목별 X)
+# 응답에서 종목코드로 필터링
+
+def get_investor_trading(code: str, market: str = "000",
+                         stex_tp: str = "3") -> dict:
+    """
+    장마감후 투자자별 매매동향에서 특정 종목 추출.
+    엔드포인트: /api/dostk/mrkcond
+    요청: mrkt_tp (000=전체, 001=코스피, 101=코스닥),
+          amt_qty_tp (1=금액, 2=수량), trde_tp (0=순매수),
+          stex_tp (1=KRX, 2=NXT, 3=통합)
+    응답: opaf_invsr_trde[{stk_cd, stk_nm, ind_invsr, frgnr_invsr, orgn, ...}]
+    """
+    items = _call_all(
+        "ka10066", "/api/dostk/mrkcond",
+        {
+            "mrkt_tp": market,
+            "amt_qty_tp": "2",   # 수량 기준
+            "trde_tp": "0",      # 순매수
+            "stex_tp": stex_tp,
+        },
+        list_key="opaf_invsr_trde",
+    )
+
+    # 종목코드로 필터
+    for item in items:
+        item_code = item.get("stk_cd", "").strip()
+        if item_code == code:
+            return {
+                "foreign": _parse_int(item.get("frgnr_invsr")),
+                "inst": _parse_int(item.get("orgn")),
+                "indiv": _parse_int(item.get("ind_invsr")),
+                "name": item.get("stk_nm", "").strip(),
+            }
+
+    # 목록에 없으면 (거래 미미)
+    return {"foreign": 0, "inst": 0, "indiv": 0}
+
+
+def get_investor_trading_top(market: str = "000", limit: int = 20) -> list[dict]:
+    """투자자별 매매 상위 종목 전체 반환 (스크리너용)."""
+    items = _call_all(
+        "ka10066", "/api/dostk/mrkcond",
+        {"mrkt_tp": market, "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
+        list_key="opaf_invsr_trde",
+    )
+
+    results = []
+    for item in items[:limit]:
+        results.append({
+            "code": item.get("stk_cd", "").strip(),
+            "name": item.get("stk_nm", "").strip(),
+            "price": _parse_int(item.get("cur_prc")),
+            "change_pct": _parse_float(item.get("flu_rt")),
+            "foreign": _parse_int(item.get("frgnr_invsr")),
+            "inst": _parse_int(item.get("orgn")),
+            "indiv": _parse_int(item.get("ind_invsr")),
+        })
+    return results
+
+
+# ─────────────────────────────────────────
+# 주문 (매매 파트 — 2번 파트 핵심)
+# ─────────────────────────────────────────
+# trde_tp: 0=보통(지정가), 3=시장가, 5=조건부지정가
+# dmst_stex_tp: KRX, NXT, SOR(스마트오더라우팅)
+
+def buy_stock(code: str, qty: int, price: int = 0,
+              trde_tp: str = "3", stex: str = "KRX") -> dict:
+    """
+    매수 주문 (kt10000).
+    엔드포인트: /api/dostk/ordr
+    trde_tp: "0"=지정가, "3"=시장가, "5"=조건부지정가
+    반환: {"ord_no": 주문번호, "dmst_stex_tp": 거래소}
+    """
+    data = {
+        "dmst_stex_tp": stex,
+        "stk_cd": code,
+        "ord_qty": str(qty),
+        "ord_uv": str(price) if price else "",
+        "trde_tp": trde_tp,
+        "cond_uv": "",
+    }
+    body = _call("kt10000", "/api/dostk/ordr", data)
+    ord_no = body.get("ord_no", "")
+    logger.info("매수 주문: %s %d주 → 주문번호 %s", code, qty, ord_no)
+    return body
+
+
+def sell_stock(code: str, qty: int, price: int = 0,
+               trde_tp: str = "3", stex: str = "KRX") -> dict:
+    """
+    매도 주문 (kt10001).
+    엔드포인트: /api/dostk/ordr
+    반환: {"ord_no": 주문번호, "dmst_stex_tp": 거래소}
+    """
+    data = {
+        "dmst_stex_tp": stex,
+        "stk_cd": code,
+        "ord_qty": str(qty),
+        "ord_uv": str(price) if price else "",
+        "trde_tp": trde_tp,
+        "cond_uv": "",
+    }
+    body = _call("kt10001", "/api/dostk/ordr", data)
+    ord_no = body.get("ord_no", "")
+    logger.info("매도 주문: %s %d주 → 주문번호 %s", code, qty, ord_no)
+    return body

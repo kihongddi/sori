@@ -1,19 +1,21 @@
 # scheduler.py
-# 자동 스케줄 관리 — 하루 3회
+# 자동 스케줄 관리 — 평일만 실행 (주말 휴장)
 #
-# 타임라인:
+# 타임라인 (월~금):
 #   07:00 — 아침 리뷰 (전날 추천 백테스트 + 학습 보고서 + 뉴스 요약)
+#            ※ 월요일은 주말(토~일) 뉴스까지 포함
 #   14:00 — 뉴스 다이제스트 (AI 종목별 호재/악재 맵)
 #   15:00 — 오버나이트 스윙 종목 추천 (테마 + 뉴스 + 학습 반영)
 
 import asyncio
-from datetime import time
+from datetime import time, datetime
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message
 import pytz
 
 _KST = pytz.timezone("Asia/Seoul")
+_WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 
 
 def _run_sync(func, *args):
@@ -46,16 +48,26 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
             for chunk in chunks:
                 await _run_sync(send_message, chunk)
 
-    # 2. 뉴스 요약
-    from news.news_db import get_today_news
-    news = await _run_sync(get_today_news, 50)
+    # 2. 뉴스 요약 (월요일이면 주말 뉴스 포함)
+    from news.news_db import get_today_news, get_news_since
+
+    now = datetime.now(tz=_KST)
+    is_monday = now.weekday() == 0
+
+    if is_monday:
+        news = await _run_sync(get_news_since, 3, 200)  # 금요일~일요일
+        news_label = "주말 뉴스 요약"
+    else:
+        news = await _run_sync(get_today_news, 50)
+        news_label = "아침 뉴스 요약"
+
     if news:
         texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
         if texts:
             summary = await _run_sync(summarize_catchup, texts)
             if summary:
                 await _run_sync(send_message,
-                    f"📰 <b>[아침 뉴스 요약]</b> {len(texts)}건\n\n{summary}"
+                    f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}"
                 )
 
 
@@ -241,11 +253,12 @@ def _get_today_str() -> str:
 def setup_jobs(application):
     job_queue = application.job_queue
 
-    job_queue.run_daily(job_morning_review,       time=time(7, 0,   tzinfo=_KST), name="아침리뷰")
-    job_queue.run_daily(job_news_digest,          time=time(14, 0,  tzinfo=_KST), name="뉴스다이제스트")
-    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), name="오버나이트추천")
+    job_queue.run_daily(job_morning_review,       time=time(7, 0,   tzinfo=_KST), days=_WEEKDAYS, name="아침리뷰")
+    job_queue.run_daily(job_news_digest,          time=time(14, 0,  tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
 
-    print("✅ 자동 스케줄 등록 완료!")
-    print("   - 07:00 아침 리뷰 (전날 ��천 백테스트 + 학습 보고서 + 뉴스 요약)")
+    print("✅ 자동 스케줄 등록 완료! (평일만 실행)")
+    print("   - 07:00 아침 리뷰 (전날 추천 백테스트 + 학습 보고서 + 뉴스 요약)")
+    print("   -        ※ 월요일은 주말 뉴스 포함")
     print("   - 14:00 뉴스 다이제스트 (AI 종목별 호재/악재)")
-    print("   - 15:00 오버나이트 스윙 종목 추���")
+    print("   - 15:00 오버나이트 스윙 종목 추천")

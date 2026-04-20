@@ -36,6 +36,10 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 # Telethon StringSession 문자열 (generate_session.py로 생성, 서버 배포용)
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 
+# 키움증권 REST API (openapi.kiwoom.com에서 발급)
+KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")
+KIWOOM_SECRET_KEY = os.getenv("KIWOOM_SECRET_KEY")
+
 
 # 설정값이 제대로 들어왔는지 확인하는 함수
 def check_config():

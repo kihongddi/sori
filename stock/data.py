@@ -1,7 +1,8 @@
 # stock/data.py
-# 국내 주식 데이터 수집
-# 우선순위: pykrx (KRX 직접, Railway/Linux) → FinanceDataReader (fallback)
-# 실시간 현재가: 네이버 금융 polling API
+# 국내 주식 데이터 수집 — 키움 REST API 기반
+#
+# 키움 API 우선, 실패 시 기존 소스(pykrx/FDR/네이버) fallback
+# 외부 인터페이스(함수명/반환값) 유지 → analyzer.py, backtest.py, screener.py 호환
 
 import logging
 import requests
@@ -11,40 +12,70 @@ from functools import lru_cache
 
 logger = logging.getLogger("sori.stock.data")
 
-# pykrx 가용 여부 (Railway/Linux는 OK, 로컬 Windows numpy 충돌 시 FDR fallback)
+# 키움 API 가용 여부
+try:
+    from stock import kiwoom_api as kw
+    from config import KIWOOM_APP_KEY
+    _KIWOOM = bool(KIWOOM_APP_KEY)
+    if _KIWOOM:
+        logger.info("키움 REST API 사용")
+except ImportError:
+    _KIWOOM = False
+    logger.warning("키움 API 미설정 — 기존 소스 fallback")
+
+# pykrx 가용 여부 (fallback)
 try:
     from pykrx import stock as krx
     _PYKRX = True
-    logger.info("pykrx 사용 가능")
 except ImportError:
     _PYKRX = False
-    logger.warning("pykrx 미설치 — FinanceDataReader fallback 사용")
 
 
 # ─────────────────────────────────────────
-# 종목명 → 코드 변환 (캐시)
+# 종목명 → 코드 변환
 # ─────────────────────────────────────────
 
 @lru_cache(maxsize=1)
 def _load_stock_master():
     """
     전 종목 마스터 1회 로드. 반환: (ticker_map, market_map, nxt_set)
-      ticker_map — 종목명→코드
-      market_map — 코드→'KOSPI'/'KOSDAQ'
-      nxt_set    — NXT 거래 가능 종목코드 set (시총 상위 근사)
+    키움 API 우선, FDR fallback.
     """
+    if _KIWOOM:
+        try:
+            master = kw.get_stock_master()
+            ticker_map = {info["name"]: code for code, info in master.items()}
+            market_map = {}
+            for code, info in master.items():
+                m = info.get("market", "")
+                if "코스피" in m:
+                    market_map[code] = "KOSPI"
+                elif "코스닥" in m:
+                    market_map[code] = "KOSDAQ"
+                else:
+                    market_map[code] = m
+
+            # NXT 근사: 시총 상위 (shares 기반 — 정확한 시총은 가격 필요하므로 근사)
+            kospi_codes = [c for c, m in market_map.items() if m == "KOSPI"]
+            kosdaq_codes = [c for c, m in market_map.items() if m == "KOSDAQ"]
+            # shares 상위로 근사
+            kospi_sorted = sorted(kospi_codes, key=lambda c: master[c].get("shares", 0), reverse=True)
+            kosdaq_sorted = sorted(kosdaq_codes, key=lambda c: master[c].get("shares", 0), reverse=True)
+            nxt_set = set(kospi_sorted[:380]) | set(kosdaq_sorted[:420])
+
+            return ticker_map, market_map, nxt_set
+        except Exception as e:
+            logger.warning("키움 종목마스터 실패: %s — FDR fallback", e)
+
+    # FDR fallback
     try:
         import FinanceDataReader as fdr
         df = fdr.StockListing("KRX-MARCAP")
-
         ticker_map = dict(zip(df["Name"], df["Code"]))
         market_map = dict(zip(df["Code"], df["Market"].str.replace(" GLOBAL", "")))
-
-        # NXT 거래대상: 코스피 시총 상위 ~380 + 코스닥 시총 상위 ~420 (총 ~800)
         kospi = df[df["Market"] == "KOSPI"].nlargest(380, "Marcap")
         kosdaq = df[df["Market"].str.startswith("KOSDAQ")].nlargest(420, "Marcap")
         nxt_set = set(kospi["Code"]) | set(kosdaq["Code"])
-
         return ticker_map, market_map, nxt_set
     except Exception as e:
         logger.error("종목 마스터 로드 실패: %s", e)
@@ -70,12 +101,10 @@ def name_to_code(name: str) -> str | None:
     """종목명 → 종목코드. 없으면 None."""
     name = name.strip()
     if name.isdigit() and len(name) == 6:
-        return name  # 이미 코드
+        return name
     ticker_map = _load_ticker_map()
-    # 완전 일치
     if name in ticker_map:
         return ticker_map[name]
-    # 부분 일치 (앞에서부터 매칭되는 첫 번째)
     for n, c in ticker_map.items():
         if name in n:
             return c
@@ -91,6 +120,10 @@ def resolve_code(query: str) -> tuple[str, str]:
     query = query.strip()
     if query.isdigit() and len(query) == 6:
         code = query
+        if _KIWOOM:
+            name = kw.code_to_name(code)
+            if name != code:
+                return code, name
         try:
             name = krx.get_market_ticker_name(code) if _PYKRX else query
         except Exception:
@@ -112,8 +145,18 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     일봉 OHLCV 반환 (최근 N일).
     컬럼: Open, High, Low, Close, Volume
     """
-    end   = datetime.today()
-    start = end - timedelta(days=days + 30)  # 주말/휴장 여유분
+    # 키움 API 우선
+    if _KIWOOM:
+        try:
+            df = kw.get_ohlcv_df(code, days)
+            if not df.empty:
+                return df
+        except Exception as e:
+            logger.warning("키움 OHLCV 실패 (%s): %s — fallback", code, e)
+
+    # pykrx fallback
+    end = datetime.today()
+    start = end - timedelta(days=days + 30)
 
     if _PYKRX:
         try:
@@ -122,16 +165,16 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
                 end.strftime("%Y%m%d"),
                 code
             )
-            df = df.rename(columns={"시가":"Open","고가":"High","저가":"Low","종가":"Close","거래량":"Volume"})
+            df = df.rename(columns={"시가": "Open", "고가": "High", "저가": "Low", "종가": "Close", "거래량": "Volume"})
             return df.tail(days)
         except Exception as e:
             logger.warning("pykrx OHLCV 실패 (%s): %s — FDR fallback", code, e)
 
-    # FinanceDataReader fallback
+    # FDR fallback
     try:
         import FinanceDataReader as fdr
         df = fdr.DataReader(code, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
-        df = df[["Open","High","Low","Close","Volume"]]
+        df = df[["Open", "High", "Low", "Close", "Volume"]]
         return df.tail(days)
     except Exception as e:
         logger.error("FDR OHLCV 실패 (%s): %s", code, e)
@@ -157,30 +200,33 @@ def _get_naver_integration(code: str) -> dict:
 
 
 def get_fundamental(code: str) -> dict:
-    """PER, PBR, EPS, DIV, 시가총액 반환.
-    우선순위: 네이버 모바일 API → pykrx fallback
-    """
-    # ── 네이버 모바일 API (우선) ──────────────
+    """PER, PBR, EPS, DIV, 시가총액 반환."""
+    # 키움 API 우선
+    if _KIWOOM:
+        try:
+            result = kw.get_fundamental(code)
+            if result.get("per") or result.get("pbr") or result.get("market_cap"):
+                return result
+        except Exception as e:
+            logger.warning("키움 펀더멘탈 실패 (%s): %s — fallback", code, e)
+
+    # 네이버 fallback
     try:
+        import re
         data = _get_naver_integration(code)
         infos = {item["code"]: item["value"] for item in data.get("totalInfos", [])}
 
         def parse_num(val: str) -> float:
-            """'33.14배' → 33.14, '0.77%' → 0.77, '6,564원' → 6564"""
             if not val:
                 return 0.0
-            import re
-            # 숫자/점/마이너스만 남기기
             cleaned = re.sub(r"[^\d.\-]", "", val.replace(",", ""))
             return float(cleaned) if cleaned else 0.0
 
         def parse_cap(val: str) -> int:
-            """'1,271조 5,656억' → 원 단위 정수"""
-            import re
             if not val:
                 return 0
-            jo   = re.search(r"([\d,]+)조", val)
-            eok  = re.search(r"([\d,]+)억", val)
+            jo = re.search(r"([\d,]+)조", val)
+            eok = re.search(r"([\d,]+)억", val)
             total = 0
             if jo:
                 total += int(jo.group(1).replace(",", "")) * 1_000_000_000_000
@@ -206,25 +252,6 @@ def get_fundamental(code: str) -> dict:
     except Exception as e:
         logger.warning("네이버 펀더멘탈 파싱 실패 (%s): %s", code, e)
 
-    # ── pykrx fallback ────────────────────────
-    if _PYKRX:
-        today = datetime.today().strftime("%Y%m%d")
-        try:
-            df = krx.get_market_fundamental(today, today, code)
-            if not df.empty:
-                row = df.iloc[0]
-                cap_df = krx.get_market_cap(today, today, code)
-                cap = int(cap_df["시가총액"].iloc[0]) if not cap_df.empty else 0
-                return {
-                    "per": round(float(row.get("PER", 0)), 2),
-                    "pbr": round(float(row.get("PBR", 0)), 2),
-                    "eps": round(float(row.get("EPS", 0)), 0),
-                    "div": round(float(row.get("DIV", 0)), 2),
-                    "market_cap": cap,
-                    "market_cap_str": f"{cap // 100_000_000:,}억원" if cap else "N/A",
-                }
-        except Exception as e:
-            logger.warning("pykrx 펀더멘탈 실패 (%s): %s", code, e)
     return {}
 
 
@@ -236,11 +263,22 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     """최근 N일 외국인/기관/개인 순매수 수량 (정수 반환).
     반환: {"foreign": int, "inst": int, "indiv": int} 또는 빈 dict
     """
+    # 키움 API 우선
+    if _KIWOOM:
+        try:
+            result = kw.get_investor_trading(code)
+            if result.get("foreign") or result.get("inst") or result.get("indiv"):
+                return result
+        except Exception as e:
+            logger.warning("키움 투자자동향 실패 (%s): %s — fallback", code, e)
+
+    # 네이버 fallback
     try:
         data = _get_naver_integration(code)
         trends = data.get("dealTrendInfos", [])
         if trends:
             recent = trends[:days]
+
             def sum_quant(key: str) -> int:
                 total = 0
                 for row in recent:
@@ -250,10 +288,11 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
                     except ValueError:
                         pass
                 return total
+
             return {
                 "foreign": sum_quant("foreignerPureBuyQuant"),
-                "inst":    sum_quant("organPureBuyQuant"),
-                "indiv":   sum_quant("individualPureBuyQuant"),
+                "inst": sum_quant("organPureBuyQuant"),
+                "indiv": sum_quant("individualPureBuyQuant"),
             }
     except Exception as e:
         logger.warning("네이버 투자자 동향 raw 실패 (%s): %s", code, e)
@@ -261,20 +300,17 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
 
 
 def get_investor_trading(code: str, days: int = 5) -> dict:
-    """최근 N일 외국인/기관/개인 순매수 수량.
-    우선순위: 네이버 모바일 API → pykrx fallback
-    """
-    # ── 네이버 모바일 API (우선) ──────────────
+    """최근 N일 외국인/기관/개인 순매수 수량 (문자열 포맷)."""
     raw = get_investor_trading_raw(code, days)
     if raw:
         def fmt(v: int) -> str:
             return ("+" if v >= 0 else "") + f"{v:,}"
         return {"외국인": fmt(raw["foreign"]), "기관": fmt(raw["inst"]), "개인": fmt(raw["indiv"])}
 
-    # ── pykrx fallback ────────────────────────
+    # pykrx fallback
     if not _PYKRX:
         return {}
-    end   = datetime.today()
+    end = datetime.today()
     start = end - timedelta(days=days + 5)
     try:
         df = krx.get_market_trading_value_by_investor(
@@ -297,24 +333,34 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
 
 
 # ─────────────────────────────────────────
-# 실시간 현재가 (네이버 금융 polling API)
+# 실시간 현재가
 # ─────────────────────────────────────────
 
 def get_realtime_price(code: str) -> dict:
-    """네이버 금융에서 실시간 현재가 조회."""
+    """실시간 현재가 조회."""
+    # 키움 API 우선
+    if _KIWOOM:
+        try:
+            result = kw.get_current_price(code)
+            if result.get("price"):
+                return result
+        except Exception as e:
+            logger.warning("키움 현재가 실패 (%s): %s — fallback", code, e)
+
+    # 네이버 fallback
     try:
         url = f"https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
         headers = {"User-Agent": "Mozilla/5.0"}
         res = requests.get(url, headers=headers, timeout=5)
         data = res.json().get("datas", [{}])[0]
-        price     = data.get("closePrice", "N/A")
-        change    = data.get("compareToPreviousClosePrice", "N/A")
+        price = data.get("closePrice", "N/A")
+        change = data.get("compareToPreviousClosePrice", "N/A")
         change_rt = data.get("fluctuationsRatio", "N/A")
         return {
-            "price":      price,
-            "change":     change,
+            "price": price,
+            "change": change,
             "change_pct": change_rt,
-            "signal":     "상승" if str(change_rt).startswith("+") or (isinstance(change_rt, (int,float)) and float(change_rt) > 0) else "하락" if str(change_rt).startswith("-") or (isinstance(change_rt, (int,float)) and float(change_rt) < 0) else "보합",
+            "signal": "상승" if str(change_rt).startswith("+") or (isinstance(change_rt, (int, float)) and float(change_rt) > 0) else "하락" if str(change_rt).startswith("-") or (isinstance(change_rt, (int, float)) and float(change_rt) < 0) else "보합",
         }
     except Exception as e:
         logger.warning("네이버 실시간 현재가 실패 (%s): %s", code, e)
