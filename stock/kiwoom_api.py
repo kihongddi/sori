@@ -29,6 +29,10 @@ import time as _time
 from datetime import datetime, timedelta
 from config import KIWOOM_APP_KEY, KIWOOM_SECRET_KEY
 
+# API 호출 간 최소 간격 (429 방지)
+_CALL_INTERVAL = 0.3   # 초
+_last_call_ts: float = 0.0
+
 logger = logging.getLogger("sori.stock.kiwoom_api")
 
 _HOST = "https://api.kiwoom.com"
@@ -58,7 +62,7 @@ def _issue_token() -> str:
     res.raise_for_status()
     body = res.json()
 
-    if body.get("return_code") != "0":
+    if str(body.get("return_code", "-1")) != "0":
         raise RuntimeError(f"토큰 발급 실패: {body.get('return_msg', body)}")
 
     _token = body["token"]
@@ -86,13 +90,20 @@ def get_token() -> str:
 # ─────────────────────────────────────────
 
 def _parse_int(val) -> int:
-    """키움 응답값 → 정수 변환. 부호/콤마/공백 처리."""
+    """키움 응답값 → 정수 변환. 부호/콤마/공백 처리. 마이너스 보존 (등락 등)."""
     s = str(val or "0").replace(",", "").replace("+", "").strip()
-    # 마이너스 부호 보존
     try:
         return int(s)
     except ValueError:
         return 0
+
+
+def _parse_price(val) -> int:
+    """
+    가격 파싱 — 키움은 하락 시 음수 부호로 방향을 표시 (실제 음수 아님).
+    예: '-214500' → 214500 (삼성전자 현재가 214,500원)
+    """
+    return abs(_parse_int(val))
 
 
 def _parse_float(val) -> float:
@@ -106,7 +117,13 @@ def _parse_float(val) -> float:
 
 def _call(api_id: str, endpoint: str, data: dict,
           cont_yn: str = "N", next_key: str = "") -> dict:
-    """키움 REST API 공통 호출."""
+    """키움 REST API 공통 호출 (호출 간격 보장으로 429 방지)."""
+    global _last_call_ts
+    elapsed = _time.time() - _last_call_ts
+    if elapsed < _CALL_INTERVAL:
+        _time.sleep(_CALL_INTERVAL - elapsed)
+    _last_call_ts = _time.time()
+
     token = get_token()
     headers = {
         "Content-Type": "application/json;charset=UTF-8",
@@ -120,7 +137,7 @@ def _call(api_id: str, endpoint: str, data: dict,
     body = res.json()
 
     rc = body.get("return_code")
-    if rc not in ("0", 0, None):
+    if str(rc) not in ("0", "None"):
         logger.warning("키움 API %s 오류: [%s] %s", api_id, rc, body.get("return_msg", ""))
 
     # 연속조회 키를 헤더에서 body로 병합 (편의)
@@ -264,10 +281,10 @@ def get_ohlcv(code: str, days: int = 90) -> list[dict]:
     for item in items:
         rows.append({
             "date": item.get("dt", "").strip(),
-            "open": _parse_int(item.get("open_pric")),
-            "high": _parse_int(item.get("high_pric")),
-            "low": _parse_int(item.get("low_pric")),
-            "close": _parse_int(item.get("cur_prc")),
+            "open": _parse_price(item.get("open_pric")),
+            "high": _parse_price(item.get("high_pric")),
+            "low": _parse_price(item.get("low_pric")),
+            "close": _parse_price(item.get("cur_prc")),
             "volume": _parse_int(item.get("trde_qty")),
             "value": _parse_int(item.get("trde_prica")),  # 거래대금
         })
@@ -305,32 +322,33 @@ def get_stock_info(code: str) -> dict:
     """
     body = _call("ka10007", "/api/dostk/mrkcond", {"stk_cd": code})
 
-    price = _parse_int(body.get("cur_prc"))
-    prev_close = _parse_int(body.get("pred_close_pric"))
-    change = price - prev_close if price and prev_close else 0
+    price = _parse_price(body.get("cur_prc"))
+    prev_close = _parse_int(body.get("pred_close_pric"))   # 전일종가는 부호 없음
+    change_pct = _parse_float(body.get("flu_rt"))
+    change = round(price * change_pct / 100) if price and change_pct else 0
 
     return {
         # 시세
         "price": price,
         "change": change,
-        "change_pct": _parse_float(body.get("flu_rt")),
-        "open": _parse_int(body.get("open_pric")),
-        "high": _parse_int(body.get("high_pric")),
-        "low": _parse_int(body.get("low_pric")),
+        "change_pct": change_pct,
+        "open": _parse_price(body.get("open_pric")),
+        "high": _parse_price(body.get("high_pric")),
+        "low": _parse_price(body.get("low_pric")),
         "volume": _parse_int(body.get("trde_qty")),
-        "value": _parse_int(body.get("trde_prica")),      # 거래대금
+        "value": _parse_int(body.get("trde_prica")),        # 거래대금 (백만원 단위)
         "prev_close": prev_close,
         "prev_volume": _parse_int(body.get("pred_trde_qty")),
-        "shares": _parse_int(body.get("flo_stkcnt")),      # 상장주식수
-        # 펀더멘탈
-        "per": _parse_float(body.get("per")),
-        "pbr": _parse_float(body.get("pbr")),
-        "eps": _parse_float(body.get("eps")),
+        "shares": _parse_int(body.get("flo_stkcnt")),       # 상장주식수
+        # 펀더멘탈 — ka10007 미제공, 0으로 반환 (필요 시 Naver fallback)
+        "per": 0.0,
+        "pbr": 0.0,
+        "eps": 0.0,
         # 한도가
-        "upper_limit": _parse_int(body.get("upl_pric")),
-        "lower_limit": _parse_int(body.get("lst_pric")),
+        "upper_limit": _parse_price(body.get("upl_pric")),
+        "lower_limit": _parse_price(body.get("lst_pric")),
         # 신호
-        "signal": "상승" if change > 0 else "하락" if change < 0 else "보합",
+        "signal": "상승" if change_pct > 0 else "하락" if change_pct < 0 else "보합",
         "name": body.get("stk_nm", "").strip(),
     }
 
@@ -370,11 +388,11 @@ def get_current_price(code: str) -> dict:
         return {}
 
     latest = items[0]  # 최신 체결
-    price = _parse_int(latest.get("cur_prc"))
-    change = _parse_int(latest.get("pred_pre"))
-    change_pct = _parse_float(latest.get("pre_rt"))
+    price = _parse_price(latest.get("cur_prc"))
+    change = _parse_int(latest.get("pred_pre"))          # 등락금액 — 부호 보존
+    change_pct = _parse_float(latest.get("pre_rt"))      # 등락률 — 부호 보존
     volume = _parse_int(latest.get("acc_trde_qty"))
-    strength = _parse_float(latest.get("cntr_str"))  # 체결강도
+    strength = _parse_float(latest.get("cntr_str"))      # 체결강도
 
     return {
         "price": price,
@@ -382,7 +400,7 @@ def get_current_price(code: str) -> dict:
         "change_pct": change_pct,
         "volume": volume,
         "strength": strength,
-        "signal": "상승" if change > 0 else "하락" if change < 0 else "보합",
+        "signal": "상승" if change_pct > 0 else "하락" if change_pct < 0 else "보합",
     }
 
 
@@ -398,31 +416,39 @@ def get_orderbook(code: str) -> dict:
     응답: tot_sel_req (총매도잔량), tot_buy_req (총매수잔량),
           sel_1th_pre_bid~10th, buy_1th_pre_bid~10th (호가/잔량)
     """
+    # 키움 ka10004 호가 필드명 패턴:
+    #   1호가: sel_fpr_bid / sel_fpr_req, buy_fpr_bid / buy_fpr_req
+    #   2~10호가: sel_Nth_pre_bid / sel_Nth_pre_req (N=2..10)
     body = _call("ka10004", "/api/dostk/mrkcond", {"stk_cd": code})
 
     sell_total = _parse_int(body.get("tot_sel_req"))
     buy_total = _parse_int(body.get("tot_buy_req"))
     total = buy_total + sell_total
 
-    # 10단계 호가
-    asks = []
-    bids = []
-    for i in range(1, 11):
+    asks = [
+        {"price": _parse_price(body.get("sel_fpr_bid")),
+         "qty":   _parse_int(body.get("sel_fpr_req"))},
+    ]
+    bids = [
+        {"price": _parse_price(body.get("buy_fpr_bid")),
+         "qty":   _parse_int(body.get("buy_fpr_req"))},
+    ]
+    for i in range(2, 11):
         asks.append({
-            "price": _parse_int(body.get(f"sel_{i}th_pre_bid")),
-            "qty": _parse_int(body.get(f"sel_{i}th_pre_req")),
+            "price": _parse_price(body.get(f"sel_{i}th_pre_bid")),
+            "qty":   _parse_int(body.get(f"sel_{i}th_pre_req")),
         })
         bids.append({
-            "price": _parse_int(body.get(f"buy_{i}th_pre_bid")),
-            "qty": _parse_int(body.get(f"buy_{i}th_pre_req")),
+            "price": _parse_price(body.get(f"buy_{i}th_pre_bid")),
+            "qty":   _parse_int(body.get(f"buy_{i}th_pre_req")),
         })
 
     return {
         "buy_total": buy_total,
         "sell_total": sell_total,
         "buy_ratio": round(buy_total / total * 100, 1) if total > 0 else 50.0,
-        "asks": asks,   # 매도호가 1~10단계
-        "bids": bids,   # 매수호가 1~10단계
+        "asks": asks,   # 매도호가 1~10단계 (낮은 것부터)
+        "bids": bids,   # 매수호가 1~10단계 (높은 것부터)
     }
 
 
@@ -442,29 +468,35 @@ def get_investor_trading(code: str, market: str = "000",
           stex_tp (1=KRX, 2=NXT, 3=통합)
     응답: opaf_invsr_trde[{stk_cd, stk_nm, ind_invsr, frgnr_invsr, orgn, ...}]
     """
-    items = _call_all(
-        "ka10066", "/api/dostk/mrkcond",
-        {
-            "mrkt_tp": market,
-            "amt_qty_tp": "2",   # 수량 기준
-            "trde_tp": "0",      # 순매수
-            "stex_tp": stex_tp,
-        },
-        list_key="opaf_invsr_trde",
-    )
+    req = {
+        "mrkt_tp": market,
+        "amt_qty_tp": "2",   # 수량 기준
+        "trde_tp": "0",      # 순매수
+        "stex_tp": stex_tp,
+    }
 
-    # 종목코드로 필터
-    for item in items:
-        item_code = item.get("stk_cd", "").strip()
-        if item_code == code:
-            return {
-                "foreign": _parse_int(item.get("frgnr_invsr")),
-                "inst": _parse_int(item.get("orgn")),
-                "indiv": _parse_int(item.get("ind_invsr")),
-                "name": item.get("stk_nm", "").strip(),
-            }
+    # 연속조회로 전 종목 탐색 (stex_tp=3 통합 시 코드에 '_AL' suffix)
+    cont_yn, next_key = "N", ""
+    while True:
+        body = _call("ka10066", "/api/dostk/mrkcond", req,
+                     cont_yn=cont_yn, next_key=next_key)
+        for item in body.get("opaf_invsr_trde", []):
+            item_code = item.get("stk_cd", "").strip().split("_")[0]
+            if item_code == code:
+                return {
+                    "foreign": _parse_int(item.get("frgnr_invsr")),
+                    "inst": _parse_int(item.get("orgn")),
+                    "indiv": _parse_int(item.get("ind_invsr")),
+                    "name": item.get("stk_nm", "").strip(),
+                }
+        if body.get("cont-yn") == "Y":
+            next_key = body.get("next-key", "")
+            cont_yn = "Y"
+            if not next_key:
+                break
+        else:
+            break
 
-    # 목록에 없으면 (거래 미미)
     return {"foreign": 0, "inst": 0, "indiv": 0}
 
 
