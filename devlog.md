@@ -6,6 +6,17 @@
 
 ### 오늘 한 일
 
+**키움 REST API 실전 테스트 + 버그 수정 (kiwoom_api.py)**
+- 실제 API 호출로 파싱 버그 3개 발견·수정
+  1. `return_code` 정수/문자열 혼용 → `str()` 변환
+  2. 가격 음수 부호(하락 방향 표시) → `_parse_price(abs())` 함수 신규
+  3. ka10004 1호가 필드명 `sel_1th_pre_bid` → `sel_fpr_bid`로 수정
+  4. ka10066 종목코드 `_AL` suffix 제거, 연속조회로 전 종목 탐색
+  5. 연속 호출 429 방지 — `_CALL_INTERVAL = 0.3s`
+- 전체 6개 API 실데이터 검증 완료
+  - 삼성전자 214,500원 | -0.69% | 거래량 17,107,741
+  - 외국인 -3,229,133 / 기관 +229,117 / 개인 +1,627,662
+
 **테마 스캐너 소스 교체 (theme_scanner.py)**
 - 핀업 API (`stockdata.finup.co.kr/api/ThemeCaptureChart`) 2026-04-20 기준 404 서비스 종료 확인
 - 네이버 금융 테마 페이지로 전면 교체
