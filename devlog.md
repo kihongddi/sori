@@ -48,6 +48,15 @@
 | pykrx 투자자별 | ka10066 장마감후 | 코드 완료 |
 | (신규) 매수/매도 | kt10000/kt10001 | 코드 완료 |
 
+**AI 협업 환경 구축 시도 (Deerflow + Hermes-agent)**
+- 목표: Claude Code(메인 코더) + Deerflow(설계보조) + Hermes(텔레그램 원격제어) 3각 협업 구조
+- Deerflow: Docker Desktop으로 설치 시도
+  - Windows 경로(`C:/`) ↔ Linux 컨테이너 경로 충돌 반복
+  - nginx IP 캐싱 문제(컨테이너 재시작 시 502 루프) → 변수 기반 DNS 재조회로 해결
+  - LLM 연결: OpenRouter 크레딧 미달 → Gemini(할당량 0) → Groq(200 OK지만 오류) → OpenRouter 무료 모델 분당 8회 제한 → 결국 포기
+- Hermes-agent: WSL2에 설치, 텔레그램 연동 전 포기
+- **결론: Windows 로컬 Docker 환경은 삽질 비율이 너무 높음. 추후 Linux 서버 환경에서 재시도 검토**
+
 ---
 
 ## 2026-04-17
