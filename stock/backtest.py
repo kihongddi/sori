@@ -165,22 +165,22 @@ def record_recommendation(stock: dict, rec_date: str = None):
         conn.close()
 
 
-def evaluate_yesterday() -> list[dict]:
+def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     """
-    어제 추천 종목의 T+1 결과를 평가.
+    어제(또는 지정일) 추천 종목의 T+1 결과를 평가.
     다음날 시가/고가/저가/종가를 가져와서 수익률 계산.
     스크리너 컨텍스트(RSI, 수급 등)도 함께 반환 → 학습 보고서용.
     """
     conn = _get_conn()
     try:
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        target = (date.today() - timedelta(days=days_back)).isoformat()
         rows = conn.execute(
             """SELECT id, stock_code, stock_name, entry_price, bucket, theme,
                       screen_score, catchup_gap, rsi, volume_ratio,
                       inv_foreign, inv_inst, inv_indiv,
                       news_sentiment, news_reason, risk_warnings, stock_diff
             FROM recommendations WHERE rec_date = ? AND evaluated = 0""",
-            (yesterday,)
+            (target,)
         ).fetchall()
 
         if not rows:
@@ -237,6 +237,7 @@ def evaluate_yesterday() -> list[dict]:
                     "inv_foreign": inv_f, "inv_inst": inv_i, "inv_indiv": inv_d,
                     "news_sentiment": news_sent, "news_reason": news_reason,
                     "risk_warnings": risk_warn, "stock_diff": stock_diff,
+                    "rec_date": target,
                 })
 
             except Exception as e:
@@ -345,14 +346,14 @@ def generate_learning_report(results: list[dict]) -> str | None:
     # DB 저장
     conn = _get_conn()
     try:
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        report_date = results[0].get("rec_date") if results else (date.today() - timedelta(days=1)).isoformat()
         conn.execute(
             """INSERT OR REPLACE INTO learning_reports
             (report_date, total, wins, losses, avg_return, win_rate,
              report_text, key_lessons, created_at)
             VALUES (?,?,?,?,?,?,?,?,?)""",
             (
-                yesterday, total, wins, total - wins,
+                report_date, total, wins, total - wins,
                 round(avg_ret, 2), round(wins / total * 100, 1),
                 report, key_lessons,
                 datetime.now().isoformat(),

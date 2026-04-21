@@ -91,7 +91,8 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             f"📋 <b>[12:00 피드백]</b> {day_label} 추천 종목 결과 분석 중..."
         )
 
-        results = await _run_sync(evaluate_yesterday)
+        days_back = 3 if is_monday else 1
+        results = await _run_sync(evaluate_yesterday, days_back)
         if not results:
             await _run_sync(send_message,
                 f"📋 <b>[피드백]</b> {day_label} 추천 기록이 없습니다.\n"

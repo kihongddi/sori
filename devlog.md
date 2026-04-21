@@ -601,3 +601,49 @@
   1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
   2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
   3. `telegram_bot/sender.py` HTML special char escaping 추가.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 2)
+
+### backtest.py 월요일 날짜 계산 버그 수정
+
+**변경 파일**
+- `stock/backtest.py`
+- `news/scheduler.py`
+
+**왜 변경했는지**
+- `evaluate_yesterday()`가 `(date.today() - timedelta(days=1)).isoformat()`로 고정되어 있어, 월요일 12:00 피드백이 실행되면 "일요일" 날짜를 조회한다.
+- 하지만 추천 기록은 "금요일" 15:00에 생성되므로 WHERE rec_date = '일요일'은 항상 빈 결과를 반환.
+- 이로 인해 월요일 아침 피드백이 "어제 추천 기록이 없습니다"라는 메시지만 전송되고 T+1 백테스트 + 학습 보고서가 전혀 생성되지 않는다.
+
+**핵심 수정 내용**
+- `evaluate_yesterday()` → `evaluate_yesterday(days_back: int = 1)`로 변경.
+- `target = (date.today() - timedelta(days=days_back)).isoformat()`로 조회 기준일 계산.
+- 평가 결과 dict에 `"rec_date": target` 추가 → `generate_learning_report`가 정확한 보고서 저장 날짜를 알 수 있게 함.
+- `generate_learning_report`에서 `report_date`를 `results[0].get("rec_date")`로 추출하여 `learning_reports` 테이블에 정확히 저장.
+- `scheduler.py` `job_noon_feedback`에서 `days_back = 3 if is_monday else 1`을 계산해 전달.
+
+**리스크 / 롤백 포인트**
+- 평일(화~금) 동작은 days_back=1로 기본값 유지 → 기존 동작에 영향 없음.
+- generate_learning_report가 results가 비어있을 때는 여전히 어제 날짜를 fallback으로 사용.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/backtest.py news/scheduler.py`
+  - 결과: 통과
+- `python -c "from datetime import date, timedelta; print((date(2026,4,20)-timedelta(3)).isoformat())"`
+  - 결과: `2026-04-17` (월요일 기준 3일 전 = 금요일) 확인 완료.
+
+**Handoff**
+- **Done**
+  - backtest.py evaluate_yesterday days_back 파라미터 추가.
+  - scheduler.py 월요일 3일 전 전달 로직 추가.
+  - generate_learning_report report_date 정확화.
+- **Not done**
+  - news_db.py write lock 재시도.
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+- **Next top 3**
+  1. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
+  2. `telegram_bot/sender.py` HTML special char escaping 추가.
+  3. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
