@@ -37,7 +37,7 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     ※ 백테스트/피드백은 12:00 job으로 분리됨.
     """
     try:
-        from news.news_db import get_news_since, save_news
+        from news.news_db import get_news_since
 
         now = datetime.now(tz=_KST)
         is_monday = now.weekday() == 0
@@ -50,24 +50,6 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
             # 화~금: 어제 15:00 이후 ~ 지금 (약 16시간)
             news = await _run_sync(get_news_since, 1, 100)
             news_label = "밤새 뉴스 요약"
-
-        # ── 키움 HTS 뉴스 보강 (api-id 확인 후 활성화) ──
-        try:
-            from stock.kiwoom_api import get_market_news
-            kw_news = await _run_sync(get_market_news, 20)
-            for kn in kw_news:
-                if kn.get("title"):
-                    await _run_sync(save_news,
-                        kn["title"], "", kn.get("source", "키움HTS"),
-                        kn.get("url", kn["title"]), ["키움뉴스"],
-                    )
-            if kw_news:
-                if is_monday:
-                    news = await _run_sync(get_news_since, 3, 200)
-                else:
-                    news = await _run_sync(get_news_since, 1, 100)
-        except Exception as _ke:
-            logger.warning("키움 HTS 뉴스 보강 실패 (계속 진행): %s", _ke)
 
         if news:
             texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
