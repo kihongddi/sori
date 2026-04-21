@@ -8,11 +8,23 @@ from stock import kiwoom_api as kw
 
 logger = logging.getLogger("sori.stock.etf_nav")
 
+# 국내 대표지수 ETF — LP 방어 의무 1%
+_DOMESTIC_BENCHMARKS = ("코스피200", "KOSPI200", "코스닥150", "KOSDAQ150", "KRX300")
 
-def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 0.5) -> list[dict]:
+
+def _get_etf_threshold(trace_index: str) -> float:
+    """ETF 추종지수에 따라 괴리율 알림 기준 결정."""
+    ti = trace_index.upper()
+    if any(b in ti for b in _DOMESTIC_BENCHMARKS):
+        return 1.0   # 국내 대표지수
+    return 2.0       # 테마/섹터/해외
+
+
+def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = None) -> list[dict]:
     """
     ka40004 — ETF종합추이요청.
-    NAV vs 현재가 괴리율이 min_gap_pct 이상인 ETF 목록 반환.
+    NAV vs 현재가 괴리율이 기준 이상인 ETF 목록 반환.
+    min_gap_pct가 None이면 ETF 유형별 기준(국내 1.0% / 해외·테마 2.0%) 적용.
     """
     try:
         items = kw._call_all(
@@ -42,14 +54,16 @@ def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 
             continue
 
         gap_pct = (price - nav) / nav * 100
+        threshold = min_gap_pct if min_gap_pct is not None else _get_etf_threshold(item.get("trace_idex_nm", ""))
 
-        if abs(gap_pct) >= min_gap_pct:
+        if abs(gap_pct) >= threshold:
             results.append({
                 "code": code,
                 "name": name,
                 "price": price,
                 "nav": nav,
                 "gap_pct": round(gap_pct, 2),
+                "threshold": threshold,
                 "direction": "premium" if gap_pct > 0 else "discount",
                 "volume": kw._parse_int(item.get("trde_qty")),
                 "trace_index": item.get("trace_idex_nm", ""),
@@ -63,9 +77,9 @@ def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 
 
 def get_etf_report(top_n: int = 10) -> str:
     """ETF 차익 기회 보고서 생성."""
-    results = scan_etf_arbitrage(min_gap_pct=0.3)
+    results = scan_etf_arbitrage()
     if not results:
-        return "📭 ETF 차익 기회 없음 (괴리율 0.3% 이상)"
+        return "📭 ETF 차익 기회 없음 (국내 1.0% / 테마·해외 2.0% 이상)"
 
     lines = [f"📊 <b>ETF NAV 차익 스캔</b> ({len(results)}건)\n"]
     for r in results[:top_n]:

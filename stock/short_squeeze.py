@@ -7,6 +7,14 @@ from stock import kiwoom_api as kw
 
 logger = logging.getLogger("sori.stock.short_squeeze")
 
+# OHLCV + 실시간 가격 (조건 B/C용)
+from stock.data import get_ohlcv, get_realtime_price
+
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
 
 def get_short_selling_trend(code: str, days: int = 20) -> list[dict]:
     """
@@ -77,64 +85,100 @@ def get_securities_loan_by_stock(dt: str = None, market: str = "001") -> list[di
 
 def analyze_fear_index(code: str) -> dict:
     """
-    공포 지수 산출.
-    - 공매도 잔고 급증 + 주가 하락 = 공포 지수 상승
+    공포 지수 = 변동성 Z-Score (20일 ATR 기반).
+    당일 변동폭이 평소 대비 얼마나 극단적인지 통계적으로 측정.
+    Z-Score >= 3.0 → 하루 1~2회 수준의 진짜 이벤트만 잡음.
     """
-    shorts = get_short_selling_trend(code, days=10)
-    if len(shorts) < 5:
-        return {"fear_index": 50, "signal": "데이터 부족"}
+    if pd is None:
+        return {"z_score": 0, "signal": "pandas 없음", "atr_20": 0, "today_tr": 0}
 
-    recent = shorts[-5:]
-    previous = shorts[-10:-5] if len(shorts) >= 10 else shorts[:5]
+    df = get_ohlcv(code, days=25)
+    if len(df) < 21:
+        return {"z_score": 0, "signal": "데이터 부족", "atr_20": 0, "today_tr": 0}
 
-    recent_shorts_avg = sum(s["shorts_qty"] for s in recent) / len(recent)
-    prev_shorts_avg = sum(s["shorts_qty"] for s in previous) / len(previous)
-    recent_price_avg = sum(s["close"] for s in recent) / len(recent)
-    prev_price_avg = sum(s["close"] for s in previous) / len(previous)
+    # True Range
+    df["tr1"] = df["High"] - df["Low"]
+    df["tr2"] = (df["High"] - df["Close"].shift(1)).abs()
+    df["tr3"] = (df["Low"] - df["Close"].shift(1)).abs()
+    df["tr"] = df[["tr1", "tr2", "tr3"]].max(axis=1)
 
-    shorts_trend = "up" if recent_shorts_avg > prev_shorts_avg * 1.2 else "down" if recent_shorts_avg < prev_shorts_avg * 0.8 else "flat"
-    price_trend = "up" if recent_price_avg > prev_price_avg * 1.02 else "down" if recent_price_avg < prev_price_avg * 0.98 else "flat"
+    # 20일 ATR & std
+    atr_20 = df["tr"].iloc[-21:-1].mean()
+    std_20 = df["tr"].iloc[-21:-1].std()
+    today_tr = df["tr"].iloc[-1]
 
-    fear = 50
-    if shorts_trend == "up":
-        fear += 20
-    if price_trend == "down":
-        fear += 20
-    if recent_shorts_avg > prev_shorts_avg * 1.5:
-        fear += 10
+    if std_20 == 0 or pd.isna(std_20):
+        z_score = 0.0
+    else:
+        z_score = (today_tr - atr_20) / std_20
 
     signal = "중립"
-    if fear >= 80:
-        signal = "🔴 공매도 세력 강함 (추가 하락 가능)"
-    elif fear <= 30 and price_trend == "up":
-        signal = "🟢 쇼트 스퀴즈 가능성 (공매도 청산 폭발)"
+    if z_score >= 3.0:
+        signal = "🔴 공포지수 폭발 (Z-Score {:.1f})".format(z_score)
+    elif z_score >= 2.0:
+        signal = "🟡 변동성 확대 (Z-Score {:.1f})".format(z_score)
 
     return {
         "code": code,
-        "fear_index": min(100, fear),
-        "shorts_trend": shorts_trend,
-        "price_trend": price_trend,
-        "recent_shorts_avg": int(recent_shorts_avg),
-        "prev_shorts_avg": int(prev_shorts_avg),
+        "z_score": round(z_score, 2),
+        "atr_20": round(atr_20, 2),
+        "today_tr": round(today_tr, 2),
         "signal": signal,
     }
 
 
 def get_short_squeeze_candidates(market: str = "001", top_n: int = 10) -> list[dict]:
-    """대차거래 급증 + 공매도 감소 종목 → 쇼트 스퀴즈 후보."""
+    """
+    쇼트 스퀴즈 후보 — 3조건 교집합.
+    A) 대차거래 상위 50개 (잠재력)
+    B) 당일 주가 +5% 이상 (트리거)
+    C) 당일 거래량 >= 5일 평균 * 300% (확인)
+    """
     loan_stocks = get_securities_loan_by_stock(market=market)
     if not loan_stocks:
         return []
 
+    # 조건 A 후보: 대차거래 상위 50개
     loan_stocks.sort(key=lambda x: x["balance_qty"], reverse=True)
+    top50 = loan_stocks[:50]
 
     candidates = []
-    for s in loan_stocks[:30]:
+    for s in top50:
         code = s["code"]
-        analysis = analyze_fear_index(code)
-        if analysis["fear_index"] <= 40 and analysis["price_trend"] == "up":
-            s.update(analysis)
-            candidates.append(s)
+
+        # 조건 B: 당일 등락률 >= +5%
+        try:
+            price_info = get_realtime_price(code)
+            change_pct = price_info.get("change_pct")
+            if change_pct is None:
+                df = get_ohlcv(code, days=2)
+                if len(df) >= 2:
+                    change_pct = (df.iloc[-1]["Close"] - df.iloc[-2]["Close"]) / df.iloc[-2]["Close"] * 100
+                else:
+                    continue
+            if change_pct < 5.0:
+                continue
+        except Exception:
+            continue
+
+        # 조건 C: 거래량 >= 5일 평균 * 300%
+        try:
+            df = get_ohlcv(code, days=7)
+            if len(df) < 6:
+                continue
+            avg_vol = df.iloc[-6:-1]["Volume"].mean()
+            today_vol = df.iloc[-1]["Volume"]
+            if today_vol < avg_vol * 3.0:
+                continue
+        except Exception:
+            continue
+
+        # 공매도 잔고 추가 (정보용)
+        shorts = get_short_selling_trend(code, days=5)
+        s["shorts_qty"] = shorts[-1]["shorts_qty"] if shorts else 0
+        s["change_pct"] = round(change_pct, 1)
+        s["volume_ratio"] = round(today_vol / avg_vol, 1) if avg_vol > 0 else 0
+        candidates.append(s)
 
     candidates.sort(key=lambda x: x["balance_qty"], reverse=True)
     return candidates[:top_n]
