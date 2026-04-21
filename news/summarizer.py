@@ -104,11 +104,9 @@ def _call_openrouter(system: str, user: str, max_tokens: int = 400) -> str:
         temperature=0.1,
     )
     msg = resp.choices[0].message
+    # reasoning 필드는 AI의 사고 과정이므로 절대 사용하지 않음
     if msg.content:
         return msg.content.strip()
-    # Kimi K2.5 reasoning fallback (K2.6은 reasoning-only)
-    if hasattr(msg, "reasoning") and msg.reasoning:
-        return msg.reasoning.strip()
     return ""
 
 
@@ -160,7 +158,10 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     # ── OpenRouter (Kimi) primary ────────────
     if _openrouter_client:
         try:
-            return _call_openrouter(system, user, max_tokens)
+            result = _call_openrouter(system, user, max_tokens)
+            if not result:
+                raise ValueError("OpenRouter 반환값 비어있음 (reasoning-only 응답)")
+            return result
         except Exception as e:
             logger.warning("OpenRouter(Kimi) 오류 → Groq fallback: %s", e)
     else:
@@ -212,20 +213,37 @@ def summarize_catchup(messages: list[str]) -> str:
     if not messages:
         return ""
     combined = "\n\n---\n\n".join(messages[:30])
-    prompt = f"""아래는 내가 오프라인인 동안 주식/경제 채널들에 올라온 속보들이야.
-투자자 관점에서 핵심만 골라 종합 정리해줘. 한국어로. 한자(漢字)는 절대 사용하지 마세요.
+    prompt = f"""아래 주식/경제 속보들을 투자자 관점에서 종합 정리하세요.
+
+출력 예시:
+[지정학적 리스크/중동]
+- 📉 내용 (1~2줄)
+- 📉 내용 (1~2줄)
+
+[연준/금리]
+- 📈 내용 (1~2줄)
+
+[방산]
+- 📈 내용 (1~2줄)
 
 규칙:
-- 같은 주제(테마, 종목, 이슈)는 하나로 묶어서
-- 항목마다 1~2줄, 중요도 높은 것부터
-- 어려운 경제/금융 용어엔 (짧은뜻) 추가
-- 불필요한 서론/마무리 문장 금지
-- 각 항목 앞에 이모지 붙여서 (📈 호재 / 📉 악재 / ➡️ 중립)
+- 같은 주제는 [대괄호] 헤더로 묶기
+- 각 항목은 '- '로 시작, 이모지 포함
+- 1~2줄로 짧게, 중요도 높은 것부터
+- 어려운 용어엔 (짧은뜻) 추가
+- 서론, 마무리, 사고 과정, 주의사항, 구조 설명, 계획 등 절대 금지
+- 오직 최종 요약 결과만 출력
 
-속보 목록:
+속보들:
 {combined}"""
 
-    result = _call_ai("너는 주식/경제 속보를 종합 요약하는 AI야.", prompt, max_tokens=1000)
+    result = _call_ai(
+        "주식/경제 속보 요약 전문가. 오직 최종 요약 본문만 출력. "
+        "서론, 마무리, 사고 과정, 분석 단계, 주의사항, 계획 수립, 구조 설명 등은 절대 출력하지 않음. "
+        "중간 내용 하나도 허용하지 않음.",
+        prompt,
+        max_tokens=2000,
+    )
     return result or ""
 
 
