@@ -114,6 +114,36 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             for chunk in chunks:
                 await _run_sync(send_message, chunk)
 
+        # 오늘 상승 테마 + 캐치업 후보 (top 3 테마, 각 top 3 종목)
+        try:
+            from stock.theme_mapper import get_rising_themes, find_catch_up_stocks
+            rising = await _run_sync(get_rising_themes, min_diff=3.0, limit=3)
+            if rising:
+                lines = ["\n🔥 <b>[오늘 상승 테마 & 캐치업 후보]</b>"]
+                for theme in rising:
+                    theme_name = theme.get("keyword", "")
+                    theme_diff = theme.get("diff", 0)
+                    theme_code = theme.get("keyword_idx", "")
+                    lines.append(f"\n#{theme['rank']} {theme_name} <b>{theme_diff:+.1f}%</b>")
+
+                    if theme_code:
+                        catch = await _run_sync(find_catch_up_stocks, theme_code, threshold_gap=10.0)
+                        catch_up = catch.get("catch_up", [])[:3]
+                        if catch_up:
+                            for s in catch_up:
+                                lines.append(
+                                    f"  ↳ {s['name']}({s['code']}) | "
+                                    f"캐치업갭 {s['catch_up_gap']}% | 현재 {s['change_pct']:+.1f}%"
+                                )
+                        else:
+                            lines.append("  ↳ 캐치업 후보 없음")
+                    else:
+                        lines.append("  ↳ 테마 코드 없음")
+
+                await _run_sync(send_message, "\n".join(lines))
+        except Exception as _te:
+            logger.warning("정오 테마 캐치업 분석 실패 (계속 진행): %s", _te)
+
     except Exception as e:
         import traceback
         from telegram_bot.sender import send_error_alert
@@ -155,7 +185,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
     try:
         # 1. 테마 목록 + 구성 종목 수집
-        from stock.theme_scanner import get_top_theme_stocks, get_rising_themes
+        from stock.theme_mapper import get_top_theme_stocks, get_rising_themes
         themes = await loop.run_in_executor(
             None, lambda: get_rising_themes(min_diff=3.0, limit=5)
         )

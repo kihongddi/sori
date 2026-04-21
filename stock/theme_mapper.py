@@ -108,3 +108,71 @@ def find_catch_up_stocks(theme_code: str, threshold_gap: float = 10.0) -> dict:
             catch_up.append(s)
 
     return {"leader": leader, "catch_up": catch_up}
+
+
+def get_rising_themes(min_diff: float = 3.0, limit: int = 10) -> list[dict]:
+    """
+    당일 상승 테마만 필터링 (min_diff% 이상).
+    오버나이트 스윙 전략용.
+    반환: [{"keyword_idx", "keyword", "diff", "score", "rank", "is_hot", "is_new"}, ...]
+    """
+    themes = search_themes(sort_by="1")
+    rising = [t for t in themes if t.get("change_pct", 0) >= min_diff]
+    rising.sort(key=lambda x: x.get("change_pct", 0), reverse=True)
+
+    results = []
+    for rank, t in enumerate(rising[:limit], 1):
+        diff = t.get("change_pct", 0)
+        results.append({
+            "keyword_idx": t.get("code", ""),
+            "keyword": t.get("name", ""),
+            "diff": diff,
+            "score": t.get("profit_rate", 0),
+            "rank": rank,
+            "is_hot": diff >= 5.0,
+            "is_new": False,
+        })
+    return results
+
+
+def get_top_theme_stocks(
+    top_themes: int = 5,
+    min_theme_diff: float = 3.0,
+    stocks_per_theme: int = 10,
+    themes: list[dict] = None,
+) -> list[dict]:
+    """
+    상위 상승 테마의 구성 종목 전체 수집.
+    반환: [{"stock_code", "name", "theme", "theme_diff", "theme_score", "theme_rank", "stock_diff"}, ...]
+    """
+    if themes is None:
+        themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
+    if not themes:
+        logger.warning("오늘 상승 테마(%g%% 이상)가 없음", min_theme_diff)
+        return []
+
+    seen_codes = set()
+    result = []
+    for theme in themes:
+        theme_code = theme.get("keyword_idx", "")
+        if not theme_code:
+            continue
+
+        stocks = get_theme_stocks(theme_code)
+        for s in stocks[:stocks_per_theme]:
+            code = s.get("code", "")
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            result.append({
+                "stock_code": code,
+                "name": s.get("name", ""),
+                "theme": theme.get("keyword", ""),
+                "theme_diff": theme.get("diff", 0),
+                "theme_score": theme.get("score", 0),
+                "theme_rank": theme.get("rank", 0),
+                "stock_diff": s.get("change_pct", 0),
+            })
+
+    logger.info("테마 구성종목 수집 완료: %d개 테마 → %d종목", len(themes), len(result))
+    return result
