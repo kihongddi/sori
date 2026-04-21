@@ -728,3 +728,54 @@
   1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
   2. 추가 버그 색출 및 정리.
   3. E2E 테스트 스크립트 작성 검토.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 5)
+
+### scheduler.py 중복 API 호출 제거 + data.py 키움 fallback 조건 버그 수정
+
+**변경 파일**
+- `stock/theme_scanner.py`
+- `news/scheduler.py`
+- `stock/data.py`
+
+**왜 변경했는지 (중복 호출)**
+- `job_swing_recommendation`이 `get_rising_themes()`를 3번 호출했다:
+  1. `get_top_theme_stocks` 낶부
+  2. 테마 뉴스 수집용
+  3. 헤더 메시지용
+- 네이버 금융 테마 페이지를 동일 내용으로 3번 스크래핑하는 불필요한 대역폭 낭비 + 요청 실패 확률 3배.
+
+**핵심 수정 내용 (중복 호출)**
+- `theme_scanner.py` `get_top_theme_stocks()`에 `themes: list[dict] = None` 파라미터 추가. 외부에서 전달하면 낶부 `get_rising_themes()` 호출을 생략.
+- `scheduler.py`에서 `themes`를 먼저 한 번 얻고, `get_top_theme_stocks(themes=themes)` / 테마 뉴스 루프 / 헤더 메시지에 동일 객체 재사용.
+
+**왜 변경했는지 (키움 fallback 조건)**
+- `kiwoom_api.py`의 `get_fundamental()`은 PER/PBR 필드를 제공하지 않아 항상 `per=0, pbr=0`을 반환한다.
+- `data.py` `get_fundamental()`에서 `if result.get("per") or result.get("pbr") or result.get("market_cap"):` 조건 때문에 `market_cap`만 있어도 True가 되어 analyzer 프롬프트에 "PER 0 / PBR 0"이 주입된다.
+- 이로 인해 AI가 "PER이 0이라서 저평가" 같은 황당한 분석을 할 수 있다.
+
+**핵심 수정 내용 (키움 fallback)**
+- `data.py` 조건을 `if result.get("per") or result.get("pbr"):`로 변경.
+- PER/PBR이 0이면 네이버 fallback으로 정확한 값을 가져온다. 네이버 fallback은 market_cap도 함께 계산하므로 정보 손실 없음.
+
+**리스크 / 롤백 포인트**
+- `get_top_theme_stocks` 인터페이스 변경: 기본값 `themes=None`으로 하위호환 유지. 기존 코드 수정 불필요.
+- `data.py` 변경: 네이버 integration API가 실패하면 빈 dict 반환. 기존 동작과 동일.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/theme_scanner.py news/scheduler.py stock/data.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - scheduler.py get_rising_themes 중복 호출 제거 (3번 → 1번).
+  - data.py get_fundamental 키움 fallback 조건 수정 (market_cap 제거).
+- **Not done**
+  - 추가 버그 색출 및 정리 (이어서 진행).
+  - E2E 테스트 스크립트 작성 검토.
+- **Next top 3**
+  1. 추가 발견 버그 정리 및 수정.
+  2. screener enrich_stock 병렬화 검토.
+  3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.

@@ -151,12 +151,14 @@ def get_top_theme_stocks(
     top_themes: int = 5,
     min_theme_diff: float = 3.0,
     stocks_per_theme: int = 10,
+    themes: list[dict] = None,
 ) -> list[dict]:
     """
     상위 상승 테마의 구성 종목 전체 수집.
     반환: [{"stock_code", "name", "theme", "theme_diff", "stock_diff"}, ...]
     """
-    themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
+    if themes is None:
+        themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
     if not themes:
         logger.warning("오늘 상승 테마(%g%% 이상)가 없음", min_theme_diff)
         return []

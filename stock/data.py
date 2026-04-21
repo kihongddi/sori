@@ -226,7 +226,7 @@ def get_fundamental(code: str) -> dict:
     if _KIWOOM:
         try:
             result = kw.get_fundamental(code)
-            if result.get("per") or result.get("pbr") or result.get("market_cap"):
+            if result.get("per") or result.get("pbr"):
                 _fund_cache[code] = (now, dict(result))
                 return result
         except Exception as e:

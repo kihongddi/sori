@@ -154,10 +154,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
 
     try:
-        # 1. 테마 + 구성 종목 수집
+        # 1. 테마 목록 + 구성 종목 수집
         from stock.theme_scanner import get_top_theme_stocks, get_rising_themes
+        themes = await loop.run_in_executor(
+            None, lambda: get_rising_themes(min_diff=3.0, limit=5)
+        )
         candidates = await loop.run_in_executor(
-            None, lambda: get_top_theme_stocks(top_themes=5, min_theme_diff=3.0)
+            None, lambda: get_top_theme_stocks(top_themes=5, min_theme_diff=3.0, themes=themes)
         )
 
         if not candidates:
@@ -167,9 +170,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # 2. 오늘 상승 테마 뉴스 수집 → news_db 저장 (AI 분석 시 search_news()에서 활용)
         try:
             from news.theme_news import collect_news_for_theme
-            themes_for_news = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=3.0, limit=5))
             tasks = []
-            for t in themes_for_news:
+            for t in themes:
                 kw = t.get("keyword", "")
                 if kw:
                     tasks.append(loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8)))
@@ -203,7 +205,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             return
 
         # 4. 오늘 상승 테마 요약 헤더
-        themes = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=3.0, limit=5))
         theme_summary = "\n".join(
             f"  #{t['rank']} {t['keyword']} <b>{t['diff']:+.1f}%</b>"
             for t in themes
