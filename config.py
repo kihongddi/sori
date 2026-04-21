@@ -25,8 +25,11 @@ TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 # Gemini API 키 (aistudio.google.com에서 발급)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Groq API 키 (console.groq.com에서 발급)
+# Groq API 키 (console.groq.com에서 발급) — fallback 전용
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+# Kimi (Moonshot) API 키 — primary AI
+KIMI_API_KEY = os.getenv("KIMI_API_KEY")
 
 # DeepSeek API 키 (platform.deepseek.com에서 발급)
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")

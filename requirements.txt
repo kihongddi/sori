@@ -18,10 +18,9 @@ aiohttp==3.9.5
 # 텔레그램 채널 리더 (유저 계정으로 채널 감시)
 telethon==1.42.0
 
-# AI 요약 (Groq)
+# AI 요약 (Kimi primary / Groq fallback / Gemini fallback)
+openai>=1.30.0
 groq==1.1.2
-
-# AI 요약 (Gemini)
 google-genai==1.70.0
 
 # 시간대 처리 (한국 KST)

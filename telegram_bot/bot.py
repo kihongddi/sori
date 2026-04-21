@@ -29,7 +29,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/ping — 봇 상태 확인\n"
         "/analyze [종목명] — 종목 상세 분석\n"
         "/report [일수] — 백테스트 성적표\n"
-        "/token — Groq 토큰 사용량\n\n"
+        "/token — AI 토큰 사용량 (Kimi + Groq fallback)\n\n"
         "<b>🔥 신규 기능 (1~9번)</b>\n\n"
         "<b>1. 조건검색 자동화</b>\n"
         "/조건 — HTS 조건식 목록 조회\n"
@@ -38,8 +38,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "(백그라운드 자동 실행, 별도 명령어 없음)\n\n"
         "<b>3. 수급 기반 스마트 필터</b>\n"
         "(스크리너 자동 적용, 별도 명령어 없음)\n\n"
-        "<b>4. 계좌 자동 모니터링</b>\n"
-        "/내계좌 — 내 계좌 요약 조회\n\n"
+        "<b>4. 계좌 자동 모니터링</b> (시스템 안정화 중)\n"
+        "/내계좌 — 일시 중단\n\n"
         "<b>5. 거래량 급증 실시간 랭킹</b>\n"
         "/급등 — 거래량 급증 종목 속보\n\n"
         "<b>6. 테마+종목 매핑 자동화</b>\n"
@@ -137,13 +137,17 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/token — Groq 토큰 사용량 조회."""
+    """/token — AI 토큰 사용량 조회."""
     from news.summarizer import get_token_usage
     usage = get_token_usage()
     await update.message.reply_text(
-        f"🔑 <b>Groq 토큰 현황</b>\n"
-        f"사용: {usage['used']:,} / {usage['limit']:,}\n"
-        f"잔여: {usage['remaining']:,} ({100-usage['pct']:.0f}%)",
+        f"🤖 <b>AI 사용 현황</b>\n\n"
+        f"{usage['kimi_status']} (Primary)\n"
+        f"├ 모델: kimi-latest\n"
+        f"└ 상태: 무제한 구독\n\n"
+        f"🔑 <b>Groq Fallback</b>\n"
+        f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
+        f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
         parse_mode="HTML"
     )
 
@@ -199,17 +203,15 @@ async def condition_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def account_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/내계좌 — 계좌 요약 조회"""
-    from stock.account_monitor import get_account_summary_text
-    msg = await update.message.reply_text("⏳ 계좌 조회 중...")
-    try:
-        text = get_account_summary_text()
-        if len(text) <= 4096:
-            await msg.edit_text(text, parse_mode="HTML")
-        else:
-            await msg.edit_text(text[:4096], parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ 계좌 조회 오류: {e}")
+    """/내계좌 — 계좌 요약 조회 (시스템 안정화 중)"""
+    await update.message.reply_text(
+        "🔒 <b>계좌 API 연동 보류 중</b>\n\n"
+        "시스템 안정화 및 주문 로직 검증이 완료될 때까지\n"
+        "계좌 조회/자동매매 기능은 잠시 중단됩니다.\n\n"
+        "📊 스크리너, 뉴스 분석, 백테스트 등\n"
+        "조회/분석 기능은 정상 사용 가능합니다.",
+        parse_mode="HTML"
+    )
 
 
 async def surge_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
