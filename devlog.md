@@ -559,3 +559,45 @@
 - 환경변수(.env)는 GitHub에 올리지 않고 Railway Variables에 따로 보관
 
 ---
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정)
+
+### 뉴스 중복 저장 버그 수정 (channel_reader.py)
+
+**변경 파일**
+- `news/channel_reader.py`
+
+**왜 변경했는지**
+- `channel_reader.py`가 뉴스 저장 시 `url=f"tg:{topic}:{hash(text)}"`를 사용했는데, Python 내장 `hash()`는 프로세스 재시작 시 값이 달라진다(hash randomization).
+- 서버 재배포(Railway 재시작) 또는 로컬 재실행 시 동일 메시지도 URL이 달라져 `news_db`의 `UNIQUE(url)` 제약이 물리게 되고, 뉴스가 계속 중복 쌓인다.
+- 이로 인해 `search_news()` 결과에 중복이 많아지고, AI 프롬프트가 비대해져 토큰 낭비가 발생한다.
+
+**핵심 수정 내용**
+- `hash(text)` → `hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]`로 교체.
+- 프로세스 재시작 여부와 관계없이 동일 텍스트는 동일 URL을 생성 → `INSERT OR IGNORE`가 실제로 중복을 막음.
+- `import hashlib` 추가.
+
+**리스크 / 롤백 포인트**
+- 기존 뉴스 데이터 호환성: 기존 URL은 그대로 유지되고, 새 메시지부터 stable hash가 적용됨. 충돌 없음.
+- SHA-256 → MD5로 낮추는 롤백은 1줄 교체로 가능.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py`
+  - 결과: 통과
+- `python -c "import hashlib; t='테스트'; print(hashlib.sha256(t.encode()).hexdigest()[:16])"`
+  - 결과: 동일 텍스트 동일 digest 확인 (`bc19d3b3c9e45818`)
+
+**Handoff**
+- **Done**
+  - channel_reader.py stable hash 교체.
+- **Not done**
+  - backtest.py 월요일 날짜 버그.
+  - news_db.py write lock 재시도.
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+- **Next top 3**
+  1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
+  2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
+  3. `telegram_bot/sender.py` HTML special char escaping 추가.

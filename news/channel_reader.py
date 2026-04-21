@@ -9,8 +9,9 @@
 # ※ 유저에게 직접 전송하지 않음 — 스케줄러(07:00/14:00/15:00)에서 분석 후 전달
 
 import asyncio
-import logging
+import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from telethon import TelegramClient, events
@@ -86,7 +87,7 @@ def _save_to_news_db(text: str, topic: str):
             title=text[:200],
             body=text,
             source=f"텔레그램:{topic}",
-            url=f"tg:{topic}:{hash(text)}",
+            url=f"tg:{topic}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}",
             keywords=keywords,
         )
     except Exception as e:
