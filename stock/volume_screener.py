@@ -130,9 +130,13 @@ def scan_and_report(top_n: int = 10) -> str:
     """
     거래량 급증 스캔 → 필터링 → 텔레그램용 보고서 생성.
     """
-    raw = scan_volume_surge(top_n=30)
+    try:
+        raw = scan_volume_surge(top_n=30)
+    except Exception as e:
+        return f"❌ 거래량 급증 조회 실패: {e}"
+
     if not raw:
-        return "📭 거래량 급증 종목 없음"
+        return "📭 거래량 급증 종목 없음 (실제 데이터 없음)"
 
     # 뉴스 無 필터
     no_news = filter_no_news(raw)

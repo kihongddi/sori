@@ -49,6 +49,12 @@ def _issue_token() -> str:
     """접근토큰 발급 (au10001). 24시간 유효."""
     global _token, _token_expires
 
+    if not KIWOOM_APP_KEY or not KIWOOM_SECRET_KEY:
+        raise ValueError(
+            "키움 API 키 미설정: KIWOOM_APP_KEY / KIWOOM_SECRET_KEY를 "
+            ".env 파일 또는 Railway Variables에 추가해주세요."
+        )
+
     res = requests.post(
         f"{_HOST}/oauth2/token",
         headers={"Content-Type": "application/json;charset=UTF-8"},
