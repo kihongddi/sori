@@ -421,7 +421,7 @@ def get_report(days: int = 7) -> str:
         ).fetchall()
 
         if not rows:
-            return f"최근 {days}일간 평가 완료된 추천 기록이 없습니다."
+            return f"최근 {days}일 이내에 평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
 
         total = len(rows)
         wins  = sum(1 for r in rows if r[4] and r[4] > 0)
@@ -431,7 +431,7 @@ def get_report(days: int = 7) -> str:
         hit_stop = sum(1 for r in rows if r[6])
 
         lines = [
-            f"📊 <b>백테스트 성적표 (최근 {days}일)</b>\n",
+            f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
             f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {wins/total*100:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
