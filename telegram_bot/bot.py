@@ -232,7 +232,7 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /테마           → 테마 상위 목록
     /테마 [키워드]  → 키워드로 테마 검색
     """
-    from stock.theme_mapper import search_themes, find_catch_up_stocks
+    from stock.theme_mapper import search_themes
 
     keyword = " ".join(context.args).strip() if context.args else ""
     msg = await update.message.reply_text("⏳ 테마 검색 중...")
