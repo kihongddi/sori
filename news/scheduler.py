@@ -63,6 +63,27 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
                     from telegram_bot.sender import send_error_alert
                     await _run_sync(send_error_alert, "아침 뉴스 AI 요약 실패",
                                     Exception("summarize_catchup 반환값 없음"))
+
+                # 전날 추천 종목이 뉴스에 언급되었는지 체크
+                try:
+                    from stock.backtest import get_recommendations_by_date
+                    yesterday = (datetime.now(tz=_KST) - timedelta(days=1)).date()
+                    recs = await _run_sync(get_recommendations_by_date, yesterday)
+                    if recs:
+                        matched = []
+                        for r in recs:
+                            name = r["name"]
+                            theme = r["theme"]
+                            for t in texts:
+                                if name in t or (theme and theme in t):
+                                    matched.append(f"• {name}" + (f" (테마: {theme})" if theme else ""))
+                                    break
+                        if matched:
+                            await _run_sync(send_message,
+                                f"🔔 <b>[전날 추천 종목 뉴스 언급]</b>\n" + "\n".join(matched)
+                            )
+                except Exception:
+                    pass
         else:
             await _run_sync(send_message,
                 "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"

@@ -452,3 +452,18 @@ def get_report(days: int = 7) -> str:
         return "성적표 생성 중 오류 발생"
     finally:
         conn.close()
+
+
+def get_recommendations_by_date(dt: date) -> list[dict]:
+    """특정 날짜의 추천 종목 목록 조회."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        rows = conn.execute(
+            "SELECT stock_name, theme FROM recommendations WHERE rec_date = ?",
+            (dt.isoformat(),)
+        ).fetchall()
+        return [{"name": r[0], "theme": r[1] or ""} for r in rows]
+    except Exception:
+        return []
+    finally:
+        conn.close()
