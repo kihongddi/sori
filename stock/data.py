@@ -9,8 +9,13 @@ import requests
 import pandas as pd
 from datetime import datetime, timedelta
 from functools import lru_cache
+import time
 
 logger = logging.getLogger("sori.stock.data")
+_TTL_SHORT = 60.0
+_ohlcv_cache: dict[tuple[str, int], tuple[float, pd.DataFrame]] = {}
+_fund_cache: dict[str, tuple[float, dict]] = {}
+_investor_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 
 # 키움 API 가용 여부
 try:
@@ -145,11 +150,18 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     일봉 OHLCV 반환 (최근 N일).
     컬럼: Open, High, Low, Close, Volume
     """
+    ck = (code, days)
+    now = time.time()
+    cached = _ohlcv_cache.get(ck)
+    if cached and now - cached[0] < _TTL_SHORT:
+        return cached[1].copy()
+
     # 키움 API 우선
     if _KIWOOM:
         try:
             df = kw.get_ohlcv_df(code, days)
             if not df.empty:
+                _ohlcv_cache[ck] = (now, df.copy())
                 return df
         except Exception as e:
             logger.warning("키움 OHLCV 실패 (%s): %s — fallback", code, e)
@@ -166,7 +178,9 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
                 code
             )
             df = df.rename(columns={"시가": "Open", "고가": "High", "저가": "Low", "종가": "Close", "거래량": "Volume"})
-            return df.tail(days)
+            out = df.tail(days)
+            _ohlcv_cache[ck] = (now, out.copy())
+            return out
         except Exception as e:
             logger.warning("pykrx OHLCV 실패 (%s): %s — FDR fallback", code, e)
 
@@ -175,7 +189,9 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
         import FinanceDataReader as fdr
         df = fdr.DataReader(code, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
         df = df[["Open", "High", "Low", "Close", "Volume"]]
-        return df.tail(days)
+        out = df.tail(days)
+        _ohlcv_cache[ck] = (now, out.copy())
+        return out
     except Exception as e:
         logger.error("FDR OHLCV 실패 (%s): %s", code, e)
         return pd.DataFrame()
@@ -201,11 +217,17 @@ def _get_naver_integration(code: str) -> dict:
 
 def get_fundamental(code: str) -> dict:
     """PER, PBR, EPS, DIV, 시가총액 반환."""
+    now = time.time()
+    cached = _fund_cache.get(code)
+    if cached and now - cached[0] < _TTL_SHORT:
+        return dict(cached[1])
+
     # 키움 API 우선
     if _KIWOOM:
         try:
             result = kw.get_fundamental(code)
             if result.get("per") or result.get("pbr") or result.get("market_cap"):
+                _fund_cache[code] = (now, dict(result))
                 return result
         except Exception as e:
             logger.warning("키움 펀더멘탈 실패 (%s): %s — fallback", code, e)
@@ -241,7 +263,7 @@ def get_fundamental(code: str) -> dict:
         cap = parse_cap(infos.get("marketValue", ""))
 
         if per or pbr:
-            return {
+            out = {
                 "per": round(per, 2),
                 "pbr": round(pbr, 2),
                 "eps": round(eps, 0),
@@ -249,6 +271,8 @@ def get_fundamental(code: str) -> dict:
                 "market_cap": cap,
                 "market_cap_str": f"{cap // 100_000_000:,}억원" if cap else "N/A",
             }
+            _fund_cache[code] = (now, dict(out))
+            return out
     except Exception as e:
         logger.warning("네이버 펀더멘탈 파싱 실패 (%s): %s", code, e)
 
@@ -263,11 +287,18 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     """최근 N일 외국인/기관/개인 순매수 수량 (정수 반환).
     반환: {"foreign": int, "inst": int, "indiv": int} 또는 빈 dict
     """
+    ck = (code, days)
+    now = time.time()
+    cached = _investor_cache.get(ck)
+    if cached and now - cached[0] < _TTL_SHORT:
+        return dict(cached[1])
+
     # 키움 API 우선
     if _KIWOOM:
         try:
             result = kw.get_investor_trading(code)
             if result.get("foreign") or result.get("inst") or result.get("indiv"):
+                _investor_cache[ck] = (now, dict(result))
                 return result
         except Exception as e:
             logger.warning("키움 투자자동향 실패 (%s): %s — fallback", code, e)
@@ -289,11 +320,13 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
                         pass
                 return total
 
-            return {
+            out = {
                 "foreign": sum_quant("foreignerPureBuyQuant"),
                 "inst": sum_quant("organPureBuyQuant"),
                 "indiv": sum_quant("individualPureBuyQuant"),
             }
+            _investor_cache[ck] = (now, dict(out))
+            return out
     except Exception as e:
         logger.warning("네이버 투자자 동향 raw 실패 (%s): %s", code, e)
     return {}

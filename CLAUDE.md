@@ -99,6 +99,47 @@ Groq → Gemini → 원문
 1. 작업 후: `devlog.md` 하단에 날짜 항목 추가 → `git add devlog.md && git commit && git push`
 2. 실수 발생 시: 아래 목록에 즉시 추가
 
+### 커밋 규칙 (AI 공통, 항상 적용)
+아래 3가지는 **모든 커밋에서 필수**:
+1. **커밋 메시지 규칙 고정**  
+   - 형식: `<type>: <what and why>`  
+   - 예시: `perf: limit analysis concurrency and add Telegram 429 retries`
+2. **devlog 템플릿 고정**  
+   - 날짜/작업 요약
+   - 변경 파일 목록
+   - 변경 이유 (왜)
+   - 리스크/롤백 포인트
+   - 검증 커맨드 + 결과
+3. **다음 AI용 handoff 블록 필수**  
+   - 이번 턴에서 한 것
+   - 이번 턴에서 안 한 것
+   - 다음 우선순위 3개
+
+### AI에게 그대로 붙여넣는 공유 프롬프트
+```
+앞으로 이 저장소에서 커밋할 때는 아래 규칙을 항상 지켜.
+
+[1] Commit message rule (required)
+- 형식: <type>: <what and why>
+- 예: perf: limit analysis concurrency and add Telegram 429 retries
+
+[2] devlog rule (required)
+- 커밋 전 devlog.md에 아래 5개를 반드시 기록:
+  1) 날짜/작업 요약
+  2) 변경 파일 목록
+  3) 변경 이유(왜)
+  4) 리스크/롤백 포인트
+  5) 검증 커맨드 + 결과
+
+[3] Handoff block (required)
+- devlog 마지막에 반드시 추가:
+  - Done:
+  - Not done:
+  - Next top 3:
+
+위 3개가 누락되면 커밋하지 말고 먼저 문서를 보완해.
+```
+
 ---
 
 ## 하지 않을 것 (실수 누적 목록)

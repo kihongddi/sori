@@ -167,12 +167,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         try:
             from news.theme_news import collect_news_for_theme
             themes_for_news = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=3.0, limit=5))
-            total_theme_news = 0
+            tasks = []
             for t in themes_for_news:
                 kw = t.get("keyword", "")
                 if kw:
-                    cnt = await loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8))
-                    total_theme_news += cnt
+                    tasks.append(loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8)))
+            counts = await asyncio.gather(*tasks) if tasks else []
+            total_theme_news = sum(c for c in counts if isinstance(c, int))
             logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
         except Exception as _te:
             logger.warning("테마 뉴스 수집 실패 (계속 진행): %s", _te)
@@ -215,7 +216,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"📊 <b>[오버나이트 추천] {_get_today_str()}</b>\n\n"
             f"🔥 오늘 상승 테마\n{theme_summary}\n\n"
             f"─────────────────────\n"
-            f"오늘 종가(15:20~15:30) 매수 → 내일 <b>08:00 프장</b> 또는 <b>09:00 본장</b> 급등 시 매도\n\n"
+            f"추천 시각 현재가(실시간 스냅샷) 기준 진입 → 내일 <b>08:00 프장</b> 또는 <b>09:00 본장</b> 급등 시 매도\n\n"
             f"📌 메인 추천 {len(main_stocks)}종목"
             + (f" + ⚠️ 고위험 {len(high_risk)}종목" if high_risk else "")
             + filter_note

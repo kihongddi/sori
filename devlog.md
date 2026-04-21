@@ -383,6 +383,89 @@
 
 ---
 
+## 2026-04-21
+
+### 성능/안정화 + 추천 시점 가격 정합성 긴급 수정
+
+**변경 파일**
+- `news/news_db.py`
+- `stock/backtest.py`
+- `news/channel_reader.py`
+- `news/scheduler.py`
+- `news/summarizer.py`
+- `stock/data.py`
+- `main.py`
+- `config.py`
+- `telegram_bot/bot.py`
+- `telegram_bot/sender.py`
+- `stock/screener.py`
+- `stock/analyzer.py`
+- `CLAUDE.md`
+
+**왜 변경했는지**
+- 15:00 추천 메시지에서 `종가` 표현/값이 실제 추천 시각 데이터와 어긋나는 문제를 해결하기 위해.
+- 동시 요청/스케줄/전송에서 과부하가 누적될 수 있는 병목(DB 초기화 반복, 무제한 분석 실행, 동기 전송 429 미대응)을 줄이기 위해.
+- Windows 콘솔(cp949)에서 이모지 출력 시 프로세스가 중단되는 문제를 막기 위해.
+- 다른 AI가 이어서 작업할 때 맥락 유실을 줄이기 위해 커밋/핸드오프 규칙을 문서화하기 위해.
+
+**핵심 수정 내용**
+- DB 초기화 최적화:
+  - `news/news_db.py`, `stock/backtest.py`에서 테이블/인덱스/마이그레이션을 매 호출 실행하던 구조를 제거하고 프로세스 1회 초기화로 전환.
+  - `news/news_db.py`에 SQLite `WAL` + `synchronous=NORMAL` 적용.
+- 실시간 데이터 정합성:
+  - `stock/screener.py`에서 추천 직전 `get_realtime_price()` 값을 우선 반영하도록 수정(`current_price`, `volume`, `execution_strength`).
+  - 스냅샷 메타 추가: `snapshot_ts`, `price_source`, `volume_source`, `execution_strength_source`.
+  - 추천 직전 종목별 스냅샷 로그 출력 추가(값 + 출처 + 시각).
+- 메시지/타임라인 표현 수정:
+  - `news/scheduler.py` 헤더 문구를 "오늘 종가" 기준에서 "추천 시각 현재가(실시간 스냅샷) 기준"으로 변경.
+  - `stock/analyzer.py`의 종가 표현을 현재가(추천 시각)로 변경.
+  - 추천 메시지에 `데이터시각: MM-DD HH:MM:SS` 노출 추가.
+- 전송/동시성 안정화:
+  - `telegram_bot/bot.py` 분석 경로에 `Semaphore(2)` 적용(동시 분석 제한).
+  - `telegram_bot/sender.py` 동기 `send_message`에 429 재시도/백오프(최대 3회) 추가.
+  - `news/channel_reader.py` `last_seen` 디스크 쓰기를 5초 주기 flush로 완화.
+  - `news/scheduler.py` 15:00 테마 뉴스 수집을 병렬(`gather`) 처리.
+- AI/데이터 호출 경량화:
+  - `news/summarizer.py` Gemini client 재사용.
+  - `stock/data.py`에 60초 TTL 캐시 추가(`get_ohlcv`, `get_fundamental`, `get_investor_trading_raw`).
+- 콘솔 인코딩 안정화:
+  - `main.py`에 콘솔 UTF-8 재설정 + 안전 출력 적용.
+  - `config.py` 안전 출력 적용.
+- 협업 규칙:
+  - `CLAUDE.md`에 커밋 메시지/devlog/handoff 3대 필수 규칙 + AI 공유 프롬프트 추가.
+
+**리스크 / 롤백 포인트**
+- 실시간가 우선 반영으로 장중/장후 데이터 소스 응답 불안정 시 일부 종목이 폴백 소스로 내려갈 수 있음(로그로 추적 가능).
+- 60초 TTL 캐시는 초단기 틱 변동을 즉시 반영하지 않을 수 있음(분석 폭주 방지와 트레이드오프).
+- 필요 시 롤백 우선순위:
+  1) `stock/screener.py` 실시간 스냅샷 우선 반영 블록
+  2) `stock/data.py` TTL 캐시 블록
+  3) `telegram_bot/bot.py` 세마포어 제한 값
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py stock/backtest.py news/channel_reader.py news/scheduler.py news/summarizer.py stock/data.py`
+  - 결과: 통과
+- `py -m py_compile telegram_bot/bot.py telegram_bot/sender.py`
+  - 결과: 통과
+- `py main.py --test`
+  - 결과: 통과(콘솔 이모지 출력 정상)
+- `py send_today_recommendation.py`
+  - 결과: 통과(텔레그램 수동 추천 발송 완료)
+  - 로그 확인: 한농화성(011500) `price=25250 (realtime)` 등 스냅샷/출처/시각 정상 기록
+
+**Handoff**
+- **Done**
+  - 15:00 추천값의 시점 정합성(실시간 스냅샷 우선) + 메시지 시각 노출 + 과부하 완화 핵심 패치 완료.
+- **Not done**
+  - 추천 메시지 본문에 데이터 출처(`realtime/kiwoom_info/naver`)를 사용자에게 직접 노출하는 기능은 아직 미적용.
+  - `news_db` write 재시도(`database is locked`)는 아직 미적용.
+- **Next top 3**
+  1. 추천 메시지에 데이터 출처 표기 추가(운영 투명성 강화).
+  2. `news/news_db.py` write 락 재시도(짧은 backoff) 추가.
+  3. 15:00 추천 경로 E2E 테스트 스크립트(시각/가격/출처 자동검증) 작성.
+
+---
+
 ## 2026-04-16
 
 ### 소리봇 전면 리모델링 시작 — GitHub 레포 분석 & 기반 구조 구축

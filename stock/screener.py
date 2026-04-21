@@ -20,7 +20,8 @@
 
 import re
 import logging
-from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw
+from datetime import datetime
+from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw, get_realtime_price
 from news.digest import lookup_stock as lookup_news_digest
 
 logger = logging.getLogger("sori.stock.screener")
@@ -174,6 +175,9 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     """키움 API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
     code     = stock["stock_code"]
     enriched = dict(stock)
+    enriched["snapshot_ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    enriched["price_source"] = "unknown"
+    enriched["volume_source"] = "unknown"
 
     # ── 시세 + 펀더멘탈 (키움 우선, 네이버 fallback) ────
     _kiwoom_ok = False
@@ -187,8 +191,10 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
                 enriched["trading_value"]     = tv
                 enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
                 enriched["volume"]            = info.get("volume", 0)
+                enriched["volume_source"]     = "kiwoom_info"
                 enriched["prev_volume"]       = info.get("prev_volume", 0)
                 enriched["current_price"]     = info.get("price", 0)
+                enriched["price_source"]      = "kiwoom_info"
                 shares = info.get("shares", 0)
                 cap = shares * info.get("price", 0)
                 enriched["market_cap_raw"]    = cap
@@ -214,7 +220,9 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             enriched["trading_value"]     = tv
             enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
             enriched["volume"]            = int(_strip_num(infos.get("accumulatedTradingVolume", "0")))
+            enriched["volume_source"]     = "naver_integration"
             enriched["current_price"]     = int(_strip_num(infos.get("lastClosePrice", "0")))
+            enriched["price_source"]      = "naver_integration"
             enriched["market_cap_raw"]    = _parse_market_cap(infos.get("marketValue", "0"))
             enriched["market_cap"]        = infos.get("marketValue", "N/A")
             enriched["foreign_rate"]      = infos.get("foreignRate", "N/A")
@@ -230,8 +238,28 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             enriched.setdefault("volume", 0)
             enriched.setdefault("market_cap_raw", 0)
 
-    # ── 체결강도 (네이버 호가 실데이터 우선, OHLCV 폴백) ──
-    enriched["execution_strength"] = _get_buy_ratio(code)
+    # ── 실시간 스냅샷(추천 시점 기준 현재가/거래량/체결강도) ──
+    # 핵심: 15:00 추천은 "그 시각" 데이터를 써야 하므로 현재가를 우선 덮어쓴다.
+    try:
+        rt = get_realtime_price(code)
+        rt_price = int(rt.get("price", 0) or 0)
+        rt_volume = int(rt.get("volume", 0) or 0)
+        rt_strength = rt.get("strength")
+        if rt_price > 0:
+            enriched["current_price"] = rt_price
+            enriched["price_source"] = "realtime"
+        if rt_volume > 0:
+            enriched["volume"] = rt_volume
+            enriched["volume_source"] = "realtime"
+        if isinstance(rt_strength, (int, float)) and rt_strength > 0:
+            enriched["execution_strength"] = round(float(rt_strength), 1)  # 체결강도(거래체결 기반)
+            enriched["execution_strength_source"] = "trade_strength"
+        else:
+            enriched["execution_strength"] = _get_buy_ratio(code)  # 0~100 매수잔량비율(호가 기반)
+            enriched["execution_strength_source"] = "buy_ratio"
+    except Exception:
+        enriched["execution_strength"] = _get_buy_ratio(code)
+        enriched["execution_strength_source"] = "buy_ratio"
 
     # ── 투자자 수급 (외국인/기관/개인 raw int) ──
     # investor_cache가 있으면 API 재호출 없이 캐시 사용 (rate limit 방지)
@@ -253,8 +281,8 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
         df = get_ohlcv(code, days=30)
         if not df.empty:
             latest = df.iloc[-1]
-            # 호가 API 실패 시 OHLCV 폴백
-            if enriched["execution_strength"] == 50.0:
+            # 체결강도/호가비율 모두 중립값일 때 OHLCV 폴백
+            if enriched.get("execution_strength", 50.0) == 50.0:
                 enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
             avg20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
             today_vol = float(latest["Volume"]) if float(latest["Volume"]) > 0 else float(enriched.get("volume", 0))
@@ -322,6 +350,20 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
 
     # ── 매매 가능 시간 ───────────────────────
     enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code)
+
+    logger.info(
+        "snapshot %s(%s) at %s | price=%s (%s) volume=%s (%s) value=%s strength=%s (%s)",
+        enriched.get("name", "?"),
+        code,
+        enriched.get("snapshot_ts", ""),
+        enriched.get("current_price", 0),
+        enriched.get("price_source", "unknown"),
+        enriched.get("volume", 0),
+        enriched.get("volume_source", "unknown"),
+        enriched.get("trading_value", 0),
+        enriched.get("execution_strength", 50),
+        enriched.get("execution_strength_source", "unknown"),
+    )
 
     return enriched
 

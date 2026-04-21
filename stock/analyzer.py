@@ -212,7 +212,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
     )
 
     return f"""당신은 단기 스윙 트레이더 전문 애널리스트입니다.
-분석 관점: 오늘 종가에 매수 → 내일 프리마켓(08:00) 또는 본장(09:00) 시작 후 급등 시 매도.
+분석 관점: 추천 시각 현재가에 매수 → 내일 프리마켓(08:00) 또는 본장(09:00) 시작 후 급등 시 매도.
 
 ⚠️ 작성 규칙 (반드시 준수):
 - 각 항목에서 같은 근거를 반복 서술 금지. 한 번 언급한 내용은 다시 쓰지 말 것.
@@ -223,7 +223,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 {bucket_context}
 
 - 소속 테마: {theme} (오늘 테마 등락률 {theme_diff:+.2f}%)
-- 오늘 종가: {price}원 (등락률 {stock_diff:+.2f}%)
+- 추천 시각 현재가: {price}원 (등락률 {stock_diff:+.2f}%)
 - 거래대금: {tv_str} | 거래량: {volume:,}주 (20일 평균 대비 {vr20}배)
 - 체결강도(근사): {es}점 (100 초과=매수세 우위, 50=중립, 50 미만=매도세)
 
@@ -287,7 +287,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 3. **단기 기술 분석** — RSI, MACD, 볼린저밴드가 말하는 단기(1~2일) 모멘텀
 4. **거래량/체결강도 해석** — 오늘 수급이 내일 갭상승을 뒷받침하는지
 5. **매매 전략**
-   - 진입가: 종가 기준 {price}원
+   - 진입가: 추천 시각 현재가 기준 {price}원
    - 목표가 1차 (+3%): {int(price * 1.03) if isinstance(price, (int,float)) else 'N/A'}원
    - 목표가 2차 (+5%): {int(price * 1.05) if isinstance(price, (int,float)) else 'N/A'}원
    - 손절가 (-5%): {int(price * 0.95) if isinstance(price, (int,float)) else 'N/A'}원
@@ -347,9 +347,11 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         header = (
             f"📈 <b>{name}</b> ({code}) [{th.get('market','불명')}{nxt_tag}]\n"
             f"테마: {stock.get('theme','N/A')} ({stock.get('theme_diff',0):+.1f}%)\n"
-            f"종가: {stock.get('current_price','N/A')}원 | 거래대금: {stock.get('trading_value_str','N/A')}\n"
+            f"현재가(추천 시각): {stock.get('current_price','N/A')}원 | 거래대금: {stock.get('trading_value_str','N/A')}\n"
             f"거래량: {stock.get('volume',0):,}주 (20일평균 {stock.get('volume_ratio20',0)}배)\n"
-            f"체결강도: {stock.get('execution_strength',50)}점\n"
+            f"체결강도: {stock.get('execution_strength',50)}"
+            + (" (실체결)" if stock.get("execution_strength_source") == "trade_strength" else " (호가 기반 추정)")
+            + f"\n데이터시각: {str(stock.get('snapshot_ts',''))[5:] if stock.get('snapshot_ts') else 'N/A'}\n"
             f"⏰ 매수 마감: {th.get('last_buy','')} / 매도 시작: {th.get('first_sell','')}\n\n"
         )
         return header + result

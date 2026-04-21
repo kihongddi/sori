@@ -11,6 +11,7 @@ from telegram_bot.sender import send_message
 
 # 한국 종목코드 패턴 (6자리 숫자)
 _STOCK_CODE_RE = re.compile(r"^\d{6}$")
+_ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
 
 
 # ─────────────────────────────────────────
@@ -50,10 +51,12 @@ async def _run_analysis(update: Update, query: str):
         from stock.analyzer import analyze_stock
         from news.news_db import search_news
 
-        # search_news는 SQLite 동기 호출 → executor로 감싸서 봇 멈춤 방지
-        loop = asyncio.get_event_loop()
-        news_snippets = await loop.run_in_executor(None, search_news, query, 5)
-        result = await analyze_stock(query, news_snippets)
+        # 분석 동시 실행 수 제한으로 CPU/API/DB 폭주 방지
+        async with _ANALYSIS_SEMAPHORE:
+            # search_news는 SQLite 동기 호출 → executor로 감싸서 봇 멈춤 방지
+            loop = asyncio.get_event_loop()
+            news_snippets = await loop.run_in_executor(None, search_news, query, 5)
+            result = await analyze_stock(query, news_snippets)
 
         # Telegram editMessage 한도: 4096자 → 초과 시 분할 전송
         if len(result) <= 4096:

@@ -64,6 +64,7 @@ def get_token_usage() -> dict:
 # ─────────────────────────────────────────
 
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+_gemini_client = None
 
 _SYSTEM_TERM = """
 너는 주식 뉴스 텍스트에서 일반인이 모를 전문 경제/금융 용어에만 괄호로 짧은 뜻을 추가하는 도구야.
@@ -103,8 +104,10 @@ def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
 def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
     from google import genai
     from google.genai import types
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    resp = client.models.generate_content(
+    global _gemini_client
+    if _gemini_client is None and GEMINI_API_KEY:
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    resp = _gemini_client.models.generate_content(
         model="gemini-2.0-flash-lite",
         contents=user,
         config=types.GenerateContentConfig(

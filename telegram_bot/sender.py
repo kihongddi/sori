@@ -62,18 +62,35 @@ def send_message(text: str):
         send_message("공시 알림: 삼성전자 대규모 수주 발표")
     """
     for chunk in _split_message(text):
-        try:
-            resp = requests.post(
-                f"{_TG_URL}/sendMessage",
-                json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                logger.info("메시지 전송 성공: %s...", chunk[:50])
-            else:
+        for attempt in range(3):
+            try:
+                resp = requests.post(
+                    f"{_TG_URL}/sendMessage",
+                    json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"},
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    logger.info("메시지 전송 성공: %s...", chunk[:50])
+                    break
+                if resp.status_code == 429:
+                    wait = 5
+                    try:
+                        body = resp.json()
+                        wait = int(body.get("parameters", {}).get("retry_after", 5))
+                    except Exception:
+                        pass
+                    logger.warning("Rate limit(send_message) — %s초 후 재시도", wait)
+                    if attempt < 2:
+                        import time
+                        time.sleep(wait)
+                        continue
                 logger.error("메시지 전송 실패 (%s): %s", resp.status_code, resp.text)
-        except Exception as e:
-            logger.error("메시지 전송 오류: %s", e)
+                break
+            except Exception as e:
+                logger.error("메시지 전송 오류 (%s/%s): %s", attempt + 1, 3, e)
+                if attempt < 2:
+                    import time
+                    time.sleep(2)
 
 
 async def send_message_async(text: str):

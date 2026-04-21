@@ -42,6 +42,8 @@ CHANNEL_TOPIC = {
 _client = None
 
 _LAST_SEEN_PATH = Path(__file__).parent.parent / "data" / "last_seen.json"
+_LAST_SEEN_FLUSH_INTERVAL_SEC = 5
+_last_seen_flush_ts = 0.0
 
 
 def _load_last_seen() -> datetime | None:
@@ -165,11 +167,17 @@ async def start_channel_reader():
 
 async def _handle_channel_message(event, topic: str):
     """채널 메시지 → news_db에 저장만. 유저에게 직접 전송 안 함."""
+    global _last_seen_flush_ts
     try:
         message_text = event.message.text or ""
         if message_text:
             _save_to_news_db(message_text, topic)
-            _save_last_seen(datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            now_ts = now.timestamp()
+            # 메시지 폭주 시 디스크 쓰기 과부하 방지 (최대 5초에 1회 flush)
+            if now_ts - _last_seen_flush_ts >= _LAST_SEEN_FLUSH_INTERVAL_SEC:
+                _save_last_seen(now)
+                _last_seen_flush_ts = now_ts
     except Exception as e:
         logger.error("채널 메시지 처리 오류: %s", e)
 

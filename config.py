@@ -3,6 +3,7 @@
 # 봇 토큰, 채팅 ID 같은 중요한 값들을 여기서 관리해요
 
 import os
+import sys
 from dotenv import load_dotenv
 
 # .env 파일을 읽어서 환경변수로 등록
@@ -41,6 +42,16 @@ KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")
 KIWOOM_SECRET_KEY = os.getenv("KIWOOM_SECRET_KEY")
 
 
+def _safe_print(text: str):
+    """cp949 콘솔에서도 이모지 출력 시 예외를 방지."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
+
 # 설정값이 제대로 들어왔는지 확인하는 함수
 def check_config():
     """
@@ -53,4 +64,4 @@ def check_config():
     if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "여기에_채팅ID_입력":
         raise ValueError("❌ .env 파일에 TELEGRAM_CHAT_ID를 입력해주세요!")
 
-    print("✅ 설정값 확인 완료!")
+    _safe_print("✅ 설정값 확인 완료!")

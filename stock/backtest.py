@@ -16,90 +16,107 @@ import json
 import logging
 from datetime import datetime, date, timedelta
 from pathlib import Path
+import threading
 
 logger = logging.getLogger("sori.stock.backtest")
 
 DB_PATH = Path(__file__).parent.parent / "data" / "backtest.db"
+_db_init_lock = threading.Lock()
+_db_initialized = False
+
+
+def _init_db():
+    """테이블/인덱스/마이그레이션 초기화는 프로세스당 1회."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if _db_initialized:
+            return
+        DB_PATH.parent.mkdir(exist_ok=True)
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS recommendations (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rec_date       TEXT NOT NULL,
+                    stock_code     TEXT NOT NULL,
+                    stock_name     TEXT NOT NULL,
+                    theme          TEXT,
+                    bucket         TEXT,
+                    entry_price    REAL NOT NULL,
+                    target_pct_1   REAL DEFAULT 3.0,
+                    target_pct_2   REAL DEFAULT 5.0,
+                    stop_loss_pct  REAL DEFAULT -5.0,
+                    screen_score   REAL,
+                    catchup_gap    REAL,
+                    trading_value  INTEGER,
+                    rsi            REAL,
+                    volume_ratio   REAL,
+                    inv_foreign    INTEGER,
+                    inv_inst       INTEGER,
+                    inv_indiv      INTEGER,
+                    news_sentiment TEXT,
+                    news_reason    TEXT,
+                    risk_warnings  TEXT,
+                    stock_diff     REAL,
+                    t1_open        REAL,
+                    t1_high        REAL,
+                    t1_low         REAL,
+                    t1_close       REAL,
+                    t1_return_pct  REAL,
+                    t1_max_pct     REAL,
+                    t1_hit_target1 INTEGER,
+                    t1_hit_target2 INTEGER,
+                    t1_hit_stop    INTEGER,
+                    evaluated      INTEGER DEFAULT 0,
+                    created_at     TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS learning_reports (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_date TEXT NOT NULL UNIQUE,
+                    total       INTEGER,
+                    wins        INTEGER,
+                    losses      INTEGER,
+                    avg_return   REAL,
+                    win_rate     REAL,
+                    report_text TEXT NOT NULL,
+                    key_lessons TEXT,
+                    created_at  TEXT
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_rec_date ON recommendations(rec_date DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_lr_date ON learning_reports(report_date DESC)")
+
+            # ── 마이그레이션: 기존 DB에 새 컬럼 추가 ──
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(recommendations)").fetchall()}
+            new_cols = {
+                "rsi":            "REAL DEFAULT 0",
+                "volume_ratio":   "REAL DEFAULT 0",
+                "inv_foreign":    "INTEGER DEFAULT 0",
+                "inv_inst":       "INTEGER DEFAULT 0",
+                "inv_indiv":      "INTEGER DEFAULT 0",
+                "news_sentiment": "TEXT DEFAULT ''",
+                "news_reason":    "TEXT DEFAULT ''",
+                "risk_warnings":  "TEXT DEFAULT '[]'",
+                "stock_diff":     "REAL DEFAULT 0",
+                "t1_low":         "REAL",
+                "t1_max_pct":     "REAL",
+            }
+            for col, typedef in new_cols.items():
+                if col not in existing:
+                    conn.execute(f"ALTER TABLE recommendations ADD COLUMN {col} {typedef}")
+            conn.commit()
+            _db_initialized = True
+        finally:
+            conn.close()
 
 
 def _get_conn() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS recommendations (
-            id             INTEGER PRIMARY KEY AUTOINCREMENT,
-            rec_date       TEXT NOT NULL,
-            stock_code     TEXT NOT NULL,
-            stock_name     TEXT NOT NULL,
-            theme          TEXT,
-            bucket         TEXT,
-            entry_price    REAL NOT NULL,
-            target_pct_1   REAL DEFAULT 3.0,
-            target_pct_2   REAL DEFAULT 5.0,
-            stop_loss_pct  REAL DEFAULT -5.0,
-            screen_score   REAL,
-            catchup_gap    REAL,
-            trading_value  INTEGER,
-            rsi            REAL,
-            volume_ratio   REAL,
-            inv_foreign    INTEGER,
-            inv_inst       INTEGER,
-            inv_indiv      INTEGER,
-            news_sentiment TEXT,
-            news_reason    TEXT,
-            risk_warnings  TEXT,
-            stock_diff     REAL,
-            t1_open        REAL,
-            t1_high        REAL,
-            t1_low         REAL,
-            t1_close       REAL,
-            t1_return_pct  REAL,
-            t1_max_pct     REAL,
-            t1_hit_target1 INTEGER,
-            t1_hit_target2 INTEGER,
-            t1_hit_stop    INTEGER,
-            evaluated      INTEGER DEFAULT 0,
-            created_at     TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS learning_reports (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            report_date TEXT NOT NULL UNIQUE,
-            total       INTEGER,
-            wins        INTEGER,
-            losses      INTEGER,
-            avg_return   REAL,
-            win_rate     REAL,
-            report_text TEXT NOT NULL,
-            key_lessons TEXT,
-            created_at  TEXT
-        )
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_rec_date ON recommendations(rec_date DESC)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_lr_date ON learning_reports(report_date DESC)")
-
-    # ── 마이그레이션: 기존 DB에 새 컬럼 추가 ──
-    existing = {row[1] for row in conn.execute("PRAGMA table_info(recommendations)").fetchall()}
-    new_cols = {
-        "rsi":            "REAL DEFAULT 0",
-        "volume_ratio":   "REAL DEFAULT 0",
-        "inv_foreign":    "INTEGER DEFAULT 0",
-        "inv_inst":       "INTEGER DEFAULT 0",
-        "inv_indiv":      "INTEGER DEFAULT 0",
-        "news_sentiment": "TEXT DEFAULT ''",
-        "news_reason":    "TEXT DEFAULT ''",
-        "risk_warnings":  "TEXT DEFAULT '[]'",
-        "stock_diff":     "REAL DEFAULT 0",
-        "t1_low":         "REAL",
-        "t1_max_pct":     "REAL",
-    }
-    for col, typedef in new_cols.items():
-        if col not in existing:
-            conn.execute(f"ALTER TABLE recommendations ADD COLUMN {col} {typedef}")
-
-    conn.commit()
-    return conn
+    _init_db()
+    return sqlite3.connect(DB_PATH)
 
 
 def record_recommendation(stock: dict, rec_date: str = None):

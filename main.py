@@ -15,6 +15,31 @@ from telegram_bot.bot import run_bot
 from telegram_bot.sender import send_message
 
 
+def _configure_console_encoding():
+    """
+    Windows 콘솔 인코딩 문제를 줄이기 위해 UTF-8 출력으로 재설정.
+    재설정 불가 환경에서는 기존 인코딩 유지.
+    """
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _safe_print(text: str):
+    """cp949 콘솔에서도 이모지 출력 시 예외를 방지."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
+
 def _setup_logging():
     """
     콘솔 + 파일 동시 로깅 설정.
@@ -43,18 +68,19 @@ def _setup_logging():
 
 
 def main():
+    _configure_console_encoding()
     _setup_logging()
 
-    print("=" * 40)
-    print("  소리(SORI) - 주식 자동매매 알림봇")
-    print("=" * 40)
+    _safe_print("=" * 40)
+    _safe_print("  소리(SORI) - 주식 자동매매 알림봇")
+    _safe_print("=" * 40)
 
     # ── 1. 설정값 확인 ──────────────────────
     try:
         check_config()
     except ValueError as e:
-        print(e)
-        print("\n💡 .env 파일을 열어서 값을 입력해주세요!")
+        _safe_print(str(e))
+        _safe_print("\n💡 .env 파일을 열어서 값을 입력해주세요!")
         return
 
     # ── 테스트 모드 ─────────────────────────
@@ -67,7 +93,7 @@ def main():
     try:
         send_message("🟢")
     except Exception as e:
-        print(f"⚠️ 시작 알림 전송 실패: {e}")
+        _safe_print(f"⚠️ 시작 알림 전송 실패: {e}")
 
     # ── 3. 텔레그램 채널 리더 (뉴스 수집 + catch-up)
     from news.channel_reader import run_channel_reader
@@ -87,17 +113,17 @@ def run_news_test():
 
     실행: py main.py --test
     """
-    print("\n🧪 뉴스 테스트 모드")
-    print("-" * 40)
+    _safe_print("\n🧪 뉴스 테스트 모드")
+    _safe_print("-" * 40)
 
     from news.news_db import get_today_news, get_news_count
-    print(f"news_db 전체: {get_news_count()}건")
+    _safe_print(f"news_db 전체: {get_news_count()}건")
     today = get_today_news(20)
-    print(f"오늘 뉴스: {len(today)}건")
+    _safe_print(f"오늘 뉴스: {len(today)}건")
     for n in today[:10]:
-        print(f"  [{n.get('source','')}] {n['title'][:60]}")
+        _safe_print(f"  [{n.get('source','')}] {n['title'][:60]}")
 
-    print("\n✅ 테스트 완료!")
+    _safe_print("\n✅ 테스트 완료!")
 
 
 if __name__ == "__main__":

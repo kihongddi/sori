@@ -14,47 +14,60 @@ import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
+import threading
 
 logger = logging.getLogger("sori.news.news_db")
 
 DB_PATH = Path(__file__).parent.parent / "data" / "news.db"
+_db_init_lock = threading.Lock()
+_db_initialized = False
+
+
+def _init_db():
+    """테이블/인덱스 초기화는 프로세스당 1회만 수행."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if _db_initialized:
+            return
+        DB_PATH.parent.mkdir(exist_ok=True)
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS news (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title        TEXT NOT NULL,
+                    body         TEXT,
+                    source       TEXT,
+                    url          TEXT UNIQUE,
+                    keywords     TEXT,
+                    collected_at TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS news_fts USING fts5(
+                    title, body, keywords,
+                    content='news',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_news_collected_at
+                ON news(collected_at DESC)
+            """)
+            conn.commit()
+            _db_initialized = True
+        finally:
+            conn.close()
 
 
 def _get_conn() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-
-    # 원본 테이블
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS news (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            title        TEXT NOT NULL,
-            body         TEXT,
-            source       TEXT,
-            url          TEXT UNIQUE,
-            keywords     TEXT,
-            collected_at TEXT
-        )
-    """)
-
-    # FTS5 가상 테이블 (전문 검색용)
-    conn.execute("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS news_fts USING fts5(
-            title, body, keywords,
-            content='news',
-            content_rowid='id',
-            tokenize='unicode61'
-        )
-    """)
-
-    # collected_at 인덱스 (최신순 정렬 가속)
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_news_collected_at
-        ON news(collected_at DESC)
-    """)
-
-    conn.commit()
-    return conn
+    _init_db()
+    return sqlite3.connect(DB_PATH)
 
 
 def save_news(title: str, body: str = "", source: str = "", url: str = "", keywords: list[str] = None) -> int:
