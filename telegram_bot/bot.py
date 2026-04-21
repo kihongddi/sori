@@ -18,6 +18,45 @@ _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
 # 명령어 핸들러 (슬래시로 시작하는 것들)
 # ─────────────────────────────────────────
 
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /help — 전체 명령어 안내
+    """
+    text = (
+        "🤖 <b>소리(SORI) 명령어 안내</b>\n\n"
+        "<b>📊 기존 기능</b>\n"
+        "/start — 인사 메시지\n"
+        "/ping — 봇 상태 확인\n"
+        "/analyze [종목명] — 종목 상세 분석\n"
+        "/report [일수] — 백테스트 성적표\n"
+        "/token — Groq 토큰 사용량\n\n"
+        "<b>🔥 신규 기능 (1~9번)</b>\n\n"
+        "<b>1. 조건검색 자동화</b>\n"
+        "/조건 — HTS 조건식 목록 조회\n"
+        "/조건 [번호] — 해당 조건식 즉시 실행\n\n"
+        "<b>2. 실시간 시세 웹소켓</b>\n"
+        "(백그라운드 자동 실행, 별도 명령어 없음)\n\n"
+        "<b>3. 수급 기반 스마트 필터</b>\n"
+        "(스크리너 자동 적용, 별도 명령어 없음)\n\n"
+        "<b>4. 계좌 자동 모니터링</b>\n"
+        "/내계좌 — 내 계좌 요약 조회\n\n"
+        "<b>5. 거래량 급증 실시간 랭킹</b>\n"
+        "/급등 — 거래량 급증 종목 속보\n\n"
+        "<b>6. 테마+종목 매핑 자동화</b>\n"
+        "/테마 [키워드] — 테마 검색\n"
+        "/테마종목 [코드] — 테마 catch-up 분석\n\n"
+        "<b>7. ETF/NAV 차익 스캐너</b>\n"
+        "/etf — ETF NAV 괴리율 스캔\n\n"
+        "<b>8. 대차거래+공매도 추이</b>\n"
+        "/공포지수 [종목코드] — 공매도 공포 지수\n"
+        "/스퀴즈 — 쇼트 스퀴즈 후보 종목\n\n"
+        "<b>9. 고빈도 차트 데이터</b>\n"
+        "(백테스트 엔진 난부 사용, 별도 명령어 없음)\n\n"
+        "💡 종목명을 그냥 입력핸면 AI 분석이 실행돼요!"
+    )
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /start 명령어를 받으면 실행돼요.
@@ -26,7 +65,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "안녕하세요! 저는 소리(SORI)예요 🎵\n"
         "종목명을 보내면 매수/매도/관망을 분석해드려요!\n\n"
-        "예시: 삼성전자 / 삼성전자 분석해줘 / LG에너지솔루션 어때"
+        "전체 명령어는 /help를 입력해주세요."
     )
 
 
@@ -352,6 +391,7 @@ def run_bot():
         app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
         # 명령어 핸들러 등록
+        app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CommandHandler("start", start_command))
         app.add_handler(CommandHandler("ping", ping_command))
         app.add_handler(CommandHandler("analyze", analyze_command))
