@@ -2,26 +2,39 @@
 
 ---
 
-## 2026-04-20 (2차)
+## 2026-04-21
 
-### 오늘 한 일 (추가 버그 수정)
+### 오늘 한 일
 
-**장 전 volume_ratio20=0 버그 수정 (screener.py)**
-- 원인: ka10081 일봉에서 오늘 Volume=0, ka10007 `trde_qty`도 장 전엔 0 → 전 종목 "거래량 미달" 필터아웃
-- 수정: `today_vol <= 0`이면 전일 일봉 거래량(`df["Volume"].iloc[-2]`)으로 fallback
-- 효과: 장 전 수동 트리거 또는 장 외 테스트에서도 정상 비율 계산
+**volume_ratio20=0 근본 원인 수정 (screener.py) ← 핵심 버그**
+- 원인 확정: ka10066 투자자별 API를 10종목 × 수백 번 연속조회 → 429 Rate Limit → ka10081 OHLCV 실패 연쇄 → 전 종목 volume_ratio=0
+- 수정 1: `screen_stocks` 진입 시 ka10066 **1회만** 전체 조회, 3,160종목 캐시 → 각 종목에 전달
+- 수정 2: OHLCV 실패/빈 경우 ka10007 오늘거래량/전일거래량 비율로 fallback
+- 수정 3: `prev_volume`(ka10007 pred_trde_qty) 저장
+- 효과: 32종목 정상 스크리닝 완료 — hard filtered 16개(상한가·수급·거래량), high_risk 10개, 메인 6개
+
+**429 Rate Limit 자동 재시도 (kiwoom_api.py)**
+- `_call()` 함수에 429 응답 시 Retry-After 헤더 준수 재시도 (최대 3회)
+
+**아침 뉴스 브리핑 미전송 버그 수정 (scheduler.py) ← 중요**
+- 원인: `job_morning_review` 전체가 단일 블록 → 백테스트 섹션 예외 발생 시 뉴스 섹션까지 통째로 죽음
+- 수정: 백테스트 섹션 / 뉴스 섹션 각각 독립 try/except 분리 → 어느 한 쪽 실패해도 나머지 반드시 실행
+- 추가: 브리핑 시작 메시지("☀️ 아침 리뷰 시작"), 뉴스 없을 때 명확한 안내
+
+**키움 HTS 뉴스 API 스텁 준비 (kiwoom_api.py)**
+- `get_stock_news(code)` / `get_market_news()` 함수 스텁 추가
+- api-id(ka10079?)·엔드포인트 키움 코딩 어시스턴트 확인 후 활성화 예정
+- 아침 브리핑에 키움 뉴스 DB 저장·포함 로직 연결 완료 (scheduler.py)
 
 **수동 추천 전송 스크립트 (send_today_recommendation.py 신규)**
-- `py send_today_recommendation.py` — 스케줄러 오류·미작동 시 수동 트리거
-- 봇 실행 없이 독립 실행 가능
+- `py send_today_recommendation.py` — 스케줄러 오류 시 수동 트리거
 
-**삼성전자 데이터 진단 스크립트 (debug_samsung.py 신규)**
-- ka10003/ka10007/ka10081 원본 JSON 출력 → HTS 값과 직접 비교 가능
-- `py debug_samsung.py` 실행 후 코딩 어시스턴트에서 필드명 재검증 예정
+**삼성전자 진단 스크립트 (debug_samsung.py 신규)**
+- ka10003/ka10007/ka10081 원본 JSON 출력 → HTS 값 비교용
 
 ### 미해결 이슈
-- 삼성전자 `cur_prc: -214500` 값이 HTS와 일치하는지 검증 필요 (debug_samsung.py로 확인 예정)
-- ka10007 `trde_qty` 단위 재확인 필요 (백만원이 맞는지)
+- 삼성전자 `cur_prc: -214500` HTS 대비 정확도 검증 필요 (debug_samsung.py로 확인)
+- 키움 뉴스 api-id 확인 필요 (코딩 어시스턴트)
 
 ---
 
