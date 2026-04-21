@@ -32,24 +32,24 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/token — AI 토큰 사용량 (Kimi + Groq fallback)\n\n"
         "<b>🔥 신규 기능 (1~9번)</b>\n\n"
         "<b>1. 조건검색 자동화</b>\n"
-        "/조건 — HTS 조건식 목록 조회\n"
-        "/조건 [번호] — 해당 조건식 즉시 실행\n\n"
+        "/condition — HTS 조건식 목록 조회\n"
+        "/condition [번호] — 해당 조건식 즉시 실행\n\n"
         "<b>2. 실시간 시세 웹소켓</b>\n"
         "(백그라운드 자동 실행, 별도 명령어 없음)\n\n"
         "<b>3. 수급 기반 스마트 필터</b>\n"
         "(스크리너 자동 적용, 별도 명령어 없음)\n\n"
         "<b>4. 계좌 자동 모니터링</b> (시스템 안정화 중)\n"
-        "/내계좌 — 일시 중단\n\n"
+        "/account — 일시 중단\n\n"
         "<b>5. 거래량 급증 실시간 랭킹</b>\n"
-        "/급등 — 거래량 급증 종목 속보\n\n"
+        "/surge — 거래량 급증 종목 속보\n\n"
         "<b>6. 테마+종목 매핑 자동화</b>\n"
-        "/테마 [키워드] — 테마 검색\n"
-        "/테마종목 [코드] — 테마 catch-up 분석\n\n"
+        "/theme [키워드] — 테마 검색\n"
+        "/themestock [코드] — 테마 catch-up 분석\n\n"
         "<b>7. ETF/NAV 차익 스캐너</b>\n"
         "/etf — ETF NAV 괴리율 스캔\n\n"
         "<b>8. 대차거래+공매도 추이</b>\n"
-        "/공포지수 [종목코드] — 공매도 공포 지수\n"
-        "/스퀴즈 — 쇼트 스퀴즈 후보 종목\n\n"
+        "/fear [종목코드] — 공매도 공포 지수\n"
+        "/squeeze — 쇼트 스퀴즈 후보 종목\n\n"
         "<b>9. 고빈도 차트 데이터</b>\n"
         "(백테스트 엔진 난부 사용, 별도 명령어 없음)\n\n"
         "💡 종목명을 그냥 입력핸면 AI 분석이 실행돼요!"
@@ -399,14 +399,14 @@ def run_bot():
         app.add_handler(CommandHandler("analyze", analyze_command))
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("token", token_command))
-        app.add_handler(CommandHandler("조건", condition_command))
-        app.add_handler(CommandHandler("내계좌", account_command))
-        app.add_handler(CommandHandler("급등", surge_command))
-        app.add_handler(CommandHandler("테마", theme_command))
-        app.add_handler(CommandHandler("테마종목", theme_stocks_command))
+        app.add_handler(CommandHandler("condition", condition_command))
+        app.add_handler(CommandHandler("account", account_command))
+        app.add_handler(CommandHandler("surge", surge_command))
+        app.add_handler(CommandHandler("theme", theme_command))
+        app.add_handler(CommandHandler("themestock", theme_stocks_command))
         app.add_handler(CommandHandler("etf", etf_command))
-        app.add_handler(CommandHandler("공포지수", fear_command))
-        app.add_handler(CommandHandler("스퀴즈", squeeze_command))
+        app.add_handler(CommandHandler("fear", fear_command))
+        app.add_handler(CommandHandler("squeeze", squeeze_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
@@ -429,14 +429,14 @@ def run_bot():
                 BotCommand("analyze", "종목 상세 분석"),
                 BotCommand("report", "백테스트 성적표"),
                 BotCommand("token", "AI 토큰 사용량"),
-                BotCommand("조건", "HTS 조건식 목록"),
-                BotCommand("내계좌", "계좌 요약 (안정화 중)"),
-                BotCommand("급등", "거래량 급증 종목"),
-                BotCommand("테마", "테마 검색"),
-                BotCommand("테마종목", "테마 catch-up 분석"),
+                BotCommand("condition", "HTS 조건식 목록"),
+                BotCommand("account", "계좌 요약 (안정화 중)"),
+                BotCommand("surge", "거래량 급증 종목"),
+                BotCommand("theme", "테마 검색"),
+                BotCommand("themestock", "테마 catch-up 분석"),
                 BotCommand("etf", "ETF NAV 스캔"),
-                BotCommand("공포지수", "공매도 공포 지수"),
-                BotCommand("스퀴즈", "쇼트 스퀴즈 후보"),
+                BotCommand("fear", "공매도 공포 지수"),
+                BotCommand("squeeze", "쇼트 스퀴즈 후보"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())
 
