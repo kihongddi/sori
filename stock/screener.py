@@ -215,8 +215,9 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     except Exception as e:
         logger.warning("키움 enrich 실패 (%s): %s — 네이버 fallback", code, e)
         try:
+            import traceback
             from telegram_bot.sender import send_error_alert
-            send_error_alert(f"키움 데이터 실패→네이버 대체 ({code})", e)
+            send_error_alert(f"screener 키움 enrich 실패→네이버 대체 ({code})", e, traceback.format_exc())
         except Exception:
             pass
 
@@ -243,6 +244,12 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             enriched["div"]               = infos.get("dividendYieldRatio", "N/A")
         except Exception as e:
             logger.warning("Naver enrich 실패 (%s): %s", code, e)
+            try:
+                import traceback
+                from telegram_bot.sender import send_error_alert
+                send_error_alert(f"screener 네이버 enrich 실패 ({code})", e, traceback.format_exc())
+            except Exception:
+                pass
             enriched.setdefault("trading_value", 0)
             enriched.setdefault("volume", 0)
             enriched.setdefault("market_cap_raw", 0)
@@ -266,7 +273,13 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
         else:
             enriched["execution_strength"] = _get_buy_ratio(code)  # 0~100 매수잔량비율(호가 기반)
             enriched["execution_strength_source"] = "buy_ratio"
-    except Exception:
+    except Exception as e:
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"screener 실시간 스냅샷 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
         enriched["execution_strength"] = _get_buy_ratio(code)
         enriched["execution_strength_source"] = "buy_ratio"
 
@@ -280,7 +293,13 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
         enriched["inv_foreign"] = inv_raw.get("foreign", 0)
         enriched["inv_inst"]    = inv_raw.get("inst", 0)
         enriched["inv_indiv"]   = inv_raw.get("indiv", 0)
-    except Exception:
+    except Exception as e:
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"screener 투자자 수급 조회 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
         enriched["inv_foreign"] = 0
         enriched["inv_inst"]    = 0
         enriched["inv_indiv"]   = 0
@@ -342,8 +361,9 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             enriched.setdefault("volume_ratio20", 0)
             # volume_ratio를 계산할 수 없는 경우 → 알림
             try:
+                import traceback
                 from telegram_bot.sender import send_error_alert
-                send_error_alert(f"OHLCV 실패 ({code}/{enriched.get('name','')})", e)
+                send_error_alert(f"screener OHLCV enrich 실패 ({code}/{enriched.get('name','')})", e, traceback.format_exc())
             except Exception:
                 pass
         enriched["above_ma5"] = True

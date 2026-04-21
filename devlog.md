@@ -865,3 +865,52 @@
   1. youtube-pipeline 작업으로 전환.
   2. E2E 테스트 스크립트 작성.
   3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+
+---
+
+## 2026-04-21 (3) 모든 silent failure 지점에 텔레그램 오류 알림 추가
+
+**수정 파일**
+- `news/channel_reader.py` (6곳)
+- `news/news_db.py` (6곳)
+- `stock/screener.py` (5곳)
+- `stock/theme_scanner.py` (2곳)
+- `stock/data.py` (6곳)
+
+**왜 변경했는지**
+- 기존 코드는 `try/except`로 에러를 "삼켜버리고" `logger.debug()`/`logger.warning()`에만 남겼다.
+- 이로 인해 뉴스 저장 실패, DB 잠금, 종목 데이터 enrich 실패, 테마 스크래핑 실패 등이 텔레그램으로 전달되지 않아 사용자가 장애를 인지하지 못했다.
+- 사용자 지시: "그 어떤 작은 오류도 텔레그램으로 전송되게 하도록 해."
+
+**핵심 수정 내용**
+- 모든 `except Exception` 블록에서 `logger` 기록 후, `send_error_alert()`를 호출하도록 통일.
+- `import traceback` + `traceback.format_exc()`로 상세 스택트레이스를 함께 전송.
+- `send_error_alert` 자체가 실패할 경우(네트워크 단절 등)를 대비해 낮은 수준의 `try/except`로 한 번 더 감쌈.
+
+**적용 지점 요약 (총 25곳)**
+| 파일 | 적용 지점 |
+|------|----------|
+| channel_reader.py | last_seen 저장, 뉴스 저장, 채널 엔티티 로드, catch-up, 실시간 이벤트 처리, 채널 메시지 처리 |
+| news_db.py | save_news, search_news, get_latest_news, get_today_news, get_news_since, rebuild_fts |
+| screener.py | 키움 enrich, 네이버 enrich, 실시간 스냅샷, 투자자 수급, OHLCV enrich |
+| theme_scanner.py | get_today_themes, get_theme_stocks |
+| data.py | ticker_master, OHLCV, fundamental, investor_trading_raw, investor_trading, realtime_price |
+
+**리스크 / 롤백 포인트**
+- 뉴스 폭주 시 텔레그램 알림이 과다하게 갈 수 있음. 이 경우 throttle(10초 내 중복 알림 제거) 추가 검토.
+- `channel_reader.py`는 Telethon async 이벤트 루프에서 실행될 수 있으나, `send_error_alert`는 매우 짧은 HTTP POST이므로 blocking 영향 미미.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py news/news_db.py stock/screener.py stock/theme_scanner.py stock/data.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - 25개 silent failure 지점 전부에 텔레그램 오류 알림 추가.
+- **Not done**
+  - 알림 과다 방지 throttle (필요 시 추가).
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.

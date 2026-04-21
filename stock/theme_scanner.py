@@ -80,6 +80,12 @@ def get_today_themes(limit: int = 50) -> list[dict]:
 
     except Exception as e:
         logger.error("get_today_themes 오류: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("theme_scanner.get_today_themes 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
 
 
@@ -144,6 +150,12 @@ def get_theme_stocks(keyword_idx: int) -> list[dict]:
 
     except Exception as e:
         logger.error("get_theme_stocks(%d) 오류: %s", keyword_idx, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"theme_scanner.get_theme_stocks 실패 (idx={keyword_idx})", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
 
 

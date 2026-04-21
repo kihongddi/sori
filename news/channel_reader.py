@@ -67,7 +67,12 @@ def _save_last_seen(dt: datetime):
         _LAST_SEEN_PATH.write_text(json.dumps({"timestamp": dt.isoformat()}))
     except Exception as e:
         logger.warning("last_seen 저장 실패: %s", e)
-
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("channel_reader last_seen 저장 실패", e, traceback.format_exc())
+        except Exception:
+            pass
 
 
 def _save_to_news_db(text: str, topic: str):
@@ -92,6 +97,12 @@ def _save_to_news_db(text: str, topic: str):
         )
     except Exception as e:
         logger.debug("news_db 저장 실패: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"channel_reader 뉴스 저장 실패 ({topic})", e, traceback.format_exc())
+        except Exception:
+            pass
 
 
 async def start_channel_reader():
@@ -112,6 +123,12 @@ async def start_channel_reader():
             print(f"   ✅ {ch}")
         except Exception as e:
             logger.error("채널 엔티티 로드 실패 (%s): %s", ch, e)
+            try:
+                import traceback
+                from telegram_bot.sender import send_error_alert
+                send_error_alert(f"channel_reader 채널 엔티티 로드 실패 ({ch})", e, traceback.format_exc())
+            except Exception:
+                pass
 
     # 엔티티 ID → topic 매핑 (메시지마다 get_chat() 호출 방지)
     id_to_topic: dict[int, str] = {}
@@ -147,6 +164,12 @@ async def start_channel_reader():
                         total_catchup += 1
             except Exception as e:
                 logger.warning("catch-up 실패 (%s): %s", topic, e)
+                try:
+                    import traceback
+                    from telegram_bot.sender import send_error_alert
+                    send_error_alert(f"channel_reader catch-up 실패 ({topic})", e, traceback.format_exc())
+                except Exception:
+                    pass
         print(f"   catch-up 완료: {total_catchup}건 복구 → news_db 저장")
     else:
         print("   (최초 실행 — catch-up 건너뜀)")
@@ -162,6 +185,12 @@ async def start_channel_reader():
                 await _handle_channel_message(event, topic)
         except Exception as e:
             logger.error("이벤트 처리 오류: %s", e)
+            try:
+                import traceback
+                from telegram_bot.sender import send_error_alert
+                send_error_alert("channel_reader 실시간 이벤트 처리 오류", e, traceback.format_exc())
+            except Exception:
+                pass
 
     await _client.run_until_disconnected()
 
@@ -181,6 +210,12 @@ async def _handle_channel_message(event, topic: str):
                 _last_seen_flush_ts = now_ts
     except Exception as e:
         logger.error("채널 메시지 처리 오류: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("channel_reader 채널 메시지 처리 오류", e, traceback.format_exc())
+        except Exception:
+            pass
 
 
 def run_channel_reader():

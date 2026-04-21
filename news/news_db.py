@@ -102,6 +102,12 @@ def save_news(title: str, body: str = "", source: str = "", url: str = "", keywo
             return -1
         except Exception as e:
             logger.error("뉴스 저장 실패: %s", e)
+            try:
+                import traceback
+                from telegram_bot.sender import send_error_alert
+                send_error_alert("news_db.save_news 최종 실패", e, traceback.format_exc())
+            except Exception:
+                pass
             return -1
         finally:
             conn.close()
@@ -153,6 +159,12 @@ def search_news(query: str, limit: int = 5) -> list[str]:
         return results
     except Exception as e:
         logger.error("뉴스 검색 실패: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("news_db.search_news 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
     finally:
         conn.close()
@@ -169,6 +181,12 @@ def get_recent_news(limit: int = 20) -> list[dict]:
         return [{"title": r[0], "source": r[1], "url": r[2], "at": r[3]} for r in rows]
     except Exception as e:
         logger.error("최근 뉴스 조회 실패: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("news_db.get_latest_news 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
     finally:
         conn.close()
@@ -186,6 +204,12 @@ def get_today_news(limit: int = 100) -> list[dict]:
         return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
     except Exception as e:
         logger.error("오늘 뉴스 조회 실패: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("news_db.get_today_news 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
     finally:
         conn.close()
@@ -203,6 +227,12 @@ def get_news_since(days_back: int = 1, limit: int = 200) -> list[dict]:
         return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
     except Exception as e:
         logger.error("뉴스 조회 실패 (since %d days): %s", days_back, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("news_db.get_news_since 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
     finally:
         conn.close()
@@ -231,6 +261,12 @@ def rebuild_fts():
         return count
     except Exception as e:
         logger.error("FTS5 재구축 실패: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("news_db.rebuild_fts 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return -1
     finally:
         conn.close()

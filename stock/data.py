@@ -84,6 +84,12 @@ def _load_stock_master():
         return ticker_map, market_map, nxt_set
     except Exception as e:
         logger.error("종목 마스터 로드 실패: %s", e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("data._load_ticker_master 최종 실패", e, traceback.format_exc())
+        except Exception:
+            pass
         return {}, {}, set()
 
 
@@ -194,6 +200,12 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
         return out
     except Exception as e:
         logger.error("FDR OHLCV 실패 (%s): %s", code, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"data.get_ohlcv 최종 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
         return pd.DataFrame()
 
 
@@ -275,6 +287,12 @@ def get_fundamental(code: str) -> dict:
             return out
     except Exception as e:
         logger.warning("네이버 펀더멘탈 파싱 실패 (%s): %s", code, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"data.get_fundamental 최종 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
 
     return {}
 
@@ -329,6 +347,12 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
             return out
     except Exception as e:
         logger.warning("네이버 투자자 동향 raw 실패 (%s): %s", code, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"data.get_investor_trading_raw 최종 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
     return {}
 
 
@@ -362,6 +386,12 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
         return result
     except Exception as e:
         logger.warning("투자자 매매동향 실패 (%s): %s", code, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"data.get_investor_trading 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
         return {}
 
 
@@ -405,4 +435,10 @@ def get_realtime_price(code: str) -> dict:
         }
     except Exception as e:
         logger.warning("네이버 실시간 현재가 실패 (%s): %s", code, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"data.get_realtime_price 최종 실패 ({code})", e, traceback.format_exc())
+        except Exception:
+            pass
         return {}
