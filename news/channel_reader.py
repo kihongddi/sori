@@ -84,10 +84,21 @@ def _save_to_news_db(text: str, topic: str):
         import re
         # 종목코드 패턴 추출 (6자리 숫자)
         codes = re.findall(r'\b\d{6}\b', text)
+        # NER로 상장법인명 추출 (Aho-Corasick 기반)
+        from news.ner import extract_companies
+        companies = extract_companies(text)
+        company_codes = [c["code"] for c in companies]
+        company_names = [c["name"] for c in companies]
         # 키워드 추출: 한글 2글자 이상 / 영어 2글자 이상 / 숫자 3글자 이상
         keywords = re.findall(r'[가-힣]{2,}|[A-Za-z]{2,}|\d{3,}', text)[:15]
-        if codes:
-            keywords = codes + keywords
+        # 종목코드 + 기업명 + 키워드 병합, 중복 제거, 최대 20개
+        seen: set[str] = set()
+        merged: list[str] = []
+        for item in company_codes + company_names + codes + keywords:
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+        keywords = merged[:20]
         save_news(
             title=text[:200],
             body=text,

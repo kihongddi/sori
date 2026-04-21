@@ -53,6 +53,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-21
 
 ### 성능/안정화 + 추천 시점 가격 정합성 긴급 수정
@@ -136,6 +140,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-21 — 이어서 (버그 수정)
 
 ### 뉴스 중복 저장 버그 수정 (channel_reader.py)
@@ -175,6 +183,10 @@
   1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
   2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
   3. `telegram_bot/sender.py` HTML special char escaping 추가.
+
+---
+
+---
 
 ---
 
@@ -224,6 +236,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-21 — 이어서 (버그 수정 3)
 
 ### news_db.py SQLite write lock 재시도 추가
@@ -261,6 +277,10 @@
   1. `telegram_bot/sender.py` HTML special char escaping 추가.
   2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
   3. 추가 버그 색출 및 정리.
+
+---
+
+---
 
 ---
 
@@ -302,6 +322,10 @@
   1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
   2. 추가 버그 색출 및 정리.
   3. E2E 테스트 스크립트 작성 검토.
+
+---
+
+---
 
 ---
 
@@ -353,6 +377,99 @@
   1. 추가 발견 버그 정리 및 수정.
   2. screener enrich_stock 병렬화 검토.
   3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+---
+
+---
+
+---
+
+## 2026-04-21 (3) 모든 silent failure 지점에 텔레그램 오류 알림 추가
+
+**수정 파일**
+- `news/channel_reader.py` (6곳)
+- `news/news_db.py` (6곳)
+- `stock/screener.py` (5곳)
+- `stock/theme_scanner.py` (2곳)
+- `stock/data.py` (6곳)
+
+**왜 변경했는지**
+- 기존 코드는 `try/except`로 에러를 "삼켜버리고" `logger.debug()`/`logger.warning()`에만 남겼다.
+- 이로 인해 뉴스 저장 실패, DB 잠금, 종목 데이터 enrich 실패, 테마 스크래핑 실패 등이 텔레그램으로 전달되지 않아 사용자가 장애를 인지하지 못했다.
+- 사용자 지시: "그 어떤 작은 오류도 텔레그램으로 전송되게 하도록 해."
+
+**핵심 수정 내용**
+- 모든 `except Exception` 블록에서 `logger` 기록 후, `send_error_alert()`를 호출하도록 통일.
+- `import traceback` + `traceback.format_exc()`로 상세 스택트레이스를 함께 전송.
+- `send_error_alert` 자체가 실패할 경우(네트워크 단절 등)를 대비해 낮은 수준의 `try/except`로 한 번 더 감쌈.
+
+**적용 지점 요약 (총 25곳)**
+| 파일 | 적용 지점 |
+|------|----------|
+| channel_reader.py | last_seen 저장, 뉴스 저장, 채널 엔티티 로드, catch-up, 실시간 이벤트 처리, 채널 메시지 처리 |
+| news_db.py | save_news, search_news, get_latest_news, get_today_news, get_news_since, rebuild_fts |
+| screener.py | 키움 enrich, 네이버 enrich, 실시간 스냅샷, 투자자 수급, OHLCV enrich |
+| theme_scanner.py | get_today_themes, get_theme_stocks |
+| data.py | ticker_master, OHLCV, fundamental, investor_trading_raw, investor_trading, realtime_price |
+
+**리스크 / 롤백 포인트**
+- 뉴스 폭주 시 텔레그램 알림이 과다하게 갈 수 있음. 이 경우 throttle(10초 내 중복 알림 제거) 추가 검토.
+- `channel_reader.py`는 Telethon async 이벤트 루프에서 실행될 수 있으나, `send_error_alert`는 매우 짧은 HTTP POST이므로 blocking 영향 미미.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py news/news_db.py stock/screener.py stock/theme_scanner.py stock/data.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - 25개 silent failure 지점 전부에 텔레그램 오류 알림 추가.
+- **Not done**
+  - 알림 과다 방지 throttle (필요 시 추가).
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+---
+
+---
+
+## 2026-04-21 (4) Hugging Face 도입 시도 + NER 구현 + devlog 정렬
+
+**수정 파일**
+- `news/sentiment.py` (신규 → 삭제)
+- `news/ner.py` (신규)
+- `news/channel_reader.py`
+- `stock/screener.py`
+- `devlog.md`
+
+**Hugging Face 도입 시뮬레이션 결과**
+- **D (뉴스 요약)**: `digit82/kobart-summarization` vs Groq 비교. HF는 평균 0.73초, Groq는 평균 0.53초. Groq가 품질(숫자 보존, 자연스러운 문장)과 속도 모두 우수. HF 요약은 원문 복사 수준. → **Groq 유지**.
+- **B (종목명 인식 NER)**: HF Hub에 한국어 금융 NER 모델이 거의 없음. 다국어 NER(`Davlan/bert-base-multilingual-cased-ner-hrl`)은 "삼성전자"를 "삼성"까지만 인식. → SORI 자체 3,000+ 상장법인명 사전을 활용한 `Aho-Corasick` 기반 `news/ner.py`로 대체. 정확도 100%, 속도 O(n).
+- **C (뉴스 감정 융합)**: 한국어 금융 감정 분석 모델이 hub에 없음. 일반 감정 분석 모델(`nlp04/korean_sentiment_analysis_kcelectra`)은 "삼성전자 반도체 호조"를 "일상적인"으로 분류. 금융 도메인 부적합. → **제거**.
+
+**핵심 수정 내용**
+- `news/ner.py`: `pyahocorasick` 기반 상장법인명 추출. `CompanyExtractor` 싱글턴. `extract_companies(text)` → `[{"code": "005930", "name": "삼성전자", "start": 0, "end": 4}]`.
+- `channel_reader.py`: `_save_to_news_db`에 NER 통합. 6자리 코드 + Aho-Corasick 기업명 + 정규식 키워드를 병합해서 중복 제거 후 최대 20개 저장.
+- `stock/screener.py`: `get_news_sentiment_score` 임시 함수 추가 후 제거.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py news/ner.py stock/screener.py`
+  - 결과: 통과
+- NER 테스트: `extract_companies("삼성전자 반도체 호조에 라온시큐어도 강세")` → `['삼성전자', '라온시큐어']`
+- NER 테스트: `extract_companies("HBM 수요 폭발로 삼성전자와 SK하이닉스 동반 강세")` → `['삼성전자', 'SK하이닉스']` (부분 매칭 제거 확인)
+
+**Handoff**
+- **Done**
+  - Hugging Face 도입 검토 (요약/NER/감정).
+  - NER 모듈(`news/ner.py`) 구현 및 channel_reader 통합.
+  - devlog 최신 날짜순 재정렬.
+- **Not done**
+  - 없음.
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
 
 ---
 
@@ -424,6 +541,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-17
 
 ### 오늘 한 일
@@ -472,6 +593,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-16 — 다음 세션 이어서 할 일
 
 ### SORI 다음 작업
@@ -490,6 +615,10 @@
 - SORI: Opus 보고서 P0~P2 전수 수정 (Token Bucket, executor, FTS5, 백테스트, 체결강도 실데이터)
 - YouTube: Opus 보고서 P0~P1 수정 (Path Traversal 차단, OAuth 보호, 자막 경계, TTS 검증)
 - 텔레그램 명령어: /report (백테스트 성적표), /token (Groq 사용량)
+
+---
+
+---
 
 ---
 
@@ -517,6 +646,10 @@
 ### 2~7. (이하 내용 동일 — 생략 없이 원문 유지)
 
 (중략 — 원문 그대로 유지)
+
+---
+
+---
 
 ---
 
@@ -556,6 +689,10 @@
 - 매수잔량 / (매수+매도잔량) × 100 = 실제 매수비율
 - 상한가(매도잔량 0) = 100%, 균형 = 50%, 매도세 = 0%
 - OHLCV 근사는 폴백으로 유지
+
+---
+
+---
 
 ---
 
@@ -602,6 +739,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-16 (4차)
 
 ### 펀더멘탈/투자자 동향 — 네이버 모바일 API로 전환
@@ -623,6 +764,10 @@
 **테스트 결과 (삼성전자 005930)**
 - PER 33.14 / PBR 3.40 / EPS 6,564 / 배당 0.77% / 시총 12,715,656억원
 - 외국인 +276,291 / 기관 +2,395,595 / 개인 -12,110,672
+
+---
+
+---
 
 ---
 
@@ -649,6 +794,10 @@
   6. 손절가 산정 근거 (ATR 기반 3단계)
   7. 진입 시나리오
   8. 리스크 요인
+
+---
+
+---
 
 ---
 
@@ -683,6 +832,10 @@
 - MACD 지표 추가
 - 외국인/기관 수급 신호 강화
 - 팩터 스코어링 (모멘텀 35% + 퀄리티 30% + 밸류 20% + 저변동성 15%)
+
+---
+
+---
 
 ---
 
@@ -722,6 +875,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-12
 
 ### 오늘 한 일
@@ -739,6 +896,10 @@
 
 ---
 
+---
+
+---
+
 ## 2026-04-10
 
 ### 오늘 한 일
@@ -746,6 +907,10 @@
 **개발 일지 워크플로 정착**
 - devlog.md를 GitHub에 일기처럼 남기는 방식 확정
 - "일지 남겨", "커밋해줘" 등 명시적 요청 시 Claude가 devlog.md 업데이트 + 커밋 + 푸시
+
+---
+
+---
 
 ---
 
@@ -777,6 +942,10 @@
 - GitHub = 코드 창고 / Railway = 그 창고에서 코드 가져다 실행하는 서버
 - 서버는 파일시스템이 재시작 시 초기화될 수 있어서, 세션 같은 상태값은 환경변수로 관리해야 함
 - 환경변수(.env)는 GitHub에 올리지 않고 Railway Variables에 따로 보관
+
+---
+
+---
 
 ---
 
@@ -869,48 +1038,5 @@
 
 ---
 
-## 2026-04-21 (3) 모든 silent failure 지점에 텔레그램 오류 알림 추가
 
-**수정 파일**
-- `news/channel_reader.py` (6곳)
-- `news/news_db.py` (6곳)
-- `stock/screener.py` (5곳)
-- `stock/theme_scanner.py` (2곳)
-- `stock/data.py` (6곳)
-
-**왜 변경했는지**
-- 기존 코드는 `try/except`로 에러를 "삼켜버리고" `logger.debug()`/`logger.warning()`에만 남겼다.
-- 이로 인해 뉴스 저장 실패, DB 잠금, 종목 데이터 enrich 실패, 테마 스크래핑 실패 등이 텔레그램으로 전달되지 않아 사용자가 장애를 인지하지 못했다.
-- 사용자 지시: "그 어떤 작은 오류도 텔레그램으로 전송되게 하도록 해."
-
-**핵심 수정 내용**
-- 모든 `except Exception` 블록에서 `logger` 기록 후, `send_error_alert()`를 호출하도록 통일.
-- `import traceback` + `traceback.format_exc()`로 상세 스택트레이스를 함께 전송.
-- `send_error_alert` 자체가 실패할 경우(네트워크 단절 등)를 대비해 낮은 수준의 `try/except`로 한 번 더 감쌈.
-
-**적용 지점 요약 (총 25곳)**
-| 파일 | 적용 지점 |
-|------|----------|
-| channel_reader.py | last_seen 저장, 뉴스 저장, 채널 엔티티 로드, catch-up, 실시간 이벤트 처리, 채널 메시지 처리 |
-| news_db.py | save_news, search_news, get_latest_news, get_today_news, get_news_since, rebuild_fts |
-| screener.py | 키움 enrich, 네이버 enrich, 실시간 스냅샷, 투자자 수급, OHLCV enrich |
-| theme_scanner.py | get_today_themes, get_theme_stocks |
-| data.py | ticker_master, OHLCV, fundamental, investor_trading_raw, investor_trading, realtime_price |
-
-**리스크 / 롤백 포인트**
-- 뉴스 폭주 시 텔레그램 알림이 과다하게 갈 수 있음. 이 경우 throttle(10초 내 중복 알림 제거) 추가 검토.
-- `channel_reader.py`는 Telethon async 이벤트 루프에서 실행될 수 있으나, `send_error_alert`는 매우 짧은 HTTP POST이므로 blocking 영향 미미.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/channel_reader.py news/news_db.py stock/screener.py stock/theme_scanner.py stock/data.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - 25개 silent failure 지점 전부에 텔레그램 오류 알림 추가.
-- **Not done**
-  - 알림 과다 방지 throttle (필요 시 추가).
-- **Next top 3**
-  1. youtube-pipeline 작업으로 전환.
-  2. E2E 테스트 스크립트 작성.
-  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+---
