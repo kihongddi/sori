@@ -112,7 +112,7 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
 7. **진입 시나리오**: 어떤 조건이 추가로 충족되면 더 확신할 수 있는지
 8. **리스크 요인**: 이 판단이 틀릴 수 있는 시나리오
 
-한국어로 작성하세요."""
+한국어로 작성하세요. 한자(漢字)는 절대 사용하지 마세요."""
 
 
 async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
@@ -146,7 +146,7 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
         from news.summarizer import call_ai
         result = await loop.run_in_executor(
             None,
-            lambda: call_ai("너는 한국 주식 전문 애널리스트야. 한국어로 답변해.", prompt, max_tokens=2500)
+            lambda: call_ai("너는 한국 주식 전문 애널리스트야. 한국어로 답변해. 한자(漢字)는 절대 사용하지 마세요.", prompt, max_tokens=2500)
         )
         if not result:
             return "❌ AI 분석 결과를 받지 못했어요."
@@ -302,7 +302,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 - 52주 고가: {stock.get('high_52w','N/A')} | 52주 저가: {stock.get('low_52w','N/A')}
 - 외국인지분율: {stock.get('foreign_rate','N/A')}
 
-한국어로 작성하세요."""
+한국어로 작성하세요. 한자(漢字)는 절대 사용하지 마세요."""
 
 
 async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
@@ -334,7 +334,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         result = await loop.run_in_executor(
             None,
             lambda: call_ai(
-                "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해.",
+                "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해. 한자(漢자)는 절대 사용하지 마세요.",
                 prompt,
                 max_tokens=2500,
             )

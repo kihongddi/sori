@@ -435,10 +435,26 @@ def get_realtime_price(code: str) -> dict:
         }
     except Exception as e:
         logger.warning("네이버 실시간 현재가 실패 (%s): %s", code, e)
-        try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert(f"data.get_realtime_price 최종 실패 ({code})", e, traceback.format_exc())
-        except Exception:
-            pass
-        return {}
+
+    # ── 장마감 종가 fallback ─────────────────
+    try:
+        df = get_ohlcv(code, days=1)
+        if not df.empty:
+            close = int(df["Close"].iloc[-1])
+            return {
+                "price": close,
+                "change": 0,
+                "change_pct": 0.0,
+                "signal": "보합",
+            }
+    except Exception as e2:
+        logger.warning("OHLCV 종가 fallback 실패 (%s): %s", code, e2)
+
+    # 최종 실패 알림
+    try:
+        import traceback
+        from telegram_bot.sender import send_error_alert
+        send_error_alert(f"data.get_realtime_price 최종 실패 ({code})", e, traceback.format_exc())
+    except Exception:
+        pass
+    return {}
