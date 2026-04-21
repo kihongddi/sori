@@ -269,6 +269,49 @@ async def etf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ ETF 스캔 오류: {e}")
 
 
+async def fear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/공포지수 [종목코드] — 공매도 공포 지수 분석"""
+    from stock.short_squeeze import analyze_fear_index
+    if not context.args:
+        await update.message.reply_text("종목코드를 입력해주세요.\n예: /공포지수 005930")
+        return
+
+    code = context.args[0].strip()
+    msg = await update.message.reply_text(f"⏳ {code} 공포 지수 분석 중...")
+    try:
+        result = analyze_fear_index(code)
+        text = (
+            f"📊 <b>{code} 공포 지수</b>: {result['fear_index']}/100\n"
+            f"공매도 추이: {result['shorts_trend']} | 주가 추이: {result['price_trend']}\n"
+            f"최근 공매도: {result['recent_shorts_avg']:,}주 | 이전: {result['prev_shorts_avg']:,}주\n"
+            f"신호: {result['signal']}"
+        )
+        await msg.edit_text(text, parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 분석 오류: {e}")
+
+
+async def squeeze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/스퀴즈 — 쇼트 스퀴즈 후보 종목"""
+    from stock.short_squeeze import get_short_squeeze_candidates
+    msg = await update.message.reply_text("⏳ 쇼트 스퀴즈 후보 스캔 중...")
+    try:
+        candidates = get_short_squeeze_candidates(top_n=10)
+        if not candidates:
+            await msg.edit_text("📭 쇼트 스퀴즈 후보 없음")
+            return
+
+        lines = [f"🎯 <b>쇼트 스퀴즈 후보</b> ({len(candidates)}건)\n"]
+        for c in candidates:
+            lines.append(
+                f"• <b>{c['name']}</b>({c['code']}) | 공포지수: {c['fear_index']}\n"
+                f"  대차잔고: {c['balance_qty']:,}주 | 공매도추이: {c['shorts_trend']} | 주가: {c['price_trend']}"
+            )
+        await msg.edit_text("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 스캔 오류: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -320,6 +363,8 @@ def run_bot():
         app.add_handler(CommandHandler("테마", theme_command))
         app.add_handler(CommandHandler("테마종목", theme_stocks_command))
         app.add_handler(CommandHandler("etf", etf_command))
+        app.add_handler(CommandHandler("공포지수", fear_command))
+        app.add_handler(CommandHandler("스퀴즈", squeeze_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
