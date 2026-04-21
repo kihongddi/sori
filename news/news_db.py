@@ -215,18 +215,22 @@ def get_today_news(limit: int = 100) -> list[dict]:
         conn.close()
 
 
-def get_news_since(days_back: int = 1, limit: int = 200) -> list[dict]:
-    """N일 전부터 현재까지 수집된 뉴스 (월요일 주말 뉴스 조회용)."""
+def get_news_since(days_back: int = 1, limit: int = 200, since_hour: int = 0) -> list[dict]:
+    """
+    N일 전부터 현재까지 수집된 뉴스.
+    since_hour: 시작 시각 (0=00:00, 15=15:00 등). 기본 0.
+    """
     conn = _get_conn()
     try:
-        since = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        base = datetime.now() - timedelta(days=days_back)
+        since = base.replace(hour=since_hour, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
         rows = conn.execute(
             "SELECT title, body, source, keywords, collected_at FROM news WHERE collected_at >= ? ORDER BY collected_at DESC LIMIT ?",
             (since, limit)
         ).fetchall()
         return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
     except Exception as e:
-        logger.error("뉴스 조회 실패 (since %d days): %s", days_back, e)
+        logger.error("뉴스 조회 실패 (since %d days, hour %d): %s", days_back, since_hour, e)
         try:
             import traceback
             from telegram_bot.sender import send_error_alert

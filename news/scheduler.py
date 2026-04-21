@@ -43,12 +43,12 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
         is_monday = now.weekday() == 0
 
         if is_monday:
-            # 월요일: 금~일 3일치 (주말 동안 쌓인 것)
-            news = await _run_sync(get_news_since, 3, 200)
+            # 월요일: 금요일 15:00 이후 ~ 지금 (주말 동안 쌓인 것)
+            news = await _run_sync(get_news_since, 3, 200, 15)
             news_label = "주말 뉴스 요약 (금~일)"
         else:
             # 화~금: 어제 15:00 이후 ~ 지금 (약 16시간)
-            news = await _run_sync(get_news_since, 1, 100)
+            news = await _run_sync(get_news_since, 1, 100, 15)
             news_label = "밤새 뉴스 요약"
 
         if news:
