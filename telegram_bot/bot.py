@@ -299,10 +299,35 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     일반 텍스트 메시지 → 전부 종목 분석으로 처리.
     "삼성전자 분석해줘" → "삼성전자" 추출 후 분석
+    "뉴스" → 실시간 뉴스 요약
     """
     text = update.message.text.strip()
     user_name = update.effective_user.first_name
     print(f"📩 '{user_name}'님: {text}")
+
+    # "뉴스" 키워드 → 실시간 뉴스 요약
+    if text.lower() in ("뉴스", "news"):
+        msg = await update.message.reply_text("⏳ 뉴스 요약 중...")
+        try:
+            from news.news_db import get_news_since
+            from news.summarizer import summarize_catchup
+
+            loop = asyncio.get_event_loop()
+            news = await loop.run_in_executor(None, get_news_since, 1, 100)
+            if news:
+                texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
+                if texts:
+                    summary = await loop.run_in_executor(None, summarize_catchup, texts)
+                    if summary:
+                        await msg.edit_text(
+                            f"📰 <b>[실시간 뉴스 요약]</b> {len(texts)}건\n\n{summary}",
+                            parse_mode="HTML"
+                        )
+                        return
+            await msg.edit_text("📭 수집된 뉴스가 없습니다.")
+        except Exception as e:
+            await msg.edit_text(f"❌ 뉴스 요약 오류: {e}")
+        return
 
     # "분석해줘", "봐줘" 등 불필요한 말 제거 → 순수 종목명/코드만 추출
     query = re.sub(r"(분석|봐줘|해줘|어때|알려줘|매수|매도)", "", text).strip()
