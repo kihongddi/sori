@@ -687,3 +687,44 @@
   1. `telegram_bot/sender.py` HTML special char escaping 추가.
   2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
   3. 추가 버그 색출 및 정리.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 4)
+
+### sender.py HTML escaping 추가
+
+**변경 파일**
+- `telegram_bot/sender.py`
+
+**왜 변경했는지**
+- `send_error_alert()`가 traceback을 `<pre>` 태그 안에 그대로 넣는데, Python traceback에는 `<frozen importlib._bootstrap>` 같은 `<`, `>` 문자가 항상 포함된다.
+- Telegram `parse_mode="HTML"`에서 `<`가 태그로 인식되어 400 Bad Request를 반환하면서 오류 알림 자체가 전송 실패한다.
+- 실제로 오류가 났을 때 알림이 오지 않으면 장애를 인지하지 못하는 치명적 상황이 발생한다.
+
+**핵심 수정 내용**
+- `import html` 추가.
+- `send_error_alert()`에서 `str(error)[:300]`, `tb_str[:400]`, `context`에 `html.escape()` 적용.
+- `send_message()` 자체는 analyzer/scheduler에서 의도적으로 `<b>`, `<pre>` 등 HTML 태그를 포함한 텍스트를 전달하므로 수정하지 않음.
+
+**리스크 / 롤백 포인트**
+- escape 적용으로 인해 Telegram 메시지에 리터럴 `<`, `>`가 그대로 보이게 됨 — 이것이 의도된 동작(태그 파싱 에러 방지).
+- `send_message()`를 escape하면 기존 HTML 태그가 깨지므로 수정하지 않았음. 향후 외부 텍스트(뉴스 제목 등)를 `send_message()`로 직접 전달할 때는 호출처에서 escape 필요.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile telegram_bot/sender.py`
+  - 결과: 통과
+- `python -c "import html; print(html.escape('<frozen importlib._bootstrap>'))"`
+  - 결과: `&lt;frozen importlib._bootstrap&gt;` (정상 escape 확인)
+
+**Handoff**
+- **Done**
+  - sender.py send_error_alert HTML escape 적용.
+- **Not done**
+  - scheduler.py 중복 API 호출 제거.
+  - screener enrich_stock 병렬화 검토.
+  - 추가 버그 색출.
+- **Next top 3**
+  1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+  2. 추가 버그 색출 및 정리.
+  3. E2E 테스트 스크립트 작성 검토.

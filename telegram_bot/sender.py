@@ -7,6 +7,7 @@
 #   send_message("DART 공시 테스트 알림입니다")
 
 import asyncio
+import html
 import logging
 import requests
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -43,10 +44,10 @@ def send_error_alert(context: str, error: Exception, tb_str: str = ""):
     오류 발생 즉시 텔레그램으로 전송.
     context: 어디서 발생했는지 (예: "스크리너 enrich", "AI 분석")
     """
-    detail = str(error)[:300]
-    tb_part = f"\n<pre>{tb_str[:400]}</pre>" if tb_str else ""
+    detail = html.escape(str(error)[:300])
+    tb_part = f"\n<pre>{html.escape(tb_str[:400])}</pre>" if tb_str else ""
     text = (
-        f"🚨 <b>[오류 알림]</b> {context}\n\n"
+        f"🚨 <b>[오류 알림]</b> {html.escape(context)}\n\n"
         f"<code>{detail}</code>"
         f"{tb_part}"
     )
