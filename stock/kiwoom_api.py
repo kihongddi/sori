@@ -584,3 +584,219 @@ def sell_stock(code: str, qty: int, price: int = 0,
     ord_no = body.get("ord_no", "")
     logger.info("매도 주문: %s %d주 → 주문번호 %s", code, qty, ord_no)
     return body
+
+
+# ═════════════════════════════════════════
+# 조건검색 (ka10171~ka10174) — WebSocket
+# ═════════════════════════════════════════
+
+def _ws_call(api_id: str, request_body: dict, timeout: int = 10) -> dict:
+    """WebSocket으로 단발 요청을 본내고 첫 응답을 기다림."""
+    import json
+    import queue as _queue
+    import websocket as _ws
+
+    result_queue = _queue.Queue()
+
+    def on_message(ws, message):
+        try:
+            result_queue.put(json.loads(message))
+        except json.JSONDecodeError:
+            logger.warning("WebSocket 메시지 JSON 파싱 실패: %s", message[:100])
+        ws.close()
+
+    def on_error(ws, error):
+        logger.warning("WebSocket 오류 (%s): %s", api_id, error)
+        ws.close()
+
+    def on_open(ws):
+        ws.send(json.dumps(request_body))
+
+    ws_url = f"{_HOST.replace('https', 'wss')}:10000/api/dostk/websocket"
+    headers = [
+        f"authorization: Bearer {get_token()}",
+        f"api-id: {api_id}",
+    ]
+
+    ws = _ws.WebSocketApp(
+        ws_url,
+        header=headers,
+        on_open=on_open,
+        on_message=on_message,
+        on_error=on_error,
+    )
+    ws.run_forever(timeout=timeout)
+
+    try:
+        return result_queue.get(timeout=timeout)
+    except _queue.Empty:
+        logger.warning("WebSocket 응답 타임아웃 (%s)", api_id)
+        return {}
+
+
+def _parse_condition_code(raw: str) -> str:
+    """키움 조건검색 종목코드 'A005930' → '005930', 'Q123456' → '123456'."""
+    if raw.startswith("A") or raw.startswith("Q"):
+        return raw[1:]
+    return raw
+
+
+def get_condition_list() -> list[dict]:
+    """
+    ka10171 — 조건검색 목록 조회.
+    반환: [{"seq": "0", "name": "조건식명"}, ...]
+    """
+    body = _ws_call("ka10171", {"trnm": "CNSRLST"})
+    data = body.get("data", [])
+    results = []
+    for item in data:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            results.append({"seq": str(item[0]).strip(), "name": str(item[1]).strip()})
+    return results
+
+
+def run_condition(seq: str, realtime: bool = False) -> list[dict]:
+    """
+    ka10172 (일반) / ka10173 (실시간+일반) — 조건검색 실행.
+    realtime=True 면 실시간 편입/이탈도 같이 수신 대상이 됨.
+    반환: [{"code": "005930", "name": "삼성전자"}, ...]
+    """
+    api_id = "ka10173" if realtime else "ka10172"
+    body = _ws_call(api_id, {
+        "trnm": "CNSRREQ",
+        "seq": str(seq),
+        "search_type": "1" if realtime else "0",
+        "stex_tp": "K",
+        "cont_yn": "N",
+        "next_key": "",
+    })
+    data = body.get("data", [])
+    results = []
+    for item in data:
+        if isinstance(item, dict):
+            code = _parse_condition_code(item.get("9001") or item.get("jmcode", ""))
+            name = item.get("302", "")
+            if code:
+                results.append({"code": code, "name": name})
+    return results
+
+
+def stop_condition(seq: str) -> dict:
+    """ka10174 — 조건검색 실시간 해제."""
+    return _ws_call("ka10174", {"trnm": "CNSRCLR", "seq": str(seq)})
+
+
+class ConditionRealtimeMonitor:
+    """
+    ka10173 실시간 조건검색 WebSocket 지속 연결.
+    별도 스레드에서 돌며, 편입/이탈 이벤트를 콜백으로 전달.
+    """
+
+    def __init__(self):
+        self.ws = None
+        self._thread = None
+        self._callbacks: dict[str, callable] = {}
+        self._lock = threading.Lock()
+        self._running = False
+
+    def start(self):
+        """모니터링 스레드 시작."""
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._running = True
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+            logger.info("ConditionRealtimeMonitor 스레드 시작")
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            if self.ws:
+                self.ws.close()
+                self.ws = None
+
+    def _run(self):
+        import json
+        import websocket as _ws
+
+        def on_message(ws, message):
+            try:
+                data = json.loads(message)
+            except json.JSONDecodeError:
+                return
+            self._handle_message(data)
+
+        def on_open(ws):
+            logger.info("조건검색 실시간 WebSocket 연결됨")
+            with self._lock:
+                for seq in self._callbacks:
+                    ws.send(json.dumps({
+                        "trnm": "CNSRREQ",
+                        "seq": seq,
+                        "search_type": "1",
+                        "stex_tp": "K",
+                    }))
+
+        def on_close(ws, close_status_code, close_msg):
+            logger.info("조건검색 WebSocket 종료 (%s)", close_status_code)
+
+        def on_error(ws, error):
+            logger.warning("조건검색 WebSocket 오류: %s", error)
+
+        ws_url = f"{_HOST.replace('https', 'wss')}:10000/api/dostk/websocket"
+        headers = [
+            f"authorization: Bearer {get_token()}",
+            "api-id: ka10173",
+        ]
+
+        while self._running:
+            try:
+                self.ws = _ws.WebSocketApp(
+                    ws_url,
+                    header=headers,
+                    on_open=on_open,
+                    on_message=on_message,
+                    on_close=on_close,
+                    on_error=on_error,
+                )
+                self.ws.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                logger.error("ConditionRealtimeMonitor 오류: %s", e)
+            if self._running:
+                _time.sleep(5)
+
+    def _handle_message(self, data: dict):
+        """실시간 메시지 처리."""
+        items = data.get("data", [])
+        for item in items:
+            trnm = item.get("trnm")
+            if trnm != "REAL":
+                continue
+            values = item.get("values", {})
+            seq = values.get("841", "")
+            code = _parse_condition_code(values.get("9001", ""))
+            action = values.get("843", "")  # I=편입, D=이탈
+            if seq and code and seq in self._callbacks:
+                try:
+                    self._callbacks[seq](code, action, values)
+                except Exception as e:
+                    logger.error("조건검색 콜백 오류 (%s/%s): %s", seq, code, e)
+
+    def register(self, seq: str, callback: callable):
+        """seq(조건식번호)에 대한 콜백 등록."""
+        import json
+        with self._lock:
+            self._callbacks[seq] = callback
+        if self.ws and self.ws.sock and self.ws.sock.connected:
+            self.ws.send(json.dumps({
+                "trnm": "CNSRREQ",
+                "seq": str(seq),
+                "search_type": "1",
+                "stex_tp": "K",
+            }))
+
+    def unregister(self, seq: str):
+        """seq 구독 해제."""
+        with self._lock:
+            self._callbacks.pop(seq, None)

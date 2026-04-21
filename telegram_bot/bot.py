@@ -109,6 +109,56 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def condition_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /조건 — HTS 조건식 목록 조회 및 실행
+    /조건         → 조건식 목록
+    /조건 [번호]  → 해당 조건식 실행 → 결과 텔레그램
+    """
+    from stock import condition_search as cs
+
+    if not context.args:
+        conditions = cs.get_conditions()
+        if not conditions:
+            await update.message.reply_text("❌ 조건식 목록을 가져올 수 없어요.")
+            return
+        lines = ["📋 <b>HTS 조건식 목록</b>\n"]
+        for c in conditions:
+            lines.append(f"  [{c['seq']}] {c['name']}")
+        lines.append("\n실행하려면: /조건 [번호]")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        return
+
+    seq = context.args[0].strip()
+    msg = await update.message.reply_text(f"⏳ 조건식 [{seq}] 실행 중...")
+
+    try:
+        results = cs.scan_and_enrich(seq)
+        if not results:
+            await msg.edit_text(f"📭 조건식 [{seq}] 결과 없음")
+            return
+
+        lines = [f"📊 <b>조건식 [{seq}] 결과</b> ({len(results)}종목)\n"]
+        for r in results[:20]:
+            code = r.get("stock_code", "")
+            name = r.get("name", "")
+            risks = r.get("risk_warnings", [])
+            risk_tag = f" ⚠️{', '.join(risks)}" if risks else ""
+            lines.append(f"  • {name} ({code}){risk_tag}")
+
+        text = "\n".join(lines)
+        if len(text) <= 4096:
+            await msg.edit_text(text, parse_mode="HTML")
+        else:
+            await msg.edit_text(text[:4096], parse_mode="HTML")
+            remaining = text[4096:]
+            while remaining:
+                await update.message.reply_text(remaining[:4096], parse_mode="HTML")
+                remaining = remaining[4096:]
+    except Exception as e:
+        await msg.edit_text(f"❌ 조건식 실행 오류: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -154,6 +204,7 @@ def run_bot():
         app.add_handler(CommandHandler("analyze", analyze_command))
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("token", token_command))
+        app.add_handler(CommandHandler("조건", condition_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
