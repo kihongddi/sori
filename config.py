@@ -37,6 +37,9 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 # Anthropic (Claude) API 키 (console.anthropic.com에서 발급)
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
+# OpenRouter API 키 (openrouter.ai) — Kimi/Groq/Claude 통합
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
 # Telethon StringSession 문자열 (generate_session.py로 생성, 서버 배포용)
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 

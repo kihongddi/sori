@@ -1,15 +1,15 @@
 # summarizer.py
-# AI LLM 관리 — Anthropic(Claude) primary + Groq fallback + Gemini fallback
+# AI LLM 관리 — OpenRouter(Kimi K2) primary + Groq fallback + Gemini fallback
 #
-# 우선순위: Claude (primary) → Groq (fallback) → Gemini (fallback)
+# 우선순위: Kimi via OpenRouter → Groq fallback → Gemini fallback
 # Groq Token Bucket: 일일 90k 토큰 한도 (fallback용 보수적 관리)
 
 import os
 import logging
 from datetime import date
-from anthropic import Anthropic
+from openai import OpenAI
 from groq import Groq
-from config import ANTHROPIC_API_KEY, GROQ_API_KEY, GEMINI_API_KEY
+from config import OPENROUTER_API_KEY, GROQ_API_KEY, GEMINI_API_KEY
 
 logger = logging.getLogger("sori.llm")
 
@@ -17,7 +17,11 @@ logger = logging.getLogger("sori.llm")
 # AI 클라이언트 초기화
 # ─────────────────────────────────────────
 
-_anthropic_client = Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
+_openrouter_client = OpenAI(
+    api_key=OPENROUTER_API_KEY,
+    base_url="https://openrouter.ai/api/v1",
+) if OPENROUTER_API_KEY else None
+
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 _gemini_client = None
 
@@ -61,7 +65,7 @@ def get_token_usage() -> dict:
     """현재 토큰 사용량 조회 (외부용)."""
     _check_token_reset()
     return {
-        "claude_status": "활성 (Primary)" if _anthropic_client else "미설정",
+        "kimi_status": "활성 (Primary)" if _openrouter_client else "미설정",
         "groq_used": _token_count,
         "groq_limit": GROQ_DAILY_LIMIT,
         "groq_remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
@@ -70,7 +74,7 @@ def get_token_usage() -> dict:
 
 
 # ─────────────────────────────────────────
-# AI 호출 — Anthropic / Groq / Gemini
+# AI 호출 — OpenRouter(Kimi) / Groq / Gemini
 # ─────────────────────────────────────────
 
 _SYSTEM_TERM = """
@@ -89,15 +93,23 @@ _SYSTEM_TERM = """
 """
 
 
-def _call_anthropic(system: str, user: str, max_tokens: int = 400) -> str:
-    resp = _anthropic_client.messages.create(
-        model="claude-3-5-haiku-20241022",
+def _call_openrouter(system: str, user: str, max_tokens: int = 400) -> str:
+    resp = _openrouter_client.chat.completions.create(
+        model="moonshotai/kimi-k2.5",
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
         max_tokens=max_tokens,
         temperature=0.1,
-        system=system,
-        messages=[{"role": "user", "content": user}],
     )
-    return resp.content[0].text.strip()
+    msg = resp.choices[0].message
+    if msg.content:
+        return msg.content.strip()
+    # Kimi K2.5 reasoning fallback (K2.6은 reasoning-only)
+    if hasattr(msg, "reasoning") and msg.reasoning:
+        return msg.reasoning.strip()
+    return ""
 
 
 def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
@@ -140,19 +152,19 @@ def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
 def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     """
     Auto-Fallback 체인.
-    1. Claude primary (Anthropic)
-    2. Claude 실패 → Groq fallback (토큰 한도 내)
+    1. Kimi via OpenRouter primary
+    2. OpenRouter 실패 → Groq fallback (토큰 한도 내)
     3. Groq 실패 or 한도 소진 → Gemini fallback
     4. 모두 실패 → None
     """
-    # ── Claude primary ───────────────────────
-    if _anthropic_client:
+    # ── OpenRouter (Kimi) primary ────────────
+    if _openrouter_client:
         try:
-            return _call_anthropic(system, user, max_tokens)
+            return _call_openrouter(system, user, max_tokens)
         except Exception as e:
-            logger.warning("Claude 오류 → Groq fallback: %s", e)
+            logger.warning("OpenRouter(Kimi) 오류 → Groq fallback: %s", e)
     else:
-        logger.info("Claude API 키 없음 → Groq fallback")
+        logger.info("OpenRouter API 키 없음 → Groq fallback")
 
     # ── Groq fallback ────────────────────────
     if _groq_client and _has_groq_budget(max_tokens):
