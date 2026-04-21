@@ -32,6 +32,21 @@
 **삼성전자 진단 스크립트 (debug_samsung.py 신규)**
 - ka10003/ka10007/ka10081 원본 JSON 출력 → HTS 값 비교용
 
+**스케줄 3회 체계 확정 (scheduler.py 전면 개편)**
+- 07:00: 아침 뉴스 요약만 (밤새 채널 뉴스 AI 요약 전송, 백테스트 제거)
+- 12:00: 정오 피드백 신규 — 어제 추천 T+1 백테스트 + 학습 보고서 (월요일은 금요일 기준)
+- 14:50: 뉴스 다이제스트 내부 빌드만 (메시지 전송 없음)
+- 15:00: 오버나이트 추천 (테마뉴스 수집 → 스크리닝 → AI 분석)
+- 소리봇 하루 3번만 메시지 전송 (오류 알림 제외)
+- 전 job send_error_alert 적용, logger 추가, 15:00 outer except도 send_error_alert 교체
+
+**테마뉴스 파이프라인 신규 (news/theme_news.py)**
+- 15:00 추천 전 상승 테마 TOP5 → 네이버 뉴스 검색 → news_db 저장
+- AI 분석 시 search_news()가 해당 테마 뉴스 자동 반환 → 분석 품질 향상
+
+**채널 리더 확장 (channel_reader.py)**
+- @quantum_ALGO (퀀트알고), @corevalue (가치분석) 채널 추가 감시
+
 ### 미해결 이슈
 - 삼성전자 `cur_prc: -214500` HTS 대비 정확도 검증 필요 (debug_samsung.py로 확인)
 - 키움 뉴스 api-id 확인 필요 (코딩 어시스턴트)
