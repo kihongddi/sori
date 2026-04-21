@@ -1142,3 +1142,120 @@ def get_securities_loan_daily(start_dt: str = None, end_dt: str = None) -> list[
     _securities_loan_ts = _time.time()
     logger.info("대차거래 추이 로드: %d일", len(results))
     return results
+
+
+# ═════════════════════════════════════════
+# 고빈도 차트 (ka10079~ka10083)
+# ═════════════════════════════════════════
+
+def get_tick_chart(code: str, tick_unit: str = "1") -> list[dict]:
+    """
+    ka10079 — 틱차트.
+    반환: [{time, open, high, low, close, volume}, ...]
+    """
+    items = _call_all(
+        "ka10079", "/api/dostk/chart",
+        {"stk_cd": code, "tic_scope": tick_unit, "upd_stkpc_tp": "1"},
+        list_key="stk_tic_chart_qry",
+    )
+    rows = []
+    for item in items:
+        rows.append({
+            "time": item.get("cntr_tm", ""),
+            "open": _parse_price(item.get("open_pric")),
+            "high": _parse_price(item.get("high_pric")),
+            "low": _parse_price(item.get("low_pric")),
+            "close": _parse_price(item.get("cur_prc")),
+            "volume": _parse_int(item.get("trde_qty")),
+        })
+    return rows
+
+
+def get_minute_chart(code: str, min_unit: str = "1", base_dt: str = None) -> list[dict]:
+    """
+    ka10080 — 분봉차트.
+    반환: [{time, open, high, low, close, volume}, ...]
+    """
+    if not base_dt:
+        base_dt = datetime.today().strftime("%Y%m%d")
+    items = _call_all(
+        "ka10080", "/api/dostk/chart",
+        {"stk_cd": code, "tic_scope": min_unit, "upd_stkpc_tp": "1", "base_dt": base_dt},
+        list_key="stk_min_pole_chart_qry",
+    )
+    rows = []
+    for item in items:
+        rows.append({
+            "time": item.get("cntr_tm", ""),
+            "open": _parse_price(item.get("open_pric")),
+            "high": _parse_price(item.get("high_pric")),
+            "low": _parse_price(item.get("low_pric")),
+            "close": _parse_price(item.get("cur_prc")),
+            "volume": _parse_int(item.get("trde_qty")),
+        })
+    return rows
+
+
+def get_weekly_chart(code: str, weeks: int = 50) -> list[dict]:
+    """
+    ka10082 — 주봉차트.
+    반환: [{date, open, high, low, close, volume}, ...]
+    """
+    base_dt = datetime.today().strftime("%Y%m%d")
+    items = _call_all(
+        "ka10082", "/api/dostk/chart",
+        {"stk_cd": code, "base_dt": base_dt, "upd_stkpc_tp": "1"},
+        list_key="stk_stk_pole_chart_qry",
+    )
+    rows = []
+    for item in items:
+        rows.append({
+            "date": item.get("dt", ""),
+            "open": _parse_price(item.get("open_pric")),
+            "high": _parse_price(item.get("high_pric")),
+            "low": _parse_price(item.get("low_pric")),
+            "close": _parse_price(item.get("cur_prc")),
+            "volume": _parse_int(item.get("trde_qty")),
+        })
+    return rows[-weeks:]
+
+
+def get_monthly_chart(code: str, months: int = 12) -> list[dict]:
+    """
+    ka10083 — 월봉차트.
+    반환: [{date, open, high, low, close, volume}, ...]
+    """
+    base_dt = datetime.today().strftime("%Y%m%d")
+    items = _call_all(
+        "ka10083", "/api/dostk/chart",
+        {"stk_cd": code, "base_dt": base_dt, "upd_stkpc_tp": "1"},
+        list_key="stk_mth_pole_chart_qry",
+    )
+    rows = []
+    for item in items:
+        rows.append({
+            "date": item.get("dt", ""),
+            "open": _parse_price(item.get("open_pric")),
+            "high": _parse_price(item.get("high_pric")),
+            "low": _parse_price(item.get("low_pric")),
+            "close": _parse_price(item.get("cur_prc")),
+            "volume": _parse_int(item.get("trde_qty")),
+        })
+    return rows[-months:]
+
+
+def chart_to_df(rows: list[dict], time_col: str = "time"):
+    """차트 데이터를 pandas DataFrame으로 변환."""
+    import pandas as pd
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    if time_col in df.columns:
+        if time_col == "time" and df["time"].astype(str).str.len().iloc[0] == 14:
+            # YYYYMMDDHHMMSS
+            df.index = pd.to_datetime(df["time"], format="%Y%m%d%H%M%S")
+        else:
+            df.index = pd.to_datetime(df[time_col], format="%Y%m%d")
+        df = df[["open", "high", "low", "close", "volume"]]
+        df.columns = ["Open", "High", "Low", "Close", "Volume"]
+    return df
