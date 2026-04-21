@@ -800,3 +800,136 @@ class ConditionRealtimeMonitor:
         """seq 구독 해제."""
         with self._lock:
             self._callbacks.pop(seq, None)
+
+
+# ═════════════════════════════════════════
+# 실시간 시세 (0B, 0C, 0D, 0H, 1h 등) — WebSocket
+# ═════════════════════════════════════════
+
+class RealtimePriceMonitor:
+    """
+    실시간 시세 WebSocket 지속 연결.
+    하나의 연결로 다수 종목/다수 타입(0B, 0D, 1h 등) 동시 구독.
+    """
+
+    def __init__(self):
+        self.ws = None
+        self._thread = None
+        self._callbacks: dict[str, list[callable]] = {}  # "code_type" -> [callbacks]
+        self._lock = threading.Lock()
+        self._running = False
+        self._pending: list[dict] = []  # 연결 전 대기 구독 목록
+
+    def start(self):
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._running = True
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+            logger.info("RealtimePriceMonitor 스레드 시작")
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            if self.ws:
+                self.ws.close()
+                self.ws = None
+
+    def _run(self):
+        import json
+        import websocket as _ws
+
+        def on_message(ws, message):
+            try:
+                data = json.loads(message)
+            except json.JSONDecodeError:
+                return
+            self._handle_message(data)
+
+        def on_open(ws):
+            logger.info("실시간 시세 WebSocket 연결됨")
+            with self._lock:
+                for req in self._pending:
+                    ws.send(json.dumps(req))
+                self._pending = []
+
+        ws_url = f"{_HOST.replace('https', 'wss')}:10000/api/dostk/websocket"
+        headers = [
+            f"authorization: Bearer {get_token()}",
+            "api-id: 0B",
+        ]
+
+        while self._running:
+            try:
+                self.ws = _ws.WebSocketApp(
+                    ws_url,
+                    header=headers,
+                    on_open=on_open,
+                    on_message=on_message,
+                    on_error=lambda ws, e: logger.warning("실시간 시세 WS 오류: %s", e),
+                    on_close=lambda ws, c, m: logger.info("실시간 시세 WS 종료 (%s)", c),
+                )
+                self.ws.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                logger.error("RealtimePriceMonitor 오류: %s", e)
+            if self._running:
+                _time.sleep(5)
+
+    def _handle_message(self, data: dict):
+        trnm = data.get("trnm")
+        if trnm != "REAL":
+            return
+        items = data.get("data", [])
+        for item in items:
+            rtype = item.get("type", "")
+            code = item.get("item", "")
+            values = item.get("values", {})
+            key = f"{code}_{rtype}"
+            with self._lock:
+                cbs = self._callbacks.get(key, []).copy()
+            for cb in cbs:
+                try:
+                    cb(code, rtype, values)
+                except Exception as e:
+                    logger.error("실시간 시세 콜백 오류 (%s/%s): %s", code, rtype, e)
+
+    def subscribe(self, code: str, rtype: str, callback: callable):
+        key = f"{code}_{rtype}"
+        with self._lock:
+            if key not in self._callbacks:
+                self._callbacks[key] = []
+            self._callbacks[key].append(callback)
+            req = {
+                "trnm": "REG",
+                "grp_no": "1",
+                "refresh": "0",
+                "data": [{"item": code, "type": rtype}],
+            }
+            if self.ws and self.ws.sock and self.ws.sock.connected:
+                self.ws.send(json.dumps(req))
+            else:
+                self._pending.append(req)
+
+    def unsubscribe(self, code: str, rtype: str, callback: callable = None):
+        key = f"{code}_{rtype}"
+        with self._lock:
+            if callback and key in self._callbacks:
+                self._callbacks[key] = [cb for cb in self._callbacks[key] if cb is not callback]
+                if not self._callbacks[key]:
+                    del self._callbacks[key]
+            else:
+                self._callbacks.pop(key, None)
+            req = {
+                "trnm": "REMOVE",
+                "grp_no": "1",
+                "data": [{"item": code, "type": rtype}],
+            }
+            if self.ws and self.ws.sock and self.ws.sock.connected:
+                self.ws.send(json.dumps(req))
+
+    def unsubscribe_all(self):
+        with self._lock:
+            self._callbacks.clear()
+            if self.ws and self.ws.sock and self.ws.sock.connected:
+                self.ws.close()
