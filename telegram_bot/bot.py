@@ -277,7 +277,7 @@ async def squeeze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         candidates = get_short_squeeze_candidates(top_n=10)
         if not candidates:
-            await msg.edit_text("[없음] 쇼트 스퀴즈 후보 없음")
+            await msg.edit_text("📭 쇼트 스퀴즈 후보 없음")
             return
 
         lines = [f"🎯 <b>쇼트 스퀴즈 후보</b> ({len(candidates)}건)\n"]
