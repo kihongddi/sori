@@ -53,6 +53,309 @@
 
 ---
 
+## 2026-04-21
+
+### 성능/안정화 + 추천 시점 가격 정합성 긴급 수정
+
+**변경 파일**
+- `news/news_db.py`
+- `stock/backtest.py`
+- `news/channel_reader.py`
+- `news/scheduler.py`
+- `news/summarizer.py`
+- `stock/data.py`
+- `main.py`
+- `config.py`
+- `telegram_bot/bot.py`
+- `telegram_bot/sender.py`
+- `stock/screener.py`
+- `stock/analyzer.py`
+- `CLAUDE.md`
+
+**왜 변경했는지**
+- 15:00 추천 메시지에서 `종가` 표현/값이 실제 추천 시각 데이터와 어긋나는 문제를 해결하기 위해.
+- 동시 요청/스케줄/전송에서 과부하가 누적될 수 있는 병목(DB 초기화 반복, 무제한 분석 실행, 동기 전송 429 미대응)을 줄이기 위해.
+- Windows 콘솔(cp949)에서 이모지 출력 시 프로세스가 중단되는 문제를 막기 위해.
+- 다른 AI가 이어서 작업할 때 맥락 유실을 줄이기 위해 커밋/핸드오프 규칙을 문서화하기 위해.
+
+**핵심 수정 내용**
+- DB 초기화 최적화:
+  - `news/news_db.py`, `stock/backtest.py`에서 테이블/인덱스/마이그레이션을 매 호출 실행하던 구조를 제거하고 프로세스 1회 초기화로 전환.
+  - `news/news_db.py`에 SQLite `WAL` + `synchronous=NORMAL` 적용.
+- 실시간 데이터 정합성:
+  - `stock/screener.py`에서 추천 직전 `get_realtime_price()` 값을 우선 반영하도록 수정(`current_price`, `volume`, `execution_strength`).
+  - 스냅샷 메타 추가: `snapshot_ts`, `price_source`, `volume_source`, `execution_strength_source`.
+  - 추천 직전 종목별 스냅샷 로그 출력 추가(값 + 출처 + 시각).
+- 메시지/타임라인 표현 수정:
+  - `news/scheduler.py` 헤더 문구를 "오늘 종가" 기준에서 "추천 시각 현재가(실시간 스냅샷) 기준"으로 변경.
+  - `stock/analyzer.py`의 종가 표현을 현재가(추천 시각)로 변경.
+  - 추천 메시지에 `데이터시각: MM-DD HH:MM:SS` 노출 추가.
+- 전송/동시성 안정화:
+  - `telegram_bot/bot.py` 분석 경로에 `Semaphore(2)` 적용(동시 분석 제한).
+  - `telegram_bot/sender.py` 동기 `send_message`에 429 재시도/백오프(최대 3회) 추가.
+  - `news/channel_reader.py` `last_seen` 디스크 쓰기를 5초 주기 flush로 완화.
+  - `news/scheduler.py` 15:00 테마 뉴스 수집을 병렬(`gather`) 처리.
+- AI/데이터 호출 경량화:
+  - `news/summarizer.py` Gemini client 재사용.
+  - `stock/data.py`에 60초 TTL 캐시 추가(`get_ohlcv`, `get_fundamental`, `get_investor_trading_raw`).
+- 콘솔 인코딩 안정화:
+  - `main.py`에 콘솔 UTF-8 재설정 + 안전 출력 적용.
+  - `config.py` 안전 출력 적용.
+- 협업 규칙:
+  - `CLAUDE.md`에 커밋 메시지/devlog/handoff 3대 필수 규칙 + AI 공유 프롬프트 추가.
+
+**리스크 / 롤백 포인트**
+- 실시간가 우선 반영으로 장중/장후 데이터 소스 응답 불안정 시 일부 종목이 폴백 소스로 내려갈 수 있음(로그로 추적 가능).
+- 60초 TTL 캐시는 초단기 틱 변동을 즉시 반영하지 않을 수 있음(분석 폭주 방지와 트레이드오프).
+- 필요 시 롤백 우선순위:
+  1) `stock/screener.py` 실시간 스냅샷 우선 반영 블록
+  2) `stock/data.py` TTL 캐시 블록
+  3) `telegram_bot/bot.py` 세마포어 제한 값
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py stock/backtest.py news/channel_reader.py news/scheduler.py news/summarizer.py stock/data.py`
+  - 결과: 통과
+- `py -m py_compile telegram_bot/bot.py telegram_bot/sender.py`
+  - 결과: 통과
+- `py main.py --test`
+  - 결과: 통과(콘솔 이모지 출력 정상)
+- `py send_today_recommendation.py`
+  - 결과: 통과(텔레그램 수동 추천 발송 완료)
+  - 로그 확인: 한농화성(011500) `price=25250 (realtime)` 등 스냅샷/출처/시각 정상 기록
+
+**Handoff**
+- **Done**
+  - 15:00 추천값의 시점 정합성(실시간 스냅샷 우선) + 메시지 시각 노출 + 과부하 완화 핵심 패치 완료.
+- **Not done**
+  - 추천 메시지 본문에 데이터 출처(`realtime/kiwoom_info/naver`)를 사용자에게 직접 노출하는 기능은 아직 미적용.
+  - `news_db` write 재시도(`database is locked`)는 아직 미적용.
+- **Next top 3**
+  1. 추천 메시지에 데이터 출처 표기 추가(운영 투명성 강화).
+  2. `news/news_db.py` write 락 재시도(짧은 backoff) 추가.
+  3. 15:00 추천 경로 E2E 테스트 스크립트(시각/가격/출처 자동검증) 작성.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정)
+
+### 뉴스 중복 저장 버그 수정 (channel_reader.py)
+
+**변경 파일**
+- `news/channel_reader.py`
+
+**왜 변경했는지**
+- `channel_reader.py`가 뉴스 저장 시 `url=f"tg:{topic}:{hash(text)}"`를 사용했는데, Python 내장 `hash()`는 프로세스 재시작 시 값이 달라진다(hash randomization).
+- 서버 재배포(Railway 재시작) 또는 로컬 재실행 시 동일 메시지도 URL이 달라져 `news_db`의 `UNIQUE(url)` 제약이 물리게 되고, 뉴스가 계속 중복 쌓인다.
+- 이로 인해 `search_news()` 결과에 중복이 많아지고, AI 프롬프트가 비대해져 토큰 낭비가 발생한다.
+
+**핵심 수정 내용**
+- `hash(text)` → `hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]`로 교체.
+- 프로세스 재시작 여부와 관계없이 동일 텍스트는 동일 URL을 생성 → `INSERT OR IGNORE`가 실제로 중복을 막음.
+- `import hashlib` 추가.
+
+**리스크 / 롤백 포인트**
+- 기존 뉴스 데이터 호환성: 기존 URL은 그대로 유지되고, 새 메시지부터 stable hash가 적용됨. 충돌 없음.
+- SHA-256 → MD5로 낮추는 롤백은 1줄 교체로 가능.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py`
+  - 결과: 통과
+- `python -c "import hashlib; t='테스트'; print(hashlib.sha256(t.encode()).hexdigest()[:16])"`
+  - 결과: 동일 텍스트 동일 digest 확인 (`bc19d3b3c9e45818`)
+
+**Handoff**
+- **Done**
+  - channel_reader.py stable hash 교체.
+- **Not done**
+  - backtest.py 월요일 날짜 버그.
+  - news_db.py write lock 재시도.
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+- **Next top 3**
+  1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
+  2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
+  3. `telegram_bot/sender.py` HTML special char escaping 추가.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 2)
+
+### backtest.py 월요일 날짜 계산 버그 수정
+
+**변경 파일**
+- `stock/backtest.py`
+- `news/scheduler.py`
+
+**왜 변경했는지**
+- `evaluate_yesterday()`가 `(date.today() - timedelta(days=1)).isoformat()`로 고정되어 있어, 월요일 12:00 피드백이 실행되면 "일요일" 날짜를 조회한다.
+- 하지만 추천 기록은 "금요일" 15:00에 생성되므로 WHERE rec_date = '일요일'은 항상 빈 결과를 반환.
+- 이로 인해 월요일 아침 피드백이 "어제 추천 기록이 없습니다"라는 메시지만 전송되고 T+1 백테스트 + 학습 보고서가 전혀 생성되지 않는다.
+
+**핵심 수정 내용**
+- `evaluate_yesterday()` → `evaluate_yesterday(days_back: int = 1)`로 변경.
+- `target = (date.today() - timedelta(days=days_back)).isoformat()`로 조회 기준일 계산.
+- 평가 결과 dict에 `"rec_date": target` 추가 → `generate_learning_report`가 정확한 보고서 저장 날짜를 알 수 있게 함.
+- `generate_learning_report`에서 `report_date`를 `results[0].get("rec_date")`로 추출하여 `learning_reports` 테이블에 정확히 저장.
+- `scheduler.py` `job_noon_feedback`에서 `days_back = 3 if is_monday else 1`을 계산해 전달.
+
+**리스크 / 롤백 포인트**
+- 평일(화~금) 동작은 days_back=1로 기본값 유지 → 기존 동작에 영향 없음.
+- generate_learning_report가 results가 비어있을 때는 여전히 어제 날짜를 fallback으로 사용.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/backtest.py news/scheduler.py`
+  - 결과: 통과
+- `python -c "from datetime import date, timedelta; print((date(2026,4,20)-timedelta(3)).isoformat())"`
+  - 결과: `2026-04-17` (월요일 기준 3일 전 = 금요일) 확인 완료.
+
+**Handoff**
+- **Done**
+  - backtest.py evaluate_yesterday days_back 파라미터 추가.
+  - scheduler.py 월요일 3일 전 전달 로직 추가.
+  - generate_learning_report report_date 정확화.
+- **Not done**
+  - news_db.py write lock 재시도.
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+- **Next top 3**
+  1. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
+  2. `telegram_bot/sender.py` HTML special char escaping 추가.
+  3. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 3)
+
+### news_db.py SQLite write lock 재시도 추가
+
+**변경 파일**
+- `news/news_db.py`
+
+**왜 변경했는지**
+- `channel_reader.py`(Telethon 이벤트 루프 스레드)와 `scheduler.py`/`bot.py`(executor 스레드)가 동시에 `news.db`에 쓰기를 시도하면 `sqlite3.OperationalError: database is locked`가 발생할 수 있다.
+- 특히 15:00 추천 시점에 스케줄러가 뉴스를 읽고, channel_reader가 실시간 속보를 저장하는 타이밍이 겹치면 저장이 유실된다.
+- devlog 이전 handoff에도 "news_db write 락 재시도 추가"가 남은 작업으로 기록되어 있었다.
+
+**핵심 수정 내용**
+- `_get_conn()`에서 `sqlite3.connect(DB_PATH, timeout=10.0)`로 busy timeout을 10초로 설정.
+- `save_news()`에 `sqlite3.OperationalError` 감지 + 최대 3회 재시도(0.2초 간격) 추가.
+- `INSERT OR IGNORE` + `FTS5 INSERT`를 하나의 트랜잭션(`conn.commit()`)으로 유지. lock이 풀리면 원자적으로 저장됨.
+
+**리스크 / 롤백 포인트**
+- timeout=10초는 대부분의 lock 상황에서 충분히 회복 가능. 만약 10초 내에도 lock이 풀리지 않으면 근본적인 동시성 문제가 있는 것이므로 로그 확인 필요.
+- 재시도 간격 0.2초는 channel_reader의 메시지 폭주 시에도 부담 없음.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - news_db.py timeout=10.0 설정.
+  - save_news() OperationalError 재시도 3회 추가.
+- **Not done**
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+  - screener enrich_stock 병렬화 검토.
+- **Next top 3**
+  1. `telegram_bot/sender.py` HTML special char escaping 추가.
+  2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+  3. 추가 버그 색출 및 정리.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 4)
+
+### sender.py HTML escaping 추가
+
+**변경 파일**
+- `telegram_bot/sender.py`
+
+**왜 변경했는지**
+- `send_error_alert()`가 traceback을 `<pre>` 태그 안에 그대로 넣는데, Python traceback에는 `<frozen importlib._bootstrap>` 같은 `<`, `>` 문자가 항상 포함된다.
+- Telegram `parse_mode="HTML"`에서 `<`가 태그로 인식되어 400 Bad Request를 반환하면서 오류 알림 자체가 전송 실패한다.
+- 실제로 오류가 났을 때 알림이 오지 않으면 장애를 인지하지 못하는 치명적 상황이 발생한다.
+
+**핵심 수정 내용**
+- `import html` 추가.
+- `send_error_alert()`에서 `str(error)[:300]`, `tb_str[:400]`, `context`에 `html.escape()` 적용.
+- `send_message()` 자체는 analyzer/scheduler에서 의도적으로 `<b>`, `<pre>` 등 HTML 태그를 포함한 텍스트를 전달하므로 수정하지 않음.
+
+**리스크 / 롤백 포인트**
+- escape 적용으로 인해 Telegram 메시지에 리터럴 `<`, `>`가 그대로 보이게 됨 — 이것이 의도된 동작(태그 파싱 에러 방지).
+- `send_message()`를 escape하면 기존 HTML 태그가 깨지므로 수정하지 않았음. 향후 외부 텍스트(뉴스 제목 등)를 `send_message()`로 직접 전달할 때는 호출처에서 escape 필요.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile telegram_bot/sender.py`
+  - 결과: 통과
+- `python -c "import html; print(html.escape('<frozen importlib._bootstrap>'))"`
+  - 결과: `&lt;frozen importlib._bootstrap&gt;` (정상 escape 확인)
+
+**Handoff**
+- **Done**
+  - sender.py send_error_alert HTML escape 적용.
+- **Not done**
+  - scheduler.py 중복 API 호출 제거.
+  - screener enrich_stock 병렬화 검토.
+  - 추가 버그 색출.
+- **Next top 3**
+  1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+  2. 추가 버그 색출 및 정리.
+  3. E2E 테스트 스크립트 작성 검토.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 5)
+
+### scheduler.py 중복 API 호출 제거 + data.py 키움 fallback 조건 버그 수정
+
+**변경 파일**
+- `stock/theme_scanner.py`
+- `news/scheduler.py`
+- `stock/data.py`
+
+**왜 변경했는지 (중복 호출)**
+- `job_swing_recommendation`이 `get_rising_themes()`를 3번 호출했다:
+  1. `get_top_theme_stocks` 낶부
+  2. 테마 뉴스 수집용
+  3. 헤더 메시지용
+- 네이버 금융 테마 페이지를 동일 내용으로 3번 스크래핑하는 불필요한 대역폭 낭비 + 요청 실패 확률 3배.
+
+**핵심 수정 내용 (중복 호출)**
+- `theme_scanner.py` `get_top_theme_stocks()`에 `themes: list[dict] = None` 파라미터 추가. 외부에서 전달하면 낶부 `get_rising_themes()` 호출을 생략.
+- `scheduler.py`에서 `themes`를 먼저 한 번 얻고, `get_top_theme_stocks(themes=themes)` / 테마 뉴스 루프 / 헤더 메시지에 동일 객체 재사용.
+
+**왜 변경했는지 (키움 fallback 조건)**
+- `kiwoom_api.py`의 `get_fundamental()`은 PER/PBR 필드를 제공하지 않아 항상 `per=0, pbr=0`을 반환한다.
+- `data.py` `get_fundamental()`에서 `if result.get("per") or result.get("pbr") or result.get("market_cap"):` 조건 때문에 `market_cap`만 있어도 True가 되어 analyzer 프롬프트에 "PER 0 / PBR 0"이 주입된다.
+- 이로 인해 AI가 "PER이 0이라서 저평가" 같은 황당한 분석을 할 수 있다.
+
+**핵심 수정 내용 (키움 fallback)**
+- `data.py` 조건을 `if result.get("per") or result.get("pbr"):`로 변경.
+- PER/PBR이 0이면 네이버 fallback으로 정확한 값을 가져온다. 네이버 fallback은 market_cap도 함께 계산하므로 정보 손실 없음.
+
+**리스크 / 롤백 포인트**
+- `get_top_theme_stocks` 인터페이스 변경: 기본값 `themes=None`으로 하위호환 유지. 기존 코드 수정 불필요.
+- `data.py` 변경: 네이버 integration API가 실패하면 빈 dict 반환. 기존 동작과 동일.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/theme_scanner.py news/scheduler.py stock/data.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - scheduler.py get_rising_themes 중복 호출 제거 (3번 → 1번).
+  - data.py get_fundamental 키움 fallback 조건 수정 (market_cap 제거).
+- **Not done**
+  - 추가 버그 색출 및 정리 (이어서 진행).
+  - E2E 테스트 스크립트 작성 검토.
+- **Next top 3**
+  1. 추가 발견 버그 정리 및 수정.
+  2. screener enrich_stock 병렬화 검토.
+  3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+---
+
 ## 2026-04-20
 
 ### 오늘 한 일
@@ -383,89 +686,6 @@
 
 ---
 
-## 2026-04-21
-
-### 성능/안정화 + 추천 시점 가격 정합성 긴급 수정
-
-**변경 파일**
-- `news/news_db.py`
-- `stock/backtest.py`
-- `news/channel_reader.py`
-- `news/scheduler.py`
-- `news/summarizer.py`
-- `stock/data.py`
-- `main.py`
-- `config.py`
-- `telegram_bot/bot.py`
-- `telegram_bot/sender.py`
-- `stock/screener.py`
-- `stock/analyzer.py`
-- `CLAUDE.md`
-
-**왜 변경했는지**
-- 15:00 추천 메시지에서 `종가` 표현/값이 실제 추천 시각 데이터와 어긋나는 문제를 해결하기 위해.
-- 동시 요청/스케줄/전송에서 과부하가 누적될 수 있는 병목(DB 초기화 반복, 무제한 분석 실행, 동기 전송 429 미대응)을 줄이기 위해.
-- Windows 콘솔(cp949)에서 이모지 출력 시 프로세스가 중단되는 문제를 막기 위해.
-- 다른 AI가 이어서 작업할 때 맥락 유실을 줄이기 위해 커밋/핸드오프 규칙을 문서화하기 위해.
-
-**핵심 수정 내용**
-- DB 초기화 최적화:
-  - `news/news_db.py`, `stock/backtest.py`에서 테이블/인덱스/마이그레이션을 매 호출 실행하던 구조를 제거하고 프로세스 1회 초기화로 전환.
-  - `news/news_db.py`에 SQLite `WAL` + `synchronous=NORMAL` 적용.
-- 실시간 데이터 정합성:
-  - `stock/screener.py`에서 추천 직전 `get_realtime_price()` 값을 우선 반영하도록 수정(`current_price`, `volume`, `execution_strength`).
-  - 스냅샷 메타 추가: `snapshot_ts`, `price_source`, `volume_source`, `execution_strength_source`.
-  - 추천 직전 종목별 스냅샷 로그 출력 추가(값 + 출처 + 시각).
-- 메시지/타임라인 표현 수정:
-  - `news/scheduler.py` 헤더 문구를 "오늘 종가" 기준에서 "추천 시각 현재가(실시간 스냅샷) 기준"으로 변경.
-  - `stock/analyzer.py`의 종가 표현을 현재가(추천 시각)로 변경.
-  - 추천 메시지에 `데이터시각: MM-DD HH:MM:SS` 노출 추가.
-- 전송/동시성 안정화:
-  - `telegram_bot/bot.py` 분석 경로에 `Semaphore(2)` 적용(동시 분석 제한).
-  - `telegram_bot/sender.py` 동기 `send_message`에 429 재시도/백오프(최대 3회) 추가.
-  - `news/channel_reader.py` `last_seen` 디스크 쓰기를 5초 주기 flush로 완화.
-  - `news/scheduler.py` 15:00 테마 뉴스 수집을 병렬(`gather`) 처리.
-- AI/데이터 호출 경량화:
-  - `news/summarizer.py` Gemini client 재사용.
-  - `stock/data.py`에 60초 TTL 캐시 추가(`get_ohlcv`, `get_fundamental`, `get_investor_trading_raw`).
-- 콘솔 인코딩 안정화:
-  - `main.py`에 콘솔 UTF-8 재설정 + 안전 출력 적용.
-  - `config.py` 안전 출력 적용.
-- 협업 규칙:
-  - `CLAUDE.md`에 커밋 메시지/devlog/handoff 3대 필수 규칙 + AI 공유 프롬프트 추가.
-
-**리스크 / 롤백 포인트**
-- 실시간가 우선 반영으로 장중/장후 데이터 소스 응답 불안정 시 일부 종목이 폴백 소스로 내려갈 수 있음(로그로 추적 가능).
-- 60초 TTL 캐시는 초단기 틱 변동을 즉시 반영하지 않을 수 있음(분석 폭주 방지와 트레이드오프).
-- 필요 시 롤백 우선순위:
-  1) `stock/screener.py` 실시간 스냅샷 우선 반영 블록
-  2) `stock/data.py` TTL 캐시 블록
-  3) `telegram_bot/bot.py` 세마포어 제한 값
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/news_db.py stock/backtest.py news/channel_reader.py news/scheduler.py news/summarizer.py stock/data.py`
-  - 결과: 통과
-- `py -m py_compile telegram_bot/bot.py telegram_bot/sender.py`
-  - 결과: 통과
-- `py main.py --test`
-  - 결과: 통과(콘솔 이모지 출력 정상)
-- `py send_today_recommendation.py`
-  - 결과: 통과(텔레그램 수동 추천 발송 완료)
-  - 로그 확인: 한농화성(011500) `price=25250 (realtime)` 등 스냅샷/출처/시각 정상 기록
-
-**Handoff**
-- **Done**
-  - 15:00 추천값의 시점 정합성(실시간 스냅샷 우선) + 메시지 시각 노출 + 과부하 완화 핵심 패치 완료.
-- **Not done**
-  - 추천 메시지 본문에 데이터 출처(`realtime/kiwoom_info/naver`)를 사용자에게 직접 노출하는 기능은 아직 미적용.
-  - `news_db` write 재시도(`database is locked`)는 아직 미적용.
-- **Next top 3**
-  1. 추천 메시지에 데이터 출처 표기 추가(운영 투명성 강화).
-  2. `news/news_db.py` write 락 재시도(짧은 backoff) 추가.
-  3. 15:00 추천 경로 E2E 테스트 스크립트(시각/가격/출처 자동검증) 작성.
-
----
-
 ## 2026-04-16
 
 ### 소리봇 전면 리모델링 시작 — GitHub 레포 분석 & 기반 구조 구축
@@ -557,229 +777,6 @@
 - GitHub = 코드 창고 / Railway = 그 창고에서 코드 가져다 실행하는 서버
 - 서버는 파일시스템이 재시작 시 초기화될 수 있어서, 세션 같은 상태값은 환경변수로 관리해야 함
 - 환경변수(.env)는 GitHub에 올리지 않고 Railway Variables에 따로 보관
-
----
-
----
-
-## 2026-04-21 — 이어서 (버그 수정)
-
-### 뉴스 중복 저장 버그 수정 (channel_reader.py)
-
-**변경 파일**
-- `news/channel_reader.py`
-
-**왜 변경했는지**
-- `channel_reader.py`가 뉴스 저장 시 `url=f"tg:{topic}:{hash(text)}"`를 사용했는데, Python 내장 `hash()`는 프로세스 재시작 시 값이 달라진다(hash randomization).
-- 서버 재배포(Railway 재시작) 또는 로컬 재실행 시 동일 메시지도 URL이 달라져 `news_db`의 `UNIQUE(url)` 제약이 물리게 되고, 뉴스가 계속 중복 쌓인다.
-- 이로 인해 `search_news()` 결과에 중복이 많아지고, AI 프롬프트가 비대해져 토큰 낭비가 발생한다.
-
-**핵심 수정 내용**
-- `hash(text)` → `hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]`로 교체.
-- 프로세스 재시작 여부와 관계없이 동일 텍스트는 동일 URL을 생성 → `INSERT OR IGNORE`가 실제로 중복을 막음.
-- `import hashlib` 추가.
-
-**리스크 / 롤백 포인트**
-- 기존 뉴스 데이터 호환성: 기존 URL은 그대로 유지되고, 새 메시지부터 stable hash가 적용됨. 충돌 없음.
-- SHA-256 → MD5로 낮추는 롤백은 1줄 교체로 가능.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/channel_reader.py`
-  - 결과: 통과
-- `python -c "import hashlib; t='테스트'; print(hashlib.sha256(t.encode()).hexdigest()[:16])"`
-  - 결과: 동일 텍스트 동일 digest 확인 (`bc19d3b3c9e45818`)
-
-**Handoff**
-- **Done**
-  - channel_reader.py stable hash 교체.
-- **Not done**
-  - backtest.py 월요일 날짜 버그.
-  - news_db.py write lock 재시도.
-  - sender.py HTML escaping.
-  - scheduler.py 중복 API 호출 제거.
-- **Next top 3**
-  1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
-  2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
-  3. `telegram_bot/sender.py` HTML special char escaping 추가.
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 2)
-
-### backtest.py 월요일 날짜 계산 버그 수정
-
-**변경 파일**
-- `stock/backtest.py`
-- `news/scheduler.py`
-
-**왜 변경했는지**
-- `evaluate_yesterday()`가 `(date.today() - timedelta(days=1)).isoformat()`로 고정되어 있어, 월요일 12:00 피드백이 실행되면 "일요일" 날짜를 조회한다.
-- 하지만 추천 기록은 "금요일" 15:00에 생성되므로 WHERE rec_date = '일요일'은 항상 빈 결과를 반환.
-- 이로 인해 월요일 아침 피드백이 "어제 추천 기록이 없습니다"라는 메시지만 전송되고 T+1 백테스트 + 학습 보고서가 전혀 생성되지 않는다.
-
-**핵심 수정 내용**
-- `evaluate_yesterday()` → `evaluate_yesterday(days_back: int = 1)`로 변경.
-- `target = (date.today() - timedelta(days=days_back)).isoformat()`로 조회 기준일 계산.
-- 평가 결과 dict에 `"rec_date": target` 추가 → `generate_learning_report`가 정확한 보고서 저장 날짜를 알 수 있게 함.
-- `generate_learning_report`에서 `report_date`를 `results[0].get("rec_date")`로 추출하여 `learning_reports` 테이블에 정확히 저장.
-- `scheduler.py` `job_noon_feedback`에서 `days_back = 3 if is_monday else 1`을 계산해 전달.
-
-**리스크 / 롤백 포인트**
-- 평일(화~금) 동작은 days_back=1로 기본값 유지 → 기존 동작에 영향 없음.
-- generate_learning_report가 results가 비어있을 때는 여전히 어제 날짜를 fallback으로 사용.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile stock/backtest.py news/scheduler.py`
-  - 결과: 통과
-- `python -c "from datetime import date, timedelta; print((date(2026,4,20)-timedelta(3)).isoformat())"`
-  - 결과: `2026-04-17` (월요일 기준 3일 전 = 금요일) 확인 완료.
-
-**Handoff**
-- **Done**
-  - backtest.py evaluate_yesterday days_back 파라미터 추가.
-  - scheduler.py 월요일 3일 전 전달 로직 추가.
-  - generate_learning_report report_date 정확화.
-- **Not done**
-  - news_db.py write lock 재시도.
-  - sender.py HTML escaping.
-  - scheduler.py 중복 API 호출 제거.
-- **Next top 3**
-  1. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
-  2. `telegram_bot/sender.py` HTML special char escaping 추가.
-  3. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 3)
-
-### news_db.py SQLite write lock 재시도 추가
-
-**변경 파일**
-- `news/news_db.py`
-
-**왜 변경했는지**
-- `channel_reader.py`(Telethon 이벤트 루프 스레드)와 `scheduler.py`/`bot.py`(executor 스레드)가 동시에 `news.db`에 쓰기를 시도하면 `sqlite3.OperationalError: database is locked`가 발생할 수 있다.
-- 특히 15:00 추천 시점에 스케줄러가 뉴스를 읽고, channel_reader가 실시간 속보를 저장하는 타이밍이 겹치면 저장이 유실된다.
-- devlog 이전 handoff에도 "news_db write 락 재시도 추가"가 남은 작업으로 기록되어 있었다.
-
-**핵심 수정 내용**
-- `_get_conn()`에서 `sqlite3.connect(DB_PATH, timeout=10.0)`로 busy timeout을 10초로 설정.
-- `save_news()`에 `sqlite3.OperationalError` 감지 + 최대 3회 재시도(0.2초 간격) 추가.
-- `INSERT OR IGNORE` + `FTS5 INSERT`를 하나의 트랜잭션(`conn.commit()`)으로 유지. lock이 풀리면 원자적으로 저장됨.
-
-**리스크 / 롤백 포인트**
-- timeout=10초는 대부분의 lock 상황에서 충분히 회복 가능. 만약 10초 내에도 lock이 풀리지 않으면 근본적인 동시성 문제가 있는 것이므로 로그 확인 필요.
-- 재시도 간격 0.2초는 channel_reader의 메시지 폭주 시에도 부담 없음.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/news_db.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - news_db.py timeout=10.0 설정.
-  - save_news() OperationalError 재시도 3회 추가.
-- **Not done**
-  - sender.py HTML escaping.
-  - scheduler.py 중복 API 호출 제거.
-  - screener enrich_stock 병렬화 검토.
-- **Next top 3**
-  1. `telegram_bot/sender.py` HTML special char escaping 추가.
-  2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
-  3. 추가 버그 색출 및 정리.
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 4)
-
-### sender.py HTML escaping 추가
-
-**변경 파일**
-- `telegram_bot/sender.py`
-
-**왜 변경했는지**
-- `send_error_alert()`가 traceback을 `<pre>` 태그 안에 그대로 넣는데, Python traceback에는 `<frozen importlib._bootstrap>` 같은 `<`, `>` 문자가 항상 포함된다.
-- Telegram `parse_mode="HTML"`에서 `<`가 태그로 인식되어 400 Bad Request를 반환하면서 오류 알림 자체가 전송 실패한다.
-- 실제로 오류가 났을 때 알림이 오지 않으면 장애를 인지하지 못하는 치명적 상황이 발생한다.
-
-**핵심 수정 내용**
-- `import html` 추가.
-- `send_error_alert()`에서 `str(error)[:300]`, `tb_str[:400]`, `context`에 `html.escape()` 적용.
-- `send_message()` 자체는 analyzer/scheduler에서 의도적으로 `<b>`, `<pre>` 등 HTML 태그를 포함한 텍스트를 전달하므로 수정하지 않음.
-
-**리스크 / 롤백 포인트**
-- escape 적용으로 인해 Telegram 메시지에 리터럴 `<`, `>`가 그대로 보이게 됨 — 이것이 의도된 동작(태그 파싱 에러 방지).
-- `send_message()`를 escape하면 기존 HTML 태그가 깨지므로 수정하지 않았음. 향후 외부 텍스트(뉴스 제목 등)를 `send_message()`로 직접 전달할 때는 호출처에서 escape 필요.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile telegram_bot/sender.py`
-  - 결과: 통과
-- `python -c "import html; print(html.escape('<frozen importlib._bootstrap>'))"`
-  - 결과: `&lt;frozen importlib._bootstrap&gt;` (정상 escape 확인)
-
-**Handoff**
-- **Done**
-  - sender.py send_error_alert HTML escape 적용.
-- **Not done**
-  - scheduler.py 중복 API 호출 제거.
-  - screener enrich_stock 병렬화 검토.
-  - 추가 버그 색출.
-- **Next top 3**
-  1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
-  2. 추가 버그 색출 및 정리.
-  3. E2E 테스트 스크립트 작성 검토.
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 5)
-
-### scheduler.py 중복 API 호출 제거 + data.py 키움 fallback 조건 버그 수정
-
-**변경 파일**
-- `stock/theme_scanner.py`
-- `news/scheduler.py`
-- `stock/data.py`
-
-**왜 변경했는지 (중복 호출)**
-- `job_swing_recommendation`이 `get_rising_themes()`를 3번 호출했다:
-  1. `get_top_theme_stocks` 낶부
-  2. 테마 뉴스 수집용
-  3. 헤더 메시지용
-- 네이버 금융 테마 페이지를 동일 내용으로 3번 스크래핑하는 불필요한 대역폭 낭비 + 요청 실패 확률 3배.
-
-**핵심 수정 내용 (중복 호출)**
-- `theme_scanner.py` `get_top_theme_stocks()`에 `themes: list[dict] = None` 파라미터 추가. 외부에서 전달하면 낶부 `get_rising_themes()` 호출을 생략.
-- `scheduler.py`에서 `themes`를 먼저 한 번 얻고, `get_top_theme_stocks(themes=themes)` / 테마 뉴스 루프 / 헤더 메시지에 동일 객체 재사용.
-
-**왜 변경했는지 (키움 fallback 조건)**
-- `kiwoom_api.py`의 `get_fundamental()`은 PER/PBR 필드를 제공하지 않아 항상 `per=0, pbr=0`을 반환한다.
-- `data.py` `get_fundamental()`에서 `if result.get("per") or result.get("pbr") or result.get("market_cap"):` 조건 때문에 `market_cap`만 있어도 True가 되어 analyzer 프롬프트에 "PER 0 / PBR 0"이 주입된다.
-- 이로 인해 AI가 "PER이 0이라서 저평가" 같은 황당한 분석을 할 수 있다.
-
-**핵심 수정 내용 (키움 fallback)**
-- `data.py` 조건을 `if result.get("per") or result.get("pbr"):`로 변경.
-- PER/PBR이 0이면 네이버 fallback으로 정확한 값을 가져온다. 네이버 fallback은 market_cap도 함께 계산하므로 정보 손실 없음.
-
-**리스크 / 롤백 포인트**
-- `get_top_theme_stocks` 인터페이스 변경: 기본값 `themes=None`으로 하위호환 유지. 기존 코드 수정 불필요.
-- `data.py` 변경: 네이버 integration API가 실패하면 빈 dict 반환. 기존 동작과 동일.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile stock/theme_scanner.py news/scheduler.py stock/data.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - scheduler.py get_rising_themes 중복 호출 제거 (3번 → 1번).
-  - data.py get_fundamental 키움 fallback 조건 수정 (market_cap 제거).
-- **Not done**
-  - 추가 버그 색출 및 정리 (이어서 진행).
-  - E2E 테스트 스크립트 작성 검토.
-- **Next top 3**
-  1. 추가 발견 버그 정리 및 수정.
-  2. screener enrich_stock 병렬화 검토.
-  3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
-
 
 ---
 
