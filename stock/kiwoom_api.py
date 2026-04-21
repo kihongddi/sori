@@ -132,8 +132,15 @@ def _call(api_id: str, endpoint: str, data: dict,
         "next-key": next_key,
         "api-id": api_id,
     }
-    res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
-    res.raise_for_status()
+    for _attempt in range(3):
+        res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
+        if res.status_code == 429:
+            wait = int(res.headers.get("Retry-After", "3"))
+            logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/3]", api_id, wait, _attempt + 1)
+            _time.sleep(min(wait, 10))
+            continue
+        res.raise_for_status()
+        break
     body = res.json()
 
     rc = body.get("return_code")
@@ -521,6 +528,63 @@ def get_investor_trading_top(market: str = "000", limit: int = 20) -> list[dict]
             "indiv": _parse_int(item.get("ind_invsr")),
         })
     return results
+
+
+# ─────────────────────────────────────────
+# 뉴스 (HTS 뉴스 수집)
+# ─────────────────────────────────────────
+# 키움 코딩 어시스턴트에서 확인 필요:
+#   - 종목별 뉴스: api-id = ka10079 ? (엔드포인트 /api/dostk/news 예상)
+#   - 시장 전체 뉴스: 별도 api-id
+#
+# 아래는 공통 패턴 기반 스텁 — 실제 api-id/필드명 확인 후 수정 필요
+
+_NEWS_API_ID  = "ka10079"          # ← 코딩 어시스턴트로 확인할 것
+_NEWS_ENDPOINT = "/api/dostk/news" # ← 확인 필요
+
+def get_stock_news(code: str, limit: int = 10) -> list[dict]:
+    """
+    종목별 HTS 뉴스 조회.
+    ※ api-id / 필드명은 키움 코딩 어시스턴트 확인 후 업데이트 필요.
+
+    반환: [{"title": str, "date": str, "source": str, "url": str}, ...]
+    """
+    try:
+        body = _call(_NEWS_API_ID, _NEWS_ENDPOINT, {"stk_cd": code})
+        news_list = body.get("news_list", body.get("list", []))
+        results = []
+        for item in news_list[:limit]:
+            results.append({
+                "title":  item.get("news_title", item.get("title", "")).strip(),
+                "date":   item.get("news_dt",    item.get("date",  "")).strip(),
+                "source": item.get("media_nm",   item.get("source","")).strip(),
+                "url":    item.get("url",         "").strip(),
+            })
+        return results
+    except Exception as e:
+        logger.warning("키움 뉴스 조회 실패 (%s): %s", code, e)
+        return []
+
+
+def get_market_news(limit: int = 20) -> list[dict]:
+    """
+    시장 전체 뉴스 조회 (아침 브리핑용).
+    ※ api-id 키움 코딩 어시스턴트 확인 필요.
+    """
+    try:
+        body = _call(_NEWS_API_ID, _NEWS_ENDPOINT, {})
+        news_list = body.get("news_list", body.get("list", []))
+        results = []
+        for item in news_list[:limit]:
+            results.append({
+                "title":  item.get("news_title", item.get("title", "")).strip(),
+                "date":   item.get("news_dt",    item.get("date",  "")).strip(),
+                "source": item.get("media_nm",   item.get("source","")).strip(),
+            })
+        return results
+    except Exception as e:
+        logger.warning("키움 시장 뉴스 조회 실패: %s", e)
+        return []
 
 
 # ─────────────────────────────────────────

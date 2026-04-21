@@ -30,45 +30,88 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     1. 전날 추천 종목 T+1 백테스트 결과 (있으면)
     2. 학습 보고서
     3. 뉴스 요약 (전날 15:00 이후 ~ 오늘 07:00)
+
+    ※ 각 섹션 독립 try/except — 백테스트 실패해도 뉴스 요약은 반드시 전송
     """
-    # 1. 백테스트 평가
-    from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
+    await _run_sync(send_message, "☀️ <b>[아침 리뷰]</b> 시작합니다...")
 
-    results = await _run_sync(evaluate_yesterday)
-    if results:
-        report = await _run_sync(get_report, 7)
-        if report:
-            await _run_sync(send_message, report)
+    # ── 1. 백테스트 평가 ─────────────────────────────────────
+    try:
+        from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
 
-        learning = await _run_sync(generate_learning_report, results)
-        if learning:
-            header = "🎓 <b>[학습 보고서]</b> 어제 추천 분석\n\n"
-            full = header + learning
-            chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
-            for chunk in chunks:
-                await _run_sync(send_message, chunk)
+        results = await _run_sync(evaluate_yesterday)
+        if results:
+            report = await _run_sync(get_report, 7)
+            if report:
+                await _run_sync(send_message, report)
 
-    # 2. 뉴스 요약 (월요일이면 주말 뉴스 포함)
-    from news.news_db import get_today_news, get_news_since
+            learning = await _run_sync(generate_learning_report, results)
+            if learning:
+                header = "🎓 <b>[학습 보고서]</b> 어제 추천 분석\n\n"
+                full = header + learning
+                chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
+                for chunk in chunks:
+                    await _run_sync(send_message, chunk)
+        else:
+            await _run_sync(send_message, "📋 어제 추천 종목이 없어 백테스트 생략")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        await _run_sync(send_message, f"⚠️ 백테스트 섹션 오류 (뉴스 요약은 계속): {e}")
 
-    now = datetime.now(tz=_KST)
-    is_monday = now.weekday() == 0
+    # ── 2. 뉴스 요약 ──────────────────────────────────────────
+    try:
+        from news.news_db import get_today_news, get_news_since, save_news
 
-    if is_monday:
-        news = await _run_sync(get_news_since, 3, 200)  # 금요일~일요일
-        news_label = "주말 뉴스 요약"
-    else:
-        news = await _run_sync(get_today_news, 50)
-        news_label = "아침 뉴스 요약"
+        now = datetime.now(tz=_KST)
+        is_monday = now.weekday() == 0
 
-    if news:
-        texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
-        if texts:
-            summary = await _run_sync(summarize_catchup, texts)
-            if summary:
-                await _run_sync(send_message,
-                    f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}"
-                )
+        if is_monday:
+            news = await _run_sync(get_news_since, 3, 200)  # 금요일~일요일
+            news_label = "주말 뉴스 요약"
+        else:
+            news = await _run_sync(get_today_news, 50)
+            news_label = "아침 뉴스 요약"
+
+        # ── 키움 HTS 뉴스 보강 ────────────────────────────
+        try:
+            from stock.kiwoom_api import get_market_news
+            kw_news = await _run_sync(get_market_news, 20)
+            for kn in kw_news:
+                if kn.get("title"):
+                    await _run_sync(save_news,
+                        kn["title"], "", kn.get("source", "키움HTS"),
+                        kn.get("url", kn["title"]),  # url 없으면 title로 중복 방지
+                        ["키움뉴스"],
+                    )
+            if kw_news:
+                # 방금 저장한 것 포함해서 다시 조회
+                if is_monday:
+                    news = await _run_sync(get_news_since, 3, 200)
+                else:
+                    news = await _run_sync(get_today_news, 50)
+        except Exception as _ke:
+            logger.warning("키움 HTS 뉴스 보강 실패 (계속 진행): %s", _ke)
+
+        if news:
+            texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
+            if texts:
+                summary = await _run_sync(summarize_catchup, texts)
+                if summary:
+                    await _run_sync(send_message,
+                        f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}"
+                    )
+                else:
+                    await _run_sync(send_message, f"📰 <b>[{news_label}]</b> {len(texts)}건 수집됐으나 AI 요약 실패")
+        else:
+            await _run_sync(send_message,
+                "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"
+                "채널 리더 실행 여부 및 키움 HTS 뉴스 API 확인 필요"
+            )
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        await _run_sync(send_message, f"❌ 뉴스 요약 오류: {e}")
 
 
 

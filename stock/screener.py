@@ -170,7 +170,7 @@ def _calc_execution_strength_fallback(row) -> float:
         return 50.0
 
 
-def enrich_stock(stock: dict) -> dict:
+def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     """키움 API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
     code     = stock["stock_code"]
     enriched = dict(stock)
@@ -187,6 +187,7 @@ def enrich_stock(stock: dict) -> dict:
                 enriched["trading_value"]     = tv
                 enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
                 enriched["volume"]            = info.get("volume", 0)
+                enriched["prev_volume"]       = info.get("prev_volume", 0)
                 enriched["current_price"]     = info.get("price", 0)
                 shares = info.get("shares", 0)
                 cap = shares * info.get("price", 0)
@@ -233,8 +234,12 @@ def enrich_stock(stock: dict) -> dict:
     enriched["execution_strength"] = _get_buy_ratio(code)
 
     # ── 투자자 수급 (외국인/기관/개인 raw int) ──
+    # investor_cache가 있으면 API 재호출 없이 캐시 사용 (rate limit 방지)
     try:
-        inv_raw = get_investor_trading_raw(code, days=3)
+        if investor_cache is not None and code in investor_cache:
+            inv_raw = investor_cache[code]
+        else:
+            inv_raw = get_investor_trading_raw(code, days=3)
         enriched["inv_foreign"] = inv_raw.get("foreign", 0)
         enriched["inv_inst"]    = inv_raw.get("inst", 0)
         enriched["inv_indiv"]   = inv_raw.get("indiv", 0)
@@ -279,13 +284,25 @@ def enrich_stock(stock: dict) -> dict:
                 enriched["rsi"] = 50.0  # 데이터 부족 시 중립
         else:
             enriched.setdefault("execution_strength", 50.0)
-            enriched.setdefault("volume_ratio20", 0)
+            # OHLCV 없어도 ka10007 오늘/전일 거래량으로 비율 근사
+            _tv = enriched.get("volume", 0)
+            _pv = enriched.get("prev_volume", 0)
+            if _pv > 0 and _tv > 0:
+                enriched.setdefault("volume_ratio20", round(_tv / _pv, 2))
+            else:
+                enriched.setdefault("volume_ratio20", 0)
             enriched["above_ma5"] = True
             enriched["rsi"] = 50.0
     except Exception as e:
         logger.warning("OHLCV enrich 실패 (%s): %s", code, e)
         enriched.setdefault("execution_strength", 50.0)
-        enriched.setdefault("volume_ratio20", 0)
+        # OHLCV 완전 실패 — ka10007 오늘/전일 거래량 비율 근사
+        _tv = enriched.get("volume", 0)
+        _pv = enriched.get("prev_volume", 0)
+        if _pv > 0 and _tv > 0:
+            enriched.setdefault("volume_ratio20", round(_tv / _pv, 2))
+        else:
+            enriched.setdefault("volume_ratio20", 0)
         enriched["above_ma5"] = True
         enriched["rsi"] = 50.0
 
@@ -335,10 +352,34 @@ def screen_stocks(
     filtered_out  = []
     total = len(candidates)
 
+    # ── ka10066 투자자별 전 종목 1회 사전 로드 ──────────────────────────
+    # 종목마다 연속조회(수백 건) 반복 시 429 Rate Limit → OHLCV 실패 연쇄 방지
+    investor_cache: dict = {}
+    try:
+        from stock import kiwoom_api as kw
+        from config import KIWOOM_APP_KEY
+        if KIWOOM_APP_KEY:
+            _items = kw._call_all(
+                "ka10066", "/api/dostk/mrkcond",
+                {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
+                list_key="opaf_invsr_trde",
+            )
+            for _item in _items:
+                _c = _item.get("stk_cd", "").strip().split("_")[0]
+                if _c:
+                    investor_cache[_c] = {
+                        "foreign": kw._parse_int(_item.get("frgnr_invsr")),
+                        "inst":    kw._parse_int(_item.get("orgn")),
+                        "indiv":   kw._parse_int(_item.get("ind_invsr")),
+                    }
+            logger.info("ka10066 사전 로드 완료: %d종목", len(investor_cache))
+    except Exception as _e:
+        logger.warning("ka10066 사전 로드 실패: %s — 종목별 API 조회로 fallback", _e)
+
     for i, stock in enumerate(candidates, 1):
         name = stock.get("name", stock.get("stock_code"))
         logger.info("스크리닝 중 (%d/%d): %s", i, total, name)
-        e = enrich_stock(stock)
+        e = enrich_stock(stock, investor_cache=investor_cache)
 
         tv  = e.get("trading_value", 0)
         vr  = e.get("volume_ratio20", 0)
