@@ -25,6 +25,8 @@ WATCH_CHANNELS = [
     "@FastStockNewsUSA",    # 미국 주식 속보
     "@bornlupin",           # 속보
     "@insidertracking",     # 내부자 거래 추적
+    "@quantum_ALGO",        # 퀀트/알고 매매 신호
+    "@corevalue",           # 가치투자 분석
 ]
 
 CHANNEL_TOPIC = {
@@ -33,6 +35,8 @@ CHANNEL_TOPIC = {
     "faststocknewsusa": "미국 속보",
     "bornlupin":        "속보",
     "insidertracking":  "프리마켓 뉴스",
+    "quantum_algo":     "퀀트알고",
+    "corevalue":        "가치분석",
 }
 
 _client = None

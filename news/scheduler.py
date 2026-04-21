@@ -2,17 +2,22 @@
 # 자동 스케줄 관리 — 평일만 실행 (주말 휴장)
 #
 # 타임라인 (월~금):
-#   07:00 — 아침 리뷰 (전날 추천 백테스트 + 학습 보고서 + 뉴스 요약)
-#            ※ 월요일은 주말(토~일) 뉴스까지 포함
-#   14:00 — 뉴스 다이제스트 (AI 종목별 호재/악재 맵)
-#   15:00 — 오버나이트 스윙 종목 추천 (테마 + 뉴스 + 학습 반영)
+#   07:00 — 아침 뉴스 요약 (밤새 텔레그램 채널 뉴스 요약, raw 전송 없음)
+#            ※ 월요일은 금~일 주말 뉴스 포함
+#   12:00 — 어제 추천 피드백 (T+1 백테스트 + 학습 보고서)
+#            ※ 월요일은 금요일 추천 기준 (주말 건너뜀)
+#   14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음, 15:00 스크리너에서 활용)
+#   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
 
 import asyncio
+import logging
 from datetime import time, datetime
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message
 import pytz
+
+logger = logging.getLogger("sori.scheduler")
 
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
@@ -26,54 +31,27 @@ def _run_sync(func, *args):
 
 async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     """
-    매일 07:00 — 아침 리뷰
-    1. 전날 추천 종목 T+1 백테스트 결과 (있으면)
-    2. 학습 보고서
-    3. 뉴스 요약 (전날 15:00 이후 ~ 오늘 07:00)
-
-    ※ 각 섹션 독립 try/except — 백테스트 실패해도 뉴스 요약은 반드시 전송
+    매일 07:00 — 아침 뉴스 요약
+    밤새(어제 15:00 이후) 텔레그램 채널에서 수집된 뉴스를 AI 요약 후 전송.
+    raw 뉴스 전송 없음 — 요약본만.
+    ※ 백테스트/피드백은 12:00 job으로 분리됨.
     """
-    await _run_sync(send_message, "☀️ <b>[아침 리뷰]</b> 시작합니다...")
-
-    # ── 1. 백테스트 평가 ─────────────────────────────────────
     try:
-        from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
-
-        results = await _run_sync(evaluate_yesterday)
-        if results:
-            report = await _run_sync(get_report, 7)
-            if report:
-                await _run_sync(send_message, report)
-
-            learning = await _run_sync(generate_learning_report, results)
-            if learning:
-                header = "🎓 <b>[학습 보고서]</b> 어제 추천 분석\n\n"
-                full = header + learning
-                chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
-                for chunk in chunks:
-                    await _run_sync(send_message, chunk)
-        else:
-            await _run_sync(send_message, "📋 어제 추천 종목이 없어 백테스트 생략")
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        await _run_sync(send_message, f"⚠️ 백테스트 섹션 오류 (뉴스 요약은 계속): {e}")
-
-    # ── 2. 뉴스 요약 ──────────────────────────────────────────
-    try:
-        from news.news_db import get_today_news, get_news_since, save_news
+        from news.news_db import get_news_since, save_news
 
         now = datetime.now(tz=_KST)
         is_monday = now.weekday() == 0
 
         if is_monday:
-            news = await _run_sync(get_news_since, 3, 200)  # 금요일~일요일
-            news_label = "주말 뉴스 요약"
+            # 월요일: 금~일 3일치 (주말 동안 쌓인 것)
+            news = await _run_sync(get_news_since, 3, 200)
+            news_label = "주말 뉴스 요약 (금~일)"
         else:
-            news = await _run_sync(get_today_news, 50)
-            news_label = "아침 뉴스 요약"
+            # 화~금: 어제 15:00 이후 ~ 지금 (약 16시간)
+            news = await _run_sync(get_news_since, 1, 100)
+            news_label = "밤새 뉴스 요약"
 
-        # ── 키움 HTS 뉴스 보강 ────────────────────────────
+        # ── 키움 HTS 뉴스 보강 (api-id 확인 후 활성화) ──
         try:
             from stock.kiwoom_api import get_market_news
             kw_news = await _run_sync(get_market_news, 20)
@@ -81,15 +59,13 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
                 if kn.get("title"):
                     await _run_sync(save_news,
                         kn["title"], "", kn.get("source", "키움HTS"),
-                        kn.get("url", kn["title"]),  # url 없으면 title로 중복 방지
-                        ["키움뉴스"],
+                        kn.get("url", kn["title"]), ["키움뉴스"],
                     )
             if kw_news:
-                # 방금 저장한 것 포함해서 다시 조회
                 if is_monday:
                     news = await _run_sync(get_news_since, 3, 200)
                 else:
-                    news = await _run_sync(get_today_news, 50)
+                    news = await _run_sync(get_news_since, 1, 100)
         except Exception as _ke:
             logger.warning("키움 HTS 뉴스 보강 실패 (계속 진행): %s", _ke)
 
@@ -102,28 +78,80 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
                         f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}"
                     )
                 else:
-                    await _run_sync(send_message, f"📰 <b>[{news_label}]</b> {len(texts)}건 수집됐으나 AI 요약 실패")
+                    from telegram_bot.sender import send_error_alert
+                    await _run_sync(send_error_alert, "아침 뉴스 AI 요약 실패",
+                                    Exception("summarize_catchup 반환값 없음"))
         else:
             await _run_sync(send_message,
                 "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"
-                "채널 리더 실행 여부 및 키움 HTS 뉴스 API 확인 필요"
+                "채널 리더(channel_reader.py)가 실행 중인지 확인 필요"
             )
     except Exception as e:
         import traceback
-        traceback.print_exc()
-        await _run_sync(send_message, f"❌ 뉴스 요약 오류: {e}")
+        from telegram_bot.sender import send_error_alert
+        await _run_sync(send_error_alert, "07:00 아침 뉴스 요약 오류", e, traceback.format_exc()[-600:])
+
+
+async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
+    """
+    매일 12:00 — 어제 추천 피드백
+    어제 15:00에 추천한 종목이 오늘 장에서 어떻게 됐는지 분석.
+    ※ 월요일은 금요일 추천 기준 (주말 이틀 건너뜀)
+    """
+    try:
+        from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
+
+        now = datetime.now(tz=_KST)
+        is_monday = now.weekday() == 0
+        day_label = "금요일" if is_monday else "어제"
+
+        await _run_sync(send_message,
+            f"📋 <b>[12:00 피드백]</b> {day_label} 추천 종목 결과 분석 중..."
+        )
+
+        results = await _run_sync(evaluate_yesterday)
+        if not results:
+            await _run_sync(send_message,
+                f"📋 <b>[피드백]</b> {day_label} 추천 기록이 없습니다.\n"
+                "어제 15:00 추천이 실행됐는지 확인하세요."
+            )
+            return
+
+        # 성적표
+        report = await _run_sync(get_report, 7)
+        if report:
+            await _run_sync(send_message, report)
+
+        # 학습 보고서
+        learning = await _run_sync(generate_learning_report, results)
+        if learning:
+            header = f"🎓 <b>[학습 보고서]</b> {day_label} 추천 분석\n\n"
+            full = header + learning
+            chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
+            for chunk in chunks:
+                await _run_sync(send_message, chunk)
+
+    except Exception as e:
+        import traceback
+        from telegram_bot.sender import send_error_alert
+        await _run_sync(send_error_alert, "12:00 피드백 오류", e, traceback.format_exc()[-600:])
 
 
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
-    """매일 14:50 — 뉴스 다이제스트 생성 (AI 1회 호출)."""
-    from news.digest import build_daily_digest, get_digest_summary
-
-    digest = await _run_sync(build_daily_digest)
-    if digest:
-        summary = get_digest_summary()
-        await _run_sync(send_message, summary)
+    """
+    매일 14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음).
+    15:00 스크리너의 뉴스 감성 분석(호재/악재)에 활용됨.
+    """
+    try:
+        from news.digest import build_daily_digest
+        await _run_sync(build_daily_digest)
+        logger.info("뉴스 다이제스트 빌드 완료 (15:00 스크리너에서 활용)")
+    except Exception as e:
+        import traceback
+        from telegram_bot.sender import send_error_alert
+        await _run_sync(send_error_alert, "14:50 뉴스 다이제스트 빌드 오류", e, traceback.format_exc()[-400:])
 
 
 async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
@@ -153,7 +181,21 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             await _run_sync(send_message, "⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
             return
 
-        # 2. 스크리닝 (메인 + 고위험 + 하드 제외)
+        # 2. 오늘 상승 테마 뉴스 수집 → news_db 저장 (AI 분석 시 search_news()에서 활용)
+        try:
+            from news.theme_news import collect_news_for_theme
+            themes_for_news = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=3.0, limit=5))
+            total_theme_news = 0
+            for t in themes_for_news:
+                kw = t.get("keyword", "")
+                if kw:
+                    cnt = await loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8))
+                    total_theme_news += cnt
+            logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
+        except Exception as _te:
+            logger.warning("테마 뉴스 수집 실패 (계속 진행): %s", _te)
+
+        # 3. 스크리닝 (메인 + 고위험 + 하드 제외)
         from stock.screener import screen_stocks
         buckets = await loop.run_in_executor(
             None, lambda: screen_stocks(candidates, main_top_n=5, high_risk_top_n=3)
@@ -176,7 +218,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        # 3. 오늘 상승 테마 요약 헤더
+        # 4. 오늘 상승 테마 요약 헤더
         themes = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=3.0, limit=5))
         theme_summary = "\n".join(
             f"  #{t['rank']} {t['keyword']} <b>{t['diff']:+.1f}%</b>"
@@ -198,7 +240,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         )
         await _run_sync(send_message, header)
 
-        # 4. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
+        # 5. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
         from stock.analyzer import analyze_swing
         from news.news_db import search_news
         from stock.backtest import record_recommendation
@@ -350,8 +392,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
     except Exception as e:
         import traceback
-        traceback.print_exc()
-        await _run_sync(send_message, f"❌ 추천 생성 중 오류: {e}")
+        from telegram_bot.sender import send_error_alert
+        await _run_sync(send_error_alert, "15:00 오버나이트 추천 오류", e, traceback.format_exc()[-600:])
 
 
 def _get_today_str() -> str:
@@ -364,12 +406,15 @@ def _get_today_str() -> str:
 def setup_jobs(application):
     job_queue = application.job_queue
 
-    job_queue.run_daily(job_morning_review,       time=time(7, 0,   tzinfo=_KST), days=_WEEKDAYS, name="아침리뷰")
-    job_queue.run_daily(job_news_digest,          time=time(14, 0,  tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+    job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+    job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
+    job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
 
     print("✅ 자동 스케줄 등록 완료! (평일만 실행)")
-    print("   - 07:00 아침 리뷰 (전날 추천 백테스트 + 학습 보고서 + 뉴스 요약)")
-    print("   -        ※ 월요일은 주말 뉴스 포함")
-    print("   - 14:00 뉴스 다이제스트 (AI 종목별 호재/악재)")
-    print("   - 15:00 오버나이트 스윙 종목 추천")
+    print("   - 07:00 아침 뉴스 요약 (밤새 채널 뉴스 AI 요약 전송)")
+    print("   -        ※ 월요일은 금~일 주말 뉴스 포함")
+    print("   - 12:00 정오 피드백 (어제 추천 T+1 백테스트 + 학습 보고서)")
+    print("   -        ※ 월요일은 금요일 추천 기준")
+    print("   - 14:50 뉴스 다이제스트 내부 빌드 (메시지 전송 없음)")
+    print("   - 15:00 오버나이트 스윙 종목 추천 (테마뉴스 수집 → 스크리닝 → AI 분석)")
