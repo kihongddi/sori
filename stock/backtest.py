@@ -56,8 +56,7 @@ def _init_db():
                     inv_foreign    INTEGER,
                     inv_inst       INTEGER,
                     inv_indiv      INTEGER,
-                    news_sentiment TEXT,
-                    news_reason    TEXT,
+                    news_issues    TEXT,
                     risk_warnings  TEXT,
                     stock_diff     REAL,
                     t1_open        REAL,
@@ -98,8 +97,7 @@ def _init_db():
                 "inv_foreign":    "INTEGER DEFAULT 0",
                 "inv_inst":       "INTEGER DEFAULT 0",
                 "inv_indiv":      "INTEGER DEFAULT 0",
-                "news_sentiment": "TEXT DEFAULT ''",
-                "news_reason":    "TEXT DEFAULT ''",
+                "news_issues":    "TEXT DEFAULT '[]'",
                 "risk_warnings":  "TEXT DEFAULT '[]'",
                 "stock_diff":     "REAL DEFAULT 0",
                 "t1_low":         "REAL",
@@ -133,9 +131,9 @@ def record_recommendation(stock: dict, rec_date: str = None):
             (rec_date, stock_code, stock_name, theme, bucket,
              entry_price, screen_score, catchup_gap, trading_value,
              rsi, volume_ratio, inv_foreign, inv_inst, inv_indiv,
-             news_sentiment, news_reason, risk_warnings, stock_diff,
+             news_issues, risk_warnings, stock_diff,
              created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 rec_date,
                 stock.get("stock_code", ""),
@@ -151,8 +149,7 @@ def record_recommendation(stock: dict, rec_date: str = None):
                 stock.get("inv_foreign", 0),
                 stock.get("inv_inst", 0),
                 stock.get("inv_indiv", 0),
-                stock.get("news_sentiment", ""),
-                stock.get("news_reason", ""),
+                json.dumps(stock.get("news_issues", []), ensure_ascii=False),
                 json.dumps(stock.get("risk_warnings", []), ensure_ascii=False),
                 stock.get("stock_diff", 0),
                 datetime.now().isoformat(),
@@ -178,7 +175,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
             """SELECT id, stock_code, stock_name, entry_price, bucket, theme,
                       screen_score, catchup_gap, rsi, volume_ratio,
                       inv_foreign, inv_inst, inv_indiv,
-                      news_sentiment, news_reason, risk_warnings, stock_diff
+                      news_issues, risk_warnings, stock_diff
             FROM recommendations WHERE rec_date = ? AND evaluated = 0""",
             (target,)
         ).fetchall()
@@ -193,7 +190,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
             (row_id, code, name, entry, bucket, theme,
              score, gap, rsi, vr,
              inv_f, inv_i, inv_d,
-             news_sent, news_reason, risk_warn, stock_diff) = row
+             news_issues, risk_warn, stock_diff) = row
             try:
                 df = get_ohlcv(code, days=5)
                 if df.empty or len(df) < 1:
@@ -235,7 +232,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                     "screen_score": score, "catchup_gap": gap,
                     "rsi": rsi, "volume_ratio": vr,
                     "inv_foreign": inv_f, "inv_inst": inv_i, "inv_indiv": inv_d,
-                    "news_sentiment": news_sent, "news_reason": news_reason,
+                    "news_issues": json.loads(news_issues) if news_issues else [],
                     "risk_warnings": risk_warn, "stock_diff": stock_diff,
                     "rec_date": target,
                 })
@@ -270,6 +267,8 @@ def generate_learning_report(results: list[dict]) -> str | None:
     for r in results:
         icon = "O" if r["return_pct"] > 0 else "X"
         warnings = r.get("risk_warnings", "[]")
+        issues = r.get('news_issues', [])
+        issues_str = ', '.join(issues) if issues else '없음'
         stock_details.append(
             f"[{icon}] {r['name']} ({r['theme']}) [{r['bucket']}]\n"
             f"  진입가 {r['entry']:,.0f} -> T+1종가 {r['t1_close']:,.0f} ({r['return_pct']:+.2f}%)\n"
@@ -277,7 +276,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
             f"  스크리너: score={r['screen_score']}, RSI={r['rsi']}, "
             f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
-            f"  뉴스: {r['news_sentiment']}({r['news_reason']})\n"
+            f"  뉴스 이슈: {issues_str}\n"
             f"  당일등락: {r.get('stock_diff',0):+.1f}% / 경고: {warnings}\n"
             f"  목표1(+3%) {'도달' if r['hit_target1'] else '미달'} / 손절(-5%) {'터치' if r['hit_stop'] else '안전'}"
         )

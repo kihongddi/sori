@@ -504,14 +504,29 @@ def screen_stocks(
             continue
 
         # ════════════════════════════════════
-        # 뉴스 다이제스트 조회
+        # 뉴스 다이제스트 조회 (이슈/키워드 기반)
         # ════════════════════════════════════
         news_info = lookup_news_digest(name)
-        e["news_sentiment"] = news_info.get("sentiment", "없음") if news_info else "없음"
-        e["news_reason"]    = news_info.get("reason", "") if news_info else ""
+        issues = news_info.get("issues", []) if news_info else []
+        e["news_issues"] = issues
+        e["news_summary"] = news_info.get("summary", "") if news_info else ""
+
+        # 뉴스 기반 리스크 체크
+        RISK_KEYWORDS = {
+            "유상증자", "유증", "오너리스크", "불법", "조사", "압수수색",
+            "회생", "파산", "손실", "적자", "분식회계", "배임", "횡령",
+            "감사보고", "제재", "소송", "배상", "청구", "상장폐지", "퇴출",
+        }
+        news_risks = []
+        for issue in issues:
+            for rk in RISK_KEYWORDS:
+                if rk in issue:
+                    news_risks.append(issue)
+                    break
 
         # ════════════════════════════════════
         # 점수 계산 (하드 통과한 종목만)
+        # 뉴스 sentiment 가감점 제거 — 순수 기술/수급 지표만 반영
         # ════════════════════════════════════
         supply_score = 0
         if inv_f > 0:
@@ -519,20 +534,12 @@ def screen_stocks(
         if inv_i > 0:
             supply_score += 15
 
-        # 뉴스 가산/감점
-        news_score = 0
-        if e["news_sentiment"] == "호재":
-            news_score = 10
-        elif e["news_sentiment"] == "악재":
-            news_score = -5
-
         score = (
-            supply_score * 0.25 +
-            max(0, gap) * 0.15 +
-            min(100, tv / 1_000_000_000) * 0.20 +
+            supply_score * 0.30 +
+            max(0, gap) * 0.20 +
+            min(100, tv / 1_000_000_000) * 0.25 +
             min(100, vr * 20) * 0.15 +
-            es * 0.10 +
-            news_score * 0.15                              # 뉴스 반영 15%
+            es * 0.10
         )
         e["screen_score"] = round(score, 1)
 
@@ -545,8 +552,8 @@ def screen_stocks(
             warnings.append(f"RSI {rsi:.1f} 과매수")
         if stock_diff >= HIGH_DAILY_GAIN:
             warnings.append(f"당일 {stock_diff:+.1f}% 급등")
-        if e["news_sentiment"] == "악재":
-            warnings.append(f"뉴스 악재: {e['news_reason']}")
+        if news_risks:
+            warnings.append(f"뉴스 리스크: {', '.join(news_risks[:3])}")
 
         if warnings:
             e["bucket"] = "high_risk"

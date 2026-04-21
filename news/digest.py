@@ -1,10 +1,10 @@
 # news/digest.py
-# 뉴스 다이제스트 — 하루 1회 AI 요약으로 "종목별 호재/악재 맵" 생성
+# 뉴스 다이제스트 — 하루 1회 AI 요약으로 "종목별 이슈/키워드 맵" 생성
 #
 # 흐름:
 #   1. 채널리더가 하루종일 뉴스 수집 → news_db 저장
 #   2. 14:50 build_daily_digest() 호출 → AI가 뉴스를 종목별로 분류
-#   3. 15:00 스크리너에서 get_digest() 조회 → 악재 종목 고위험, 호재 종목 가산점
+#   3. 15:00 스크리너에서 get_digest() 조회 → 리스크 키워드 종목 필터링/경고
 #
 # 토큰: 하루 1회 호출 (뉴스 100건 기준 ~2000 토큰)
 
@@ -99,9 +99,9 @@ def build_daily_digest() -> dict:
 
     logger.info("뉴스 다이제스트 생성: %d종목 분류 (뉴스 %d건 기반)", len(digest), len(news_items))
     for name, info in digest.items():
-        logger.info("  %s %s: %s",
-                     "+" if info.get("sentiment") == "호재" else "-" if info.get("sentiment") == "악재" else "=",
-                     name, info.get("reason", ""))
+        issues = info.get("issues", [])
+        summary = info.get("summary", "")
+        logger.info("  %s: %s | 이슈: %s", name, summary, ", ".join(issues) if issues else "-")
 
     return digest
 
@@ -120,7 +120,7 @@ def get_digest() -> dict:
 def lookup_stock(stock_name: str) -> dict | None:
     """
     특정 종목의 다이제스트 조회.
-    반환: {"sentiment": "호재|악재|중립", "reason": "..."} 또는 None
+    반환: {"issues": ["키워드1", ...], "summary": "..."} 또는 None
 
     종목명이 정확히 매칭 안 되면 부분 매칭 시도.
     """
@@ -148,9 +148,11 @@ def get_digest_summary() -> str:
 
     lines = ["📰 <b>오늘 뉴스 다이제스트</b>\n"]
     for name, info in digest.items():
-        s = info.get("sentiment", "중립")
-        icon = "📈" if s == "호재" else "📉" if s == "악재" else "➡️"
-        reason = info.get("reason", "")
-        lines.append(f"  {icon} <b>{name}</b> [{s}] {reason}")
+        issues = info.get("issues", [])
+        summary = info.get("summary", "")
+        issues_str = ", ".join(issues) if issues else "특이사항 없음"
+        lines.append(f"  <b>{name}</b>: {summary}")
+        if issues:
+            lines.append(f"     이슈: {issues_str}")
 
     return "\n".join(lines)
