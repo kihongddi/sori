@@ -419,6 +419,27 @@ def run_bot():
         print("✅ 봇 준비 완료! 텔레그램에서 메시지를 보내보세요.")
         print("⏹️  종료하려면 Ctrl+C를 누르세요.")
 
+        # 슬래시 메뉴 (/ 버튼)에 명령어 목록 등록
+        from telegram import BotCommand
+        async def _setup_commands():
+            await app.bot.set_my_commands([
+                BotCommand("help", "전체 명령어 안내"),
+                BotCommand("start", "인사 메시지"),
+                BotCommand("ping", "봇 상태 확인"),
+                BotCommand("analyze", "종목 상세 분석"),
+                BotCommand("report", "백테스트 성적표"),
+                BotCommand("token", "AI 토큰 사용량"),
+                BotCommand("조건", "HTS 조건식 목록"),
+                BotCommand("내계좌", "계좌 요약 (안정화 중)"),
+                BotCommand("급등", "거래량 급증 종목"),
+                BotCommand("테마", "테마 검색"),
+                BotCommand("테마종목", "테마 catch-up 분석"),
+                BotCommand("etf", "ETF NAV 스캔"),
+                BotCommand("공포지수", "공매도 공포 지수"),
+                BotCommand("스퀴즈", "쇼트 스퀴즈 후보"),
+            ])
+        asyncio.get_event_loop().run_until_complete(_setup_commands())
+
         # 봇 실행 (메시지가 올 때마다 자동으로 핸들러 호출)
         # poll_interval=1.0 → 1초마다 새 메시지 확인
         app.run_polling(poll_interval=1.0)
