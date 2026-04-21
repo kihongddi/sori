@@ -159,6 +159,20 @@ async def condition_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 조건식 실행 오류: {e}")
 
 
+async def account_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/내계좌 — 계좌 요약 조회"""
+    from stock.account_monitor import get_account_summary_text
+    msg = await update.message.reply_text("⏳ 계좌 조회 중...")
+    try:
+        text = get_account_summary_text()
+        if len(text) <= 4096:
+            await msg.edit_text(text, parse_mode="HTML")
+        else:
+            await msg.edit_text(text[:4096], parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 계좌 조회 오류: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -205,6 +219,7 @@ def run_bot():
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("token", token_command))
         app.add_handler(CommandHandler("조건", condition_command))
+        app.add_handler(CommandHandler("내계좌", account_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리

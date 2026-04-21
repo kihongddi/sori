@@ -1019,6 +1019,92 @@ def get_program_trading_for_code(code: str) -> dict | None:
     return _program_cache.get(code)
 
 
+# ═════════════════════════════════════════
+# 계좌 관리 (kt00001, kt00005, kt00008, kt10003)
+# ═════════════════════════════════════════
+
+def get_deposit(detailed: bool = True) -> dict:
+    """
+    kt00001 — 예수금상세현황요청.
+    반환: {"deposit": 예수금, "orderable": 주문가능금액, "uncleared": 미결제예수금}
+    """
+    body = _call("kt00001", "/api/dostk/acnt", {
+        "qry_tp": "3" if detailed else "2"
+    })
+    return {
+        "deposit": _parse_int(body.get("entr")),
+        "orderable": _parse_int(body.get("profa_ch")),
+        "bncr_orderable": _parse_int(body.get("bncr_profa_ch")),
+        "uncleared": _parse_int(body.get("uncl_stk_amt")),
+        "short_sellable": _parse_int(body.get("shrts_prica")),
+    }
+
+
+def get_account_balance(stex: str = "KRX") -> dict:
+    """
+    kt00005 — 체결잔고요청.
+    반환: {"deposit": 예수금, "eval_total": 총평가, "pl_total": 총손익, "pl_rate": 총손익률, "holdings": [...]}
+    """
+    body = _call("kt00005", "/api/dostk/acnt", {"dmst_stex_tp": stex})
+    holdings = []
+    for item in body.get("stk_cntr_remn", []):
+        holdings.append({
+            "code": item.get("stk_cd", "").strip(),
+            "name": item.get("stk_nm", "").strip(),
+            "qty": _parse_int(item.get("cur_qty")),
+            "price": _parse_price(item.get("cur_prc")),
+            "avg_buy": _parse_price(item.get("buy_uv")),
+            "settle_qty": _parse_int(item.get("setl_remn")),
+        })
+    return {
+        "deposit": _parse_int(body.get("entr")),
+        "deposit_d1": _parse_int(body.get("entr_d1")),
+        "deposit_d2": _parse_int(body.get("entr_d2")),
+        "eval_total": _parse_int(body.get("evlt_amt_tot")),
+        "pl_total": _parse_int(body.get("tot_pl_tot")),
+        "pl_rate": _parse_float(body.get("tot_pl_rt")),
+        "holdings": holdings,
+    }
+
+
+def get_uncleared_orders() -> list[dict]:
+    """
+    kt00008 — 주문접수미체결내역조회요청.
+    반환: [{seq, code, name, qty, price, amount}, ...]
+    """
+    body = _call("kt00008", "/api/dostk/acnt", {"strt_dcd_seq": "0000000"})
+    items = body.get("acnt_nxdy_setl_frcs_p", [])
+    results = []
+    for item in items:
+        results.append({
+            "seq": item.get("seq", ""),
+            "code": item.get("stk_cd", "").strip(),
+            "name": item.get("stk_nm", "").strip(),
+            "qty": _parse_int(item.get("qty")),
+            "price": _parse_price(item.get("unp")),
+            "amount": _parse_int(item.get("exct_amt")),
+        })
+    return results
+
+
+def cancel_order(ord_no: str, code: str, qty: int, stex: str = "KRX") -> dict:
+    """
+    kt10003 — 주식 주문취소.
+    반환: {"ord_no": 취소주문번호, "orig_ord_no": 원주문번호, "cancel_qty": 취소수량}
+    """
+    body = _call("kt10003", "/api/dostk/ordr", {
+        "dmst_stex_tp": stex,
+        "orig_ord_no": ord_no,
+        "stk_cd": code,
+        "cncl_qty": str(qty),
+    })
+    return {
+        "ord_no": body.get("ord_no", ""),
+        "orig_ord_no": body.get("base_orig_ord_no", ""),
+        "cancel_qty": _parse_int(body.get("cncl_qty")),
+    }
+
+
 _securities_loan_cache: dict | None = None
 _securities_loan_ts: float = 0
 
