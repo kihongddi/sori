@@ -386,14 +386,22 @@ def get_realtime_price(code: str) -> dict:
         headers = {"User-Agent": "Mozilla/5.0"}
         res = requests.get(url, headers=headers, timeout=5)
         data = res.json().get("datas", [{}])[0]
-        price = data.get("closePrice", "N/A")
-        change = data.get("compareToPreviousClosePrice", "N/A")
-        change_rt = data.get("fluctuationsRatio", "N/A")
+
+        def _to_float(val):
+            try:
+                return float(val)
+            except (ValueError, TypeError):
+                return None
+
+        price_f = _to_float(data.get("closePrice"))
+        change_f = _to_float(data.get("compareToPreviousClosePrice"))
+        change_rt_f = _to_float(data.get("fluctuationsRatio"))
+
         return {
-            "price": price,
-            "change": change,
-            "change_pct": change_rt,
-            "signal": "상승" if str(change_rt).startswith("+") or (isinstance(change_rt, (int, float)) and float(change_rt) > 0) else "하락" if str(change_rt).startswith("-") or (isinstance(change_rt, (int, float)) and float(change_rt) < 0) else "보합",
+            "price": int(price_f) if price_f is not None else None,
+            "change": int(change_f) if change_f is not None else None,
+            "change_pct": change_rt_f,
+            "signal": "상승" if change_rt_f and change_rt_f > 0 else "하락" if change_rt_f and change_rt_f < 0 else "보합",
         }
     except Exception as e:
         logger.warning("네이버 실시간 현재가 실패 (%s): %s", code, e)

@@ -78,14 +78,23 @@ def _get_trading_hours(name: str, code: str = "") -> dict:
             "first_sell": "내일 08:00 (NXT 프리마켓)",
             "note": f"{market_label} + NXT — 매수 마감 20:00 / 매도 시작 08:00",
         }
-    else:
+
+    if _is_etf(name):
         return {
             "market": market_label,
             "nxt": False,
-            "last_buy": "오늘 18:00 (시간외 단일가)",
+            "last_buy": "오늘 20:00 (ETF 시간외 단일가)",
             "first_sell": "내일 08:30 (장전 시간외)",
-            "note": f"{market_label} — 매수 마감 18:00 / 매도 시작 08:30",
+            "note": f"{market_label} — 매수 마감 20:00 / 매도 시작 08:30",
         }
+
+    return {
+        "market": market_label,
+        "nxt": False,
+        "last_buy": "오늘 18:00 (시간외 단일가)",
+        "first_sell": "내일 08:30 (장전 시간외)",
+        "note": f"{market_label} — 매수 마감 18:00 / 매도 시작 08:30",
+    }
 
 
 def _parse_trading_value(tv_raw: str) -> int:

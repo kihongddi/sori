@@ -116,8 +116,11 @@ def search_news(query: str, limit: int = 5) -> list[str]:
         return []
     conn = _get_conn()
     try:
-        # FTS5 MATCH 쿼리 — 토큰 기반 매칭
-        fts_query = query.strip().replace('"', '""')
+        # FTS5 MATCH 쿼리 — 단어 단위 OR 검색 (phrase보다 커버리지 높음)
+        words = [w.replace('"', '""') for w in query.strip().split() if w]
+        if not words:
+            return []
+        fts_match = " OR ".join(words)
         rows = conn.execute(
             """
             SELECT n.title, n.body, n.collected_at
@@ -127,7 +130,7 @@ def search_news(query: str, limit: int = 5) -> list[str]:
             ORDER BY n.collected_at DESC
             LIMIT ?
             """,
-            (f'"{fts_query}"', limit)
+            (fts_match, limit)
         ).fetchall()
 
         # FTS5 결과 없으면 기존 LIKE 폴백 (기존 데이터 호환)

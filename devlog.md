@@ -779,3 +779,92 @@
   1. 추가 발견 버그 정리 및 수정.
   2. screener enrich_stock 병렬화 검토.
   3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+
+---
+
+## 2025-04-21 (2) 버그 정리 A–D
+
+### A. data.py 네이버 fallback "N/A" 안전 처리
+
+**수정 파일**
+- `stock/data.py`
+
+**왜 변경했는지**
+- 네이버 polling API가 거래 중단/상장 폐지 종목에 대해 `"N/A"`를 반환하면 `screener.py`의 `int("N/A")`에서 `ValueError`가 발생해 해당 종목의 전체 실시간 스냅샷이 무시된다.
+- 이 경우 어제 종가가 현재가로 잘못 사용될 수 있다.
+
+**핵심 수정 내용**
+- `_to_float()` 헬퍼를 추가해 변환 실패 시 `None`을 반환.
+- `price`, `change`는 `None`이면 그대로 `None`을 반환. `change_pct`도 `None` 가능.
+- 호출처(`screener.py`)는 `int(rt.get("price", 0) or 0)` 패턴으로 `None`이면 `0`이 되어 graceful skip.
+
+**리스크 / 롤백 포인트**
+- 반환값 타입이 `int`에서 `int | None`으로 확장됨. 하지만 모든 호출처가 `or 0` 패턴을 쓰고 있어 안전.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/data.py`
+  - 결과: 통과
+
+### B. channel_reader.py 키워드 추출에 영어/숫자 포함
+
+**수정 파일**
+- `news/channel_reader.py`
+
+**왜 변경했는지**
+- 기존 키워드 정규식 `[가-힣]{2,}`만 쓰면 "AI", "HBM", "DDR5" 같은 영문/숫자 테마 키워드를 완전히 놓쳐서 뉴스 검색 색인과 테마 매칭 정확도가 떨어진다.
+
+**핵심 수정 내용**
+- 정규식을 `[가-힣]{2,}|[A-Za-z]{2,}|\d{3,}`으로 확장.
+- 한글 2글자 이상, 영어 2글자 이상, 숫자 3글자 이상을 모두 키워드로 추출.
+- 슬라이싱도 `[:10]`에서 `[:15]`로 여유 있게 확장.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py`
+  - 결과: 통과
+
+### C. news_db.py FTS5 phrase → OR 검색
+
+**수정 파일**
+- `news/news_db.py`
+
+**왜 변경했는지**
+- `search_news("삼성전자 반도체")`가 FTS5 MATCH `"삼성전자 반도체"` (구문 검색)을 하면 "삼성전자 반도체"라는 정확한 구문이 아니면 결과가 0건 나온다.
+- 개별 단어 검색 확률이 훨씬 높으므로 `OR` 연산자를 쓰는 것이 FTS5 인덱스 활용도가 높다.
+
+**핵심 수정 내용**
+- query를 공백으로 split한 뒤 ` OR `로 join해서 MATCH에 전달.
+- 단일 단어 검색 시에는 기존과 동일하게 동작.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py`
+  - 결과: 통과
+
+### D. screener.py ETF 비-NXT 시간외 매수 마감 20:00
+
+**수정 파일**
+- `stock/screener.py`
+
+**왜 변경했는지**
+- ETF의 시간외 단일가는 20:00까지 가능하지만, `_get_trading_hours()`가 일반 주식과 동일하게 18:00로 표시하고 있어 사용자가 잘못된 매수 시점 정보를 받는다.
+
+**핵심 수정 내용**
+- `_is_etf(name)`이 `True`이고 `nxt=False`일 때 `last_buy`를 "오늘 20:00 (ETF 시간외 단일가)"로 분기.
+- `note`도 "매수 마감 20:00"로 업데이트.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/screener.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - A: data.py 네이버 fallback "N/A" 안전 처리.
+  - B: channel_reader.py 영어/숫자 키워드 추출.
+  - C: news_db.py FTS5 OR 검색.
+  - D: screener.py ETF 시간외 매수 마감 20:00.
+- **Not done**
+  - E2E 테스트 스크립트 작성 검토.
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
