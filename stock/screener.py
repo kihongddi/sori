@@ -304,6 +304,20 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
         enriched["inv_inst"]    = 0
         enriched["inv_indiv"]   = 0
 
+    # ── 프로그램매매 수급 (ka90004) ──
+    try:
+        from stock import kiwoom_api as kw
+        prog = kw.get_program_trading_for_code(code)
+        if prog:
+            enriched["program_net"] = prog.get("net_amt", 0)
+            enriched["program_ratio"] = prog.get("total_ratio", 0)
+        else:
+            enriched["program_net"] = 0
+            enriched["program_ratio"] = 0
+    except Exception:
+        enriched["program_net"] = 0
+        enriched["program_ratio"] = 0
+
     # ── OHLCV — 거래량비율 + RSI + MA5 ────────
     try:
         df = get_ohlcv(code, days=30)
@@ -530,9 +544,11 @@ def screen_stocks(
         # ════════════════════════════════════
         supply_score = 0
         if inv_f > 0:
-            supply_score += 15
+            supply_score += 10
         if inv_i > 0:
-            supply_score += 15
+            supply_score += 10
+        if e.get("program_net", 0) > 0:
+            supply_score += 10
 
         score = (
             supply_score * 0.30 +

@@ -933,3 +933,126 @@ class RealtimePriceMonitor:
             self._callbacks.clear()
             if self.ws and self.ws.sock and self.ws.sock.connected:
                 self.ws.close()
+
+
+# ═════════════════════════════════════════
+# 수급 분석 (ka10008, ka10009, ka90004, ka10068)
+# ═════════════════════════════════════════
+
+def get_foreign_daily(code: str) -> list[dict]:
+    """
+    ka10008 — 외국인종목별매매동향 (일별).
+    반환: [{date, close, change, volume, foreign_net, foreign_holdings, foreign_weight}, ...]
+    """
+    body = _call("ka10008", "/api/dostk/frgnistt", {"stk_cd": code})
+    items = body.get("stk_frgnr", [])
+    results = []
+    for item in items:
+        results.append({
+            "date": item.get("dt", ""),
+            "close": _parse_price(item.get("close_pric")),
+            "change": _parse_int(item.get("pred_pre")),
+            "volume": _parse_int(item.get("trde_qty")),
+            "foreign_net": _parse_int(item.get("chg_qty")),
+            "foreign_holdings": _parse_int(item.get("poss_stkcnt")),
+            "foreign_weight": _parse_float(item.get("wght")),
+        })
+    return results
+
+
+def get_inst_foreign_daily(code: str) -> dict:
+    """
+    ka10009 — 기관/외국인 종목별 일별 순매매.
+    반환: {date, close, foreign_net, inst_net}
+    """
+    body = _call("ka10009", "/api/dostk/frgnistt", {"stk_cd": code})
+    return {
+        "date": body.get("date", ""),
+        "close": _parse_price(body.get("close_pric")),
+        "foreign_net": _parse_int(body.get("frgnr_daly_nettrde")),
+        "inst_net": _parse_int(body.get("orgn_daly_nettrde")),
+    }
+
+
+_program_cache: dict | None = None
+_program_ts: float = 0
+
+
+def get_program_trading_daily(market: str = "P00101", stex: str = "3") -> list[dict]:
+    """
+    ka90004 — 프로그램매매현황 (종목별). 1시간 캐시.
+    반환: [{code, name, price, buy_qty, buy_amt, sell_qty, sell_amt, net_amt, total_ratio}, ...]
+    """
+    global _program_cache, _program_ts
+    if _program_cache and (_time.time() - _program_ts < 3600):
+        return list(_program_cache.values())
+
+    today = datetime.today().strftime("%Y%m%d")
+    items = _call_all(
+        "ka90004", "/api/dostk/stkinfo",
+        {"dt": today, "mrkt_tp": market, "stex_tp": stex},
+        list_key="stk_prm_trde_prst",
+    )
+    _program_cache = {}
+    for item in items:
+        code = item.get("stk_cd", "").strip()
+        if code:
+            _program_cache[code] = {
+                "code": code,
+                "name": item.get("stk_nm", "").strip(),
+                "price": _parse_price(item.get("cur_prc")),
+                "buy_qty": _parse_int(item.get("buy_cntr_qty")),
+                "buy_amt": _parse_int(item.get("buy_cntr_amt")),
+                "sell_qty": _parse_int(item.get("sel_cntr_qty")),
+                "sell_amt": _parse_int(item.get("sel_cntr_amt")),
+                "net_amt": _parse_int(item.get("netprps_prica")),
+                "total_ratio": _parse_float(item.get("all_trde_rt")),
+            }
+    _program_ts = _time.time()
+    logger.info("프로그램매매 캐시 로드: %d종목", len(_program_cache))
+    return list(_program_cache.values())
+
+
+def get_program_trading_for_code(code: str) -> dict | None:
+    """특정 종목의 프로그램매매 데이터 반환."""
+    get_program_trading_daily()
+    return _program_cache.get(code)
+
+
+_securities_loan_cache: dict | None = None
+_securities_loan_ts: float = 0
+
+
+def get_securities_loan_daily(start_dt: str = None, end_dt: str = None) -> list[dict]:
+    """
+    ka10068 — 대차거래추이 (시장 전체 일별).
+    반환: [{date, loan_qty, repay_qty, net_qty, balance_qty, balance_amt}, ...]
+    """
+    global _securities_loan_cache, _securities_loan_ts
+    if _securities_loan_cache and (_time.time() - _securities_loan_ts < 3600):
+        return _securities_loan_cache
+
+    if not end_dt:
+        end_dt = datetime.today().strftime("%Y%m%d")
+    if not start_dt:
+        start_dt = (datetime.today() - timedelta(days=30)).strftime("%Y%m%d")
+
+    items = _call_all(
+        "ka10068", "/api/dostk/slb",
+        {"strt_dt": start_dt, "end_dt": end_dt, "all_tp": "1"},
+        list_key="dbrt_trde_trnsn",
+    )
+    results = []
+    for item in items:
+        results.append({
+            "date": item.get("dt", ""),
+            "loan_qty": _parse_int(item.get("dbrt_trde_cntrcnt")),
+            "repay_qty": _parse_int(item.get("dbrt_trde_rpy")),
+            "net_qty": _parse_int(item.get("dbrt_trde_irds")),
+            "balance_qty": _parse_int(item.get("rmnd")),
+            "balance_amt": _parse_int(item.get("remn_amt")),
+        })
+    _securities_loan_cache = results
+    _securities_loan_ts = _time.time()
+    logger.info("대차거래 추이 로드: %d일", len(results))
+    return results
