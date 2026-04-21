@@ -187,6 +187,74 @@ async def surge_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 거래량 스캔 오류: {e}")
 
 
+async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /테마 — 테마 검색 및 catch-up 분석
+    /테마           → 테마 상위 목록
+    /테마 [키워드]  → 키워드로 테마 검색
+    """
+    from stock.theme_mapper import search_themes, find_catch_up_stocks
+
+    keyword = " ".join(context.args).strip() if context.args else ""
+    msg = await update.message.reply_text("⏳ 테마 검색 중...")
+
+    try:
+        themes = search_themes(keyword=keyword, top_n=15) if hasattr(search_themes, '__code__') else search_themes(keyword=keyword)
+        if not themes:
+            await msg.edit_text("📭 테마 검색 결과 없음")
+            return
+
+        lines = [f"📂 <b>테마 검색 결과</b> ({len(themes)}건)\n"]
+        for t in themes[:10]:
+            lines.append(
+                f"• <b>{t['name']}</b> ({t['code']})\n"
+                f"  종목수: {t['stock_count']} | 등락률: {t['change_pct']:+.1f}% | 수익률: {t['profit_rate']:+.1f}%\n"
+                f"  대표종목: {t['main_stock']} | 상승/하락: {t['rising_count']}/{t['falling_count']}"
+            )
+        lines.append("\n상세 보기: /테마종목 [테마코드]")
+        await msg.edit_text("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 테마 검색 오류: {e}")
+
+
+async def theme_stocks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/테마종목 [코드] — 테마 구성 종목 + catch-up 분석"""
+    from stock.theme_mapper import find_catch_up_stocks
+
+    if not context.args:
+        await update.message.reply_text("테마 코드를 입력해주세요.\n예: /테마종목 100")
+        return
+
+    code = context.args[0].strip()
+    msg = await update.message.reply_text(f"⏳ 테마 [{code}] 분석 중...")
+
+    try:
+        result = find_catch_up_stocks(code)
+        leader = result.get("leader")
+        catch_up = result.get("catch_up", [])
+
+        lines = [f"📊 <b>테마 [{code}] 분석</b>\n"]
+        if leader:
+            lines.append(
+                f"👑 <b>선두주</b>: {leader['name']}({leader['code']})\n"
+                f"   기간수익률: {leader['period_return']:+.1f}% | 현재가: {leader['price']:,}원\n"
+            )
+
+        if catch_up:
+            lines.append(f"\n🎯 <b>2차 수혜주 (catch-up 후보)</b> ({len(catch_up)}건)")
+            for s in catch_up[:5]:
+                lines.append(
+                    f"  • {s['name']}({s['code']}) | 수익률: {s['period_return']:+.1f}% (gap {s['catch_up_gap']:.1f}%p)\n"
+                    f"    현재가: {s['price']:,}원 | 당일: {s['change_pct']:+.1f}%"
+                )
+        else:
+            lines.append("\n📭 2차 수혜주 후보 없음")
+
+        await msg.edit_text("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 테마 분석 오류: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -235,6 +303,8 @@ def run_bot():
         app.add_handler(CommandHandler("조건", condition_command))
         app.add_handler(CommandHandler("내계좌", account_command))
         app.add_handler(CommandHandler("급등", surge_command))
+        app.add_handler(CommandHandler("테마", theme_command))
+        app.add_handler(CommandHandler("테마종목", theme_stocks_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
