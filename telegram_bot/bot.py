@@ -43,12 +43,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>5. 거래량 급증 실시간 랭킹</b>\n"
         "/surge — 거래량 급증 종목 속보\n\n"
         "<b>6. 테마+종목 매핑 자동화</b>\n"
-        "/theme [키워드] — 테마 검색\n"
-        "/themestock [코드] — 테마 catch-up 분석\n\n"
+        "/theme [키워드] — 테마 검색\n\n"
         "<b>7. ETF/NAV 차익 스캐너</b>\n"
         "/etf — ETF NAV 괴리율 스캔\n\n"
         "<b>8. 대차거래+공매도 추이</b>\n"
-        "/fear [종목코드] — 공매도 공포 지수\n"
         "/squeeze — 쇼트 스퀴즈 후보 종목\n\n"
         "<b>9. 고빈도 차트 데이터</b>\n"
         "(백테스트 엔진 난부 사용, 별도 명령어 없음)\n\n"
@@ -240,7 +238,7 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ 테마 검색 중...")
 
     try:
-        themes = search_themes(keyword=keyword, top_n=15) if hasattr(search_themes, '__code__') else search_themes(keyword=keyword)
+        themes = search_themes(keyword=keyword) if keyword else search_themes()
         if not themes:
             await msg.edit_text("📭 테마 검색 결과 없음")
             return
@@ -252,48 +250,10 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"  종목수: {t['stock_count']} | 등락률: {t['change_pct']:+.1f}% | 수익률: {t['profit_rate']:+.1f}%\n"
                 f"  대표종목: {t['main_stock']} | 상승/하락: {t['rising_count']}/{t['falling_count']}"
             )
-        lines.append("\n상세 보기: /테마종목 [테마코드]")
+        lines.append("\n(테마 종목 분석은 낮 12시 백테스트/추천 보고서에서 자동 제공됩니다)")
         await msg.edit_text("\n".join(lines), parse_mode="HTML")
     except Exception as e:
         await msg.edit_text(f"❌ 테마 검색 오류: {e}")
-
-
-async def theme_stocks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/테마종목 [코드] — 테마 구성 종목 + catch-up 분석"""
-    from stock.theme_mapper import find_catch_up_stocks
-
-    if not context.args:
-        await update.message.reply_text("테마 코드를 입력해주세요.\n예: /테마종목 100")
-        return
-
-    code = context.args[0].strip()
-    msg = await update.message.reply_text(f"⏳ 테마 [{code}] 분석 중...")
-
-    try:
-        result = find_catch_up_stocks(code)
-        leader = result.get("leader")
-        catch_up = result.get("catch_up", [])
-
-        lines = [f"📊 <b>테마 [{code}] 분석</b>\n"]
-        if leader:
-            lines.append(
-                f"👑 <b>선두주</b>: {leader['name']}({leader['code']})\n"
-                f"   기간수익률: {leader['period_return']:+.1f}% | 현재가: {leader['price']:,}원\n"
-            )
-
-        if catch_up:
-            lines.append(f"\n🎯 <b>2차 수혜주 (catch-up 후보)</b> ({len(catch_up)}건)")
-            for s in catch_up[:5]:
-                lines.append(
-                    f"  • {s['name']}({s['code']}) | 수익률: {s['period_return']:+.1f}% (gap {s['catch_up_gap']:.1f}%p)\n"
-                    f"    현재가: {s['price']:,}원 | 당일: {s['change_pct']:+.1f}%"
-                )
-        else:
-            lines.append("\n📭 2차 수혜주 후보 없음")
-
-        await msg.edit_text("\n".join(lines), parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ 테마 분석 오류: {e}")
 
 
 async def etf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -310,28 +270,6 @@ async def etf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ ETF 스캔 오류: {e}")
 
 
-async def fear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/공포지수 [종목코드] — 공매도 공포 지수 분석"""
-    from stock.short_squeeze import analyze_fear_index
-    if not context.args:
-        await update.message.reply_text("종목코드를 입력해주세요.\n예: /공포지수 005930")
-        return
-
-    code = context.args[0].strip()
-    msg = await update.message.reply_text(f"⏳ {code} 공포 지수 분석 중...")
-    try:
-        result = analyze_fear_index(code)
-        text = (
-            f"📊 <b>{code} 공포 지수</b>: {result['fear_index']}/100\n"
-            f"공매도 추이: {result['shorts_trend']} | 주가 추이: {result['price_trend']}\n"
-            f"최근 공매도: {result['recent_shorts_avg']:,}주 | 이전: {result['prev_shorts_avg']:,}주\n"
-            f"신호: {result['signal']}"
-        )
-        await msg.edit_text(text, parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ 분석 오류: {e}")
-
-
 async def squeeze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/스퀴즈 — 쇼트 스퀴즈 후보 종목"""
     from stock.short_squeeze import get_short_squeeze_candidates
@@ -339,7 +277,7 @@ async def squeeze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         candidates = get_short_squeeze_candidates(top_n=10)
         if not candidates:
-            await msg.edit_text("📭 쇼트 스퀴즈 후보 없음")
+            await msg.edit_text("[없음] 쇼트 스퀴즈 후보 없음")
             return
 
         lines = [f"🎯 <b>쇼트 스퀴즈 후보</b> ({len(candidates)}건)\n"]
@@ -403,9 +341,7 @@ def run_bot():
         app.add_handler(CommandHandler("account", account_command))
         app.add_handler(CommandHandler("surge", surge_command))
         app.add_handler(CommandHandler("theme", theme_command))
-        app.add_handler(CommandHandler("themestock", theme_stocks_command))
         app.add_handler(CommandHandler("etf", etf_command))
-        app.add_handler(CommandHandler("fear", fear_command))
         app.add_handler(CommandHandler("squeeze", squeeze_command))
 
         # 일반 텍스트 메시지 핸들러 등록
@@ -433,9 +369,7 @@ def run_bot():
                 BotCommand("account", "계좌 요약 (안정화 중)"),
                 BotCommand("surge", "거래량 급증 종목"),
                 BotCommand("theme", "테마 검색"),
-                BotCommand("themestock", "테마 catch-up 분석"),
                 BotCommand("etf", "ETF NAV 스캔"),
-                BotCommand("fear", "공매도 공포 지수"),
                 BotCommand("squeeze", "쇼트 스퀴즈 후보"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())

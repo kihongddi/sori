@@ -386,6 +386,88 @@ def _get_today_str() -> str:
     return datetime.now(tz=_KST).strftime("%Y-%m-%d (%a)")
 
 
+# ─────────────────────────────────────────
+# 실시간 알림 (ETF 괴리율 / 공포지수 / 쇼트스퀴즈)
+# ─────────────────────────────────────────
+
+_ALERT_COOLDOWN_MINUTES = 60   # 동일 종목 재알림 대기 시간
+_alert_last_sent: dict[str, datetime] = {}
+
+
+def _should_alert(key: str, now: datetime) -> bool:
+    """동일 알림은 쿨다운 시간 동안 중복 전송 방지."""
+    last = _alert_last_sent.get(key)
+    if not last:
+        return True
+    return (now - last) > timedelta(minutes=_ALERT_COOLDOWN_MINUTES)
+
+
+async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
+    """
+    5분마다 실행 — 장중(09:00~15:30) 평일에만 동작.
+    1) ETF NAV 괴리율 >= 0.3%
+    2) 공포지수 >= 75 (공매도 세력 급증)
+    3) 쇼트 스퀴즈 후보 등장
+    """
+    now = datetime.now(tz=_KST)
+    if now.weekday() not in _WEEKDAYS:
+        return
+    if not (time(9, 0) <= now.time() <= time(15, 30)):
+        return
+
+    # 1. ETF NAV 괴리율
+    try:
+        from stock.etf_nav import scan_etf_arbitrage
+        etfs = await _run_sync(scan_etf_arbitrage, min_gap_pct=0.3)
+        for etf in etfs[:5]:
+            key = f"etf:{etf['code']}"
+            if _should_alert(key, now):
+                await _run_sync(send_message,
+                    f"[알림] ETF NAV 괴리율\n"
+                    f"{etf['name']}({etf['code']}) | {etf['direction']}\n"
+                    f"현재가: {etf['price']:,}원 | NAV: {etf['nav']:,}원 | 괴리율: {etf['gap_pct']:+.2f}%"
+                )
+                _alert_last_sent[key] = now
+    except Exception as e:
+        logger.warning("ETF 알림 오류: %s", e)
+
+    # 2. 공포지수 급등
+    try:
+        from stock.short_squeeze import get_securities_loan_by_stock, analyze_fear_index
+        loans = await _run_sync(get_securities_loan_by_stock)
+        alerted = 0
+        for s in loans[:20]:
+            analysis = await _run_sync(analyze_fear_index, s["code"])
+            if analysis["fear_index"] >= 75:
+                key = f"fear:{s['code']}"
+                if _should_alert(key, now):
+                    await _run_sync(send_message,
+                        f"[알림] 공포지수 급등\n"
+                        f"{s['name']}({s['code']}) | 공포지수: {analysis['fear_index']}/100\n"
+                        f"신호: {analysis['signal']}"
+                    )
+                    _alert_last_sent[key] = now
+                    alerted += 1
+                    if alerted >= 3:
+                        break
+    except Exception as e:
+        logger.warning("공포지수 알림 오류: %s", e)
+
+    # 3. 쇼트 스퀴즈 후보
+    try:
+        from stock.short_squeeze import get_short_squeeze_candidates
+        candidates = await _run_sync(get_short_squeeze_candidates, top_n=5)
+        for c in candidates:
+            key = f"sq:{c['code']}"
+            if _should_alert(key, now):
+                await _run_sync(send_message,
+                    f"[알림] 쇼트 스퀴즈 후보\n"
+                    f"{c['name']}({c['code']}) | 공포지수: {c['fear_index']}\n"
+                    f"대차잔고: {c['balance_qty']:,}주 | {c['shorts_trend']}"
+                )
+                _alert_last_sent[key] = now
+    except Exception as e:
+        logger.warning("숏스퀴즈 알림 오류: %s", e)
 
 
 def setup_jobs(application):

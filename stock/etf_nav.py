@@ -65,7 +65,7 @@ def get_etf_report(top_n: int = 10) -> str:
     """ETF 차익 기회 보고서 생성."""
     results = scan_etf_arbitrage(min_gap_pct=0.3)
     if not results:
-        return "📭 ETF 차익 기회 없음 (괴리율 0.3% 이상)"
+        return "[없음] ETF 차익 기회 없음 (괴리율 0.3% 이상)"
 
     lines = [f"📊 <b>ETF NAV 차익 스캔</b> ({len(results)}건)\n"]
     for r in results[:top_n]:
