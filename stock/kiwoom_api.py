@@ -625,7 +625,7 @@ def _ws_call(api_id: str, request_body: dict, timeout: int = 10) -> dict:
         on_message=on_message,
         on_error=on_error,
     )
-    ws.run_forever(timeout=timeout)
+    ws.run_forever()
 
     try:
         return result_queue.get(timeout=timeout)
