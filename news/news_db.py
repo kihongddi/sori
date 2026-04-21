@@ -67,34 +67,44 @@ def _init_db():
 
 def _get_conn() -> sqlite3.Connection:
     _init_db()
-    return sqlite3.connect(DB_PATH)
+    return sqlite3.connect(DB_PATH, timeout=10.0)
 
 
 def save_news(title: str, body: str = "", source: str = "", url: str = "", keywords: list[str] = None) -> int:
     """
     뉴스 저장. 중복 URL은 무시.
     news 테이블 + news_fts 동시 업데이트.
+    database is locked 발생 시 최대 3회 재시도.
     """
-    conn = _get_conn()
-    try:
-        kw_str = json.dumps(keywords or [], ensure_ascii=False)
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO news (title, body, source, url, keywords, collected_at) VALUES (?,?,?,?,?,?)",
-            (title, body, source, url, kw_str, datetime.now().isoformat())
-        )
-        if cur.lastrowid and cur.lastrowid > 0:
-            # FTS5 인덱스에도 추가
-            conn.execute(
-                "INSERT INTO news_fts (rowid, title, body, keywords) VALUES (?,?,?,?)",
-                (cur.lastrowid, title, body, kw_str)
+    kw_str = json.dumps(keywords or [], ensure_ascii=False)
+    for attempt in range(3):
+        conn = _get_conn()
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO news (title, body, source, url, keywords, collected_at) VALUES (?,?,?,?,?,?)",
+                (title, body, source, url, kw_str, datetime.now().isoformat())
             )
-        conn.commit()
-        return cur.lastrowid
-    except Exception as e:
-        logger.error("뉴스 저장 실패: %s", e)
-        return -1
-    finally:
-        conn.close()
+            if cur.lastrowid and cur.lastrowid > 0:
+                # FTS5 인덱스에도 추가
+                conn.execute(
+                    "INSERT INTO news_fts (rowid, title, body, keywords) VALUES (?,?,?,?)",
+                    (cur.lastrowid, title, body, kw_str)
+                )
+            conn.commit()
+            return cur.lastrowid
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower() and attempt < 2:
+                logger.warning("news_db locked (attempt %d), retrying...", attempt + 1)
+                import time
+                time.sleep(0.2)
+                continue
+            logger.error("뉴스 저장 실패: %s", e)
+            return -1
+        except Exception as e:
+            logger.error("뉴스 저장 실패: %s", e)
+            return -1
+        finally:
+            conn.close()
 
 
 def search_news(query: str, limit: int = 5) -> list[str]:

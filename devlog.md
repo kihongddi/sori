@@ -647,3 +647,43 @@
   1. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
   2. `telegram_bot/sender.py` HTML special char escaping 추가.
   3. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 3)
+
+### news_db.py SQLite write lock 재시도 추가
+
+**변경 파일**
+- `news/news_db.py`
+
+**왜 변경했는지**
+- `channel_reader.py`(Telethon 이벤트 루프 스레드)와 `scheduler.py`/`bot.py`(executor 스레드)가 동시에 `news.db`에 쓰기를 시도하면 `sqlite3.OperationalError: database is locked`가 발생할 수 있다.
+- 특히 15:00 추천 시점에 스케줄러가 뉴스를 읽고, channel_reader가 실시간 속보를 저장하는 타이밍이 겹치면 저장이 유실된다.
+- devlog 이전 handoff에도 "news_db write 락 재시도 추가"가 남은 작업으로 기록되어 있었다.
+
+**핵심 수정 내용**
+- `_get_conn()`에서 `sqlite3.connect(DB_PATH, timeout=10.0)`로 busy timeout을 10초로 설정.
+- `save_news()`에 `sqlite3.OperationalError` 감지 + 최대 3회 재시도(0.2초 간격) 추가.
+- `INSERT OR IGNORE` + `FTS5 INSERT`를 하나의 트랜잭션(`conn.commit()`)으로 유지. lock이 풀리면 원자적으로 저장됨.
+
+**리스크 / 롤백 포인트**
+- timeout=10초는 대부분의 lock 상황에서 충분히 회복 가능. 만약 10초 내에도 lock이 풀리지 않으면 근본적인 동시성 문제가 있는 것이므로 로그 확인 필요.
+- 재시도 간격 0.2초는 channel_reader의 메시지 폭주 시에도 부담 없음.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - news_db.py timeout=10.0 설정.
+  - save_news() OperationalError 재시도 3회 추가.
+- **Not done**
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+  - screener enrich_stock 병렬화 검토.
+- **Next top 3**
+  1. `telegram_bot/sender.py` HTML special char escaping 추가.
+  2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+  3. 추가 버그 색출 및 정리.
