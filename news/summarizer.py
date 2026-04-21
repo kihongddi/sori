@@ -1,15 +1,15 @@
 # summarizer.py
-# AI LLM 관리 — Kimi primary + Groq fallback + Gemini fallback
+# AI LLM 관리 — Anthropic(Claude) primary + Groq fallback + Gemini fallback
 #
-# 우선순위: Kimi (primary) → Groq (fallback) → Gemini (fallback)
+# 우선순위: Claude (primary) → Groq (fallback) → Gemini (fallback)
 # Groq Token Bucket: 일일 90k 토큰 한도 (fallback용 보수적 관리)
 
 import os
 import logging
 from datetime import date
-from openai import OpenAI
+from anthropic import Anthropic
 from groq import Groq
-from config import KIMI_API_KEY, GROQ_API_KEY, GEMINI_API_KEY
+from config import ANTHROPIC_API_KEY, GROQ_API_KEY, GEMINI_API_KEY
 
 logger = logging.getLogger("sori.llm")
 
@@ -17,11 +17,7 @@ logger = logging.getLogger("sori.llm")
 # AI 클라이언트 초기화
 # ─────────────────────────────────────────
 
-_kimi_client = OpenAI(
-    api_key=KIMI_API_KEY,
-    base_url="https://api.moonshot.cn/v1",
-) if KIMI_API_KEY else None
-
+_anthropic_client = Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 _gemini_client = None
 
@@ -65,7 +61,7 @@ def get_token_usage() -> dict:
     """현재 토큰 사용량 조회 (외부용)."""
     _check_token_reset()
     return {
-        "kimi_status": "🟢 활성 (무제한 구독)" if _kimi_client else "❌ 미설정",
+        "claude_status": "활성 (Primary)" if _anthropic_client else "미설정",
         "groq_used": _token_count,
         "groq_limit": GROQ_DAILY_LIMIT,
         "groq_remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
@@ -74,7 +70,7 @@ def get_token_usage() -> dict:
 
 
 # ─────────────────────────────────────────
-# AI 호출 — Kimi / Groq / Gemini
+# AI 호출 — Anthropic / Groq / Gemini
 # ─────────────────────────────────────────
 
 _SYSTEM_TERM = """
@@ -93,17 +89,15 @@ _SYSTEM_TERM = """
 """
 
 
-def _call_kimi(system: str, user: str, max_tokens: int = 400) -> str:
-    resp = _kimi_client.chat.completions.create(
-        model="kimi-latest",
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+def _call_anthropic(system: str, user: str, max_tokens: int = 400) -> str:
+    resp = _anthropic_client.messages.create(
+        model="claude-3-5-haiku-20241022",
         max_tokens=max_tokens,
         temperature=0.1,
+        system=system,
+        messages=[{"role": "user", "content": user}],
     )
-    return resp.choices[0].message.content.strip()
+    return resp.content[0].text.strip()
 
 
 def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
@@ -146,19 +140,19 @@ def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
 def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     """
     Auto-Fallback 체인.
-    1. Kimi primary (무제한 구독)
-    2. Kimi 실패 → Groq fallback (토큰 한도 내)
+    1. Claude primary (Anthropic)
+    2. Claude 실패 → Groq fallback (토큰 한도 내)
     3. Groq 실패 or 한도 소진 → Gemini fallback
     4. 모두 실패 → None
     """
-    # ── Kimi primary ─────────────────────────
-    if _kimi_client:
+    # ── Claude primary ───────────────────────
+    if _anthropic_client:
         try:
-            return _call_kimi(system, user, max_tokens)
+            return _call_anthropic(system, user, max_tokens)
         except Exception as e:
-            logger.warning("Kimi 오류 → Groq fallback: %s", e)
+            logger.warning("Claude 오류 → Groq fallback: %s", e)
     else:
-        logger.info("Kimi API 키 없음 → Groq fallback")
+        logger.info("Claude API 키 없음 → Groq fallback")
 
     # ── Groq fallback ────────────────────────
     if _groq_client and _has_groq_budget(max_tokens):

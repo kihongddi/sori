@@ -29,7 +29,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/ping — 봇 상태 확인\n"
         "/analyze [종목명] — 종목 상세 분석\n"
         "/report [일수] — 백테스트 성적표\n"
-        "/token — AI 토큰 사용량 (Kimi + Groq fallback)\n\n"
+        "/token — AI 토큰 사용량 (Claude + Groq fallback)\n\n"
         "<b>🔥 신규 기능 (1~9번)</b>\n\n"
         "<b>1. 조건검색 자동화</b>\n"
         "/조건 — HTS 조건식 목록 조회\n"
@@ -142,9 +142,9 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     usage = get_token_usage()
     await update.message.reply_text(
         f"🤖 <b>AI 사용 현황</b>\n\n"
-        f"{usage['kimi_status']} (Primary)\n"
-        f"├ 모델: kimi-latest\n"
-        f"└ 상태: 무제한 구독\n\n"
+        f"{usage['claude_status']} (Primary)\n"
+        f"├ 모델: claude-3-5-haiku\n"
+        f"└ 상태: 정상 작동\n\n"
         f"🔑 <b>Groq Fallback</b>\n"
         f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
         f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
