@@ -173,6 +173,20 @@ async def account_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 계좌 조회 오류: {e}")
 
 
+async def surge_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/급등 — 거래량 급증 실시간 랭킹"""
+    from stock.volume_screener import scan_and_report
+    msg = await update.message.reply_text("⏳ 거래량 급증 종목 스캔 중...")
+    try:
+        text = scan_and_report(top_n=10)
+        if len(text) <= 4096:
+            await msg.edit_text(text, parse_mode="HTML")
+        else:
+            await msg.edit_text(text[:4096], parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 거래량 스캔 오류: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -220,6 +234,7 @@ def run_bot():
         app.add_handler(CommandHandler("token", token_command))
         app.add_handler(CommandHandler("조건", condition_command))
         app.add_handler(CommandHandler("내계좌", account_command))
+        app.add_handler(CommandHandler("급등", surge_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
