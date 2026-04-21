@@ -309,11 +309,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.lower() in ("뉴스", "news"):
         msg = await update.message.reply_text("⏳ 뉴스 요약 중...")
         try:
-            from news.news_db import get_news_since
+            from news.news_db import get_news_today
             from news.summarizer import summarize_catchup
 
             loop = asyncio.get_event_loop()
-            news = await loop.run_in_executor(None, get_news_since, 1, 100)
+            news = await loop.run_in_executor(None, get_news_today, 100)
             if news:
                 texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
                 if texts:

@@ -238,6 +238,23 @@ def get_news_since(days_back: int = 1, limit: int = 200) -> list[dict]:
         conn.close()
 
 
+def get_news_today(limit: int = 200) -> list[dict]:
+    """오늘 00:00부터 현재까지 수집된 뉴스."""
+    conn = _get_conn()
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        rows = conn.execute(
+            "SELECT title, body, source, keywords, collected_at FROM news WHERE collected_at >= ? ORDER BY collected_at DESC LIMIT ?",
+            (today, limit)
+        ).fetchall()
+        return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
+    except Exception as e:
+        logger.error("뉴스 조회 실패 (today): %s", e)
+        return []
+    finally:
+        conn.close()
+
+
 def get_news_count() -> int:
     """전체 뉴스 수 (모니터링용)."""
     conn = _get_conn()
