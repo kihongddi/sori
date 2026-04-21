@@ -203,52 +203,105 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         from news.news_db import search_news
         from stock.backtest import record_recommendation
 
+        def _extract_reject_reason(report: str) -> str:
+            """
+            AI 보류 판단 시 '판단 근거' 섹션을 추출.
+            첫 줄(판단 선언) + 섹션 1 내용(근거 서술)을 합쳐서 반환.
+            """
+            if not report:
+                return "AI 판정: 보류 (상세 이유 없음)"
+
+            lines = report.splitlines()
+            # 첫 번째 비어있지 않은 줄 = 판단 선언
+            verdict_line = next((l for l in lines if l.strip()), "오버나이트 진입 판단: 보류")
+
+            # 섹션 1 본문 추출 ("1. **오버나이트 진입 판단**" 이후 ~ 다음 섹션 전)
+            body_lines = []
+            in_section1 = False
+            for line in lines[1:]:
+                stripped = line.strip()
+                # 섹션1 시작 감지 (숫자. **판단** 패턴)
+                if stripped.startswith("1.") and "판단" in stripped:
+                    in_section1 = True
+                    continue
+                # 다음 섹션 감지 ("2." 또는 "---" 또는 새 ##)
+                if in_section1:
+                    if (stripped.startswith("2.") or
+                            stripped.startswith("##") or
+                            stripped.startswith("---")):
+                        break
+                    if stripped:  # 빈 줄 제외
+                        body_lines.append(stripped)
+                    if len(body_lines) >= 8:  # 최대 8줄
+                        break
+
+            reason_body = "\n".join(body_lines) if body_lines else report[len(verdict_line):500].strip()
+            return f"{verdict_line}\n\n{reason_body}" if reason_body else verdict_line
+
         async def _analyze_and_send(stock, label_prefix, is_high_risk=False):
             """AI 리포트 생성 + 보류 판정 체크 + 전송. 승인되면 True 반환."""
-            # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
-            theme_name = stock.get("theme", "")
-            stock_name = stock["name"]
-            news_by_stock = await loop.run_in_executor(
-                None, lambda n=stock_name: search_news(n, limit=4)
-            )
-            news_by_theme = await loop.run_in_executor(
-                None, lambda t=theme_name: search_news(t, limit=3)
-            ) if theme_name else []
-            # 중복 제거 후 합산
-            seen = set()
-            news_snippets = []
-            for s in news_by_stock + news_by_theme:
-                key = s[:40]
-                if key not in seen:
-                    seen.add(key)
-                    news_snippets.append(s)
-            news_snippets = news_snippets[:6]
-            report = await analyze_swing(stock, news_snippets)
+            from telegram_bot.sender import send_error_alert
+            stock_name = stock.get("name", "?")
 
-            # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크
-            first_300 = report[:300] if report else ""
-            is_rejected = any(kw in first_300 for kw in ["보류", "위험", "매수 부적합", "진입 부적합"])
-
-            if is_rejected:
-                reject_line = report.split("\n")[0] if report else "AI 판정: 보류"
-                await _run_sync(send_message,
-                    f"🚫 <b>{label_prefix} {stock.get('name','?')}</b> — AI 판정 보류\n{reject_line}"
+            try:
+                # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
+                theme_name = stock.get("theme", "")
+                news_by_stock = await loop.run_in_executor(
+                    None, lambda n=stock_name: search_news(n, limit=4)
                 )
+                news_by_theme = await loop.run_in_executor(
+                    None, lambda t=theme_name: search_news(t, limit=3)
+                ) if theme_name else []
+                # 중복 제거 후 합산
+                seen = set()
+                news_snippets = []
+                for s in news_by_stock + news_by_theme:
+                    key = s[:40]
+                    if key not in seen:
+                        seen.add(key)
+                        news_snippets.append(s)
+                news_snippets = news_snippets[:6]
+
+                report = await analyze_swing(stock, news_snippets)
+
+                if not report:
+                    await _run_sync(send_message,
+                        f"⚠️ <b>{label_prefix} {stock_name}</b> — AI 분석 결과 없음 (API 오류 가능)"
+                    )
+                    return False
+
+                # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크 (첫 300자 기준)
+                first_300 = report[:300]
+                is_rejected = any(kw in first_300 for kw in ["보류", "위험", "매수 부적합", "진입 부적합"])
+
+                if is_rejected:
+                    # 보류 이유를 정확하고 구체적으로 추출해서 전송
+                    reason = _extract_reject_reason(report)
+                    await _run_sync(send_message,
+                        f"🚫 <b>{label_prefix} {stock_name}</b> — AI 판정 보류\n\n"
+                        f"<b>보류 근거:</b>\n{reason}"
+                    )
+                    return False
+
+                # 승인 → 백테스트 기록 + 리포트 전송
+                await _run_sync(record_recommendation, stock)
+
+                # 고위험이면 경고 딱지 추가
+                warning_tag = ""
+                if is_high_risk and stock.get("risk_warnings"):
+                    warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
+
+                full = f"<b>{label_prefix}</b> {warning_tag}" + report
+                chunks = [full[j:j+4096] for j in range(0, len(full), 4096)]
+                for chunk in chunks:
+                    await _run_sync(send_message, chunk)
+                return True
+
+            except Exception as e:
+                import traceback
+                tb = traceback.format_exc()
+                await _run_sync(send_error_alert, f"AI 분석 실패 — {stock_name}", e, tb[-600:])
                 return False
-
-            # 승인 → 백테스트 기록 + 리포트 전송
-            await _run_sync(record_recommendation, stock)
-
-            # 고위험이면 경고 딱지 추가
-            warning_tag = ""
-            if is_high_risk and stock.get("risk_warnings"):
-                warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
-
-            full = f"<b>{label_prefix}</b> {warning_tag}" + report
-            chunks = [full[j:j+4096] for j in range(0, len(full), 4096)]
-            for chunk in chunks:
-                await _run_sync(send_message, chunk)
-            return True
 
         # ── 메인 추천 ──
         approved_main = 0

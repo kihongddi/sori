@@ -200,8 +200,8 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     except Exception as e:
         logger.warning("키움 enrich 실패 (%s): %s — 네이버 fallback", code, e)
         try:
-            from telegram_bot.sender import send_message
-            send_message(f"⚠️ [키움 fallback] <b>{code}</b> 데이터 수집 실패 → 네이버로 대체\n오류: {e}")
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"키움 데이터 실패→네이버 대체 ({code})", e)
         except Exception:
             pass
 
@@ -303,6 +303,12 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             enriched.setdefault("volume_ratio20", round(_tv / _pv, 2))
         else:
             enriched.setdefault("volume_ratio20", 0)
+            # volume_ratio를 계산할 수 없는 경우 → 알림
+            try:
+                from telegram_bot.sender import send_error_alert
+                send_error_alert(f"OHLCV 실패 ({code}/{enriched.get('name','')})", e)
+            except Exception:
+                pass
         enriched["above_ma5"] = True
         enriched["rsi"] = 50.0
 
@@ -375,6 +381,11 @@ def screen_stocks(
             logger.info("ka10066 사전 로드 완료: %d종목", len(investor_cache))
     except Exception as _e:
         logger.warning("ka10066 사전 로드 실패: %s — 종목별 API 조회로 fallback", _e)
+        try:
+            from telegram_bot.sender import send_error_alert
+            send_error_alert("ka10066 투자자별 사전 로드 실패 (종목별 fallback 전환)", _e)
+        except Exception:
+            pass
 
     for i, stock in enumerate(candidates, 1):
         name = stock.get("name", stock.get("stock_code"))
