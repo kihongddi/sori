@@ -6,6 +6,7 @@ import asyncio
 import re
 import os
 import sys
+from datetime import datetime, timezone
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -39,7 +40,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/restart — 봇 재시작(관리자)\n"
         "/ping — 봇 상태 확인\n"
         "/token — AI 토큰 사용량\n"
-        "/theme [키워드] — 테마 검색\n\n"
+        "/theme — 키움 급상승 테마 TOP5\n\n"
         "<b>💬 일반 입력</b>\n"
         "뉴스 / news — 실시간 뉴스 요약\n"
         "종목명 또는 종목코드 — AI 종목 분석(매수/매도/관망)\n\n"
@@ -82,12 +83,13 @@ async def _run_analysis(update: Update, query: str):
         import asyncio
         from stock.analyzer import analyze_stock
         from news.news_db import search_news
+        requested_at = update.message.date if update and update.message and update.message.date else datetime.now(timezone.utc)
 
         # 분석 동시 실행 수 제한으로 CPU/API/DB 폭주 방지
         async with _ANALYSIS_SEMAPHORE:
             # search_news는 SQLite 동기 호출 → executor로 감싸서 봇 멈춤 방지
             loop = asyncio.get_event_loop()
-            news_snippets = await loop.run_in_executor(None, search_news, query, 5)
+            news_snippets = await loop.run_in_executor(None, lambda: search_news(query, 5, requested_at))
             result = await analyze_stock(query, news_snippets)
 
         # Telegram editMessage 한도: 4096자 → 초과 시 줄 단위 분할 전송
@@ -125,29 +127,47 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /테마 — 테마 검색 및 catch-up 분석
-    /테마           → 테마 상위 목록
-    /테마 [키워드]  → 키워드로 테마 검색
+    /theme — 키움 급상승 테마 TOP5 + 이유 + 관련 뉴스 1줄
+    (요청 시각 기준 데이터 컷오프 적용)
     """
-    from stock.theme_mapper import search_themes
-
-    keyword = " ".join(context.args).strip() if context.args else ""
+    from stock.theme_mapper import get_realtime_rising_themes, get_theme_cache_age_sec
+    from news.news_db import search_news
+    requested_at = update.message.date if update and update.message and update.message.date else datetime.now(timezone.utc)
     msg = await update.message.reply_text("⏳ 테마 검색 중...")
 
     try:
-        themes = search_themes(keyword=keyword) if keyword else search_themes()
+        themes = get_realtime_rising_themes(limit=5, cache_ttl_sec=45, force_refresh=False)
         if not themes:
             await msg.edit_text("📭 테마 검색 결과 없음")
             return
 
-        lines = [f"📂 <b>테마 검색 결과</b> ({len(themes)}건)\n"]
-        for t in themes[:10]:
-            lines.append(
-                f"• <b>{t['name']}</b> ({t['code']})\n"
-                f"  종목수: {t['stock_count']} | 등락률: {t['change_pct']:+.1f}% | 수익률: {t['profit_rate']:+.1f}%\n"
-                f"  대표종목: {t['main_stock']} | 상승/하락: {t['rising_count']}/{t['falling_count']}"
+        lines = [f"🔥 <b>키움 급상승 테마 TOP5</b> ({len(themes)}건, 요청시각 기준)\n"]
+        for idx, t in enumerate(themes, 1):
+            theme_name = t.get("name", "N/A")
+            change_pct = t.get("change_pct", 0.0)
+            rising = t.get("rising_count", 0)
+            falling = t.get("falling_count", 0)
+            total = rising + falling
+            strength_ratio = (rising / total * 100) if total else 0.0
+            reason = (
+                f"상승률 {change_pct:+.1f}%"
+                f", 상승종목 비중 {strength_ratio:.0f}%"
+                f", 대표종목 {t.get('main_stock', 'N/A')}"
             )
-        lines.append("\n(테마 종목 분석은 낮 12시 백테스트/추천 보고서에서 자동 제공됩니다)")
+
+            related = search_news(theme_name, limit=1, until_dt=requested_at)
+            news_line = related[0] if related else "관련 뉴스 없음"
+            lines.append(
+                f"{idx}) <b>{theme_name}</b>\n"
+                f" - 이유: {reason}\n"
+                f" - 뉴스: {news_line}"
+            )
+
+        ts_text = requested_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        cache_age = get_theme_cache_age_sec()
+        cache_text = f"{cache_age}초 경과" if cache_age >= 0 else "캐시 없음"
+        lines.append(f"\n⏱ 기준시각: {ts_text}")
+        lines.append(f"🧠 테마 캐시: {cache_text} (TTL 45초)")
         from telegram_bot.sender import split_and_balance_html
         chunks = split_and_balance_html("\n".join(lines))
         if len(chunks) == 1:
@@ -250,7 +270,7 @@ def run_bot(token=None):
                 BotCommand("ping", "봇 상태 확인"),
                 BotCommand("restart", "봇 재시작(관리자)"),
                 BotCommand("token", "AI 토큰 사용량"),
-                BotCommand("theme", "테마 검색"),
+                BotCommand("theme", "키움 급상승 테마 TOP5"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())
 

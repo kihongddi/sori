@@ -6,7 +6,7 @@
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List
 
@@ -173,12 +173,21 @@ def save_news_batch(items: list[dict]) -> int:
             return 0
 
 
-def search_news(query: str, limit: int = 5) -> list[str]:
-    """뉴스 검색. SQLite FTS5 우선, 실패 시 LIKE 폴백."""
+def search_news(query: str, limit: int = 5, until_dt: datetime | None = None) -> list[str]:
+    """뉴스 검색. SQLite FTS5 우선, 실패 시 LIKE 폴백.
+
+    until_dt가 주어지면 해당 시각(UTC, naive로 변환) 이전 뉴스만 조회한다.
+    """
     if not query or not query.strip():
         return []
     _init_db()
     engine = _get_engine()
+
+    cutoff = None
+    if until_dt is not None:
+        # DB에는 UTC naive로 저장됨(datetime.utcnow).
+        # aware datetime이면 UTC로 변환 후 naive로 맞춘다.
+        cutoff = until_dt.astimezone(timezone.utc).replace(tzinfo=None) if until_dt.tzinfo else until_dt
 
     with Session(engine) as session:
         try:
@@ -187,30 +196,57 @@ def search_news(query: str, limit: int = 5) -> list[str]:
             if not words:
                 return []
             fts_match = " OR ".join(words)
-            rows = session.execute(
-                text("""
-                    SELECT n.title, n.body, n.collected_at
-                    FROM news_fts f
-                    JOIN news n ON f.rowid = n.id
-                    WHERE news_fts MATCH :match
-                    ORDER BY n.collected_at DESC
-                    LIMIT :limit
-                """),
-                {"match": fts_match, "limit": limit},
-            ).fetchall()
+            if cutoff is None:
+                rows = session.execute(
+                    text("""
+                        SELECT n.title, n.body, n.collected_at
+                        FROM news_fts f
+                        JOIN news n ON f.rowid = n.id
+                        WHERE news_fts MATCH :match
+                        ORDER BY n.collected_at DESC
+                        LIMIT :limit
+                    """),
+                    {"match": fts_match, "limit": limit},
+                ).fetchall()
+            else:
+                rows = session.execute(
+                    text("""
+                        SELECT n.title, n.body, n.collected_at
+                        FROM news_fts f
+                        JOIN news n ON f.rowid = n.id
+                        WHERE news_fts MATCH :match
+                          AND n.collected_at <= :cutoff
+                        ORDER BY n.collected_at DESC
+                        LIMIT :limit
+                    """),
+                    {"match": fts_match, "cutoff": cutoff, "limit": limit},
+                ).fetchall()
 
             if not rows:
                 like_q = f"%{query}%"
-                rows = session.execute(
-                    text("""
-                        SELECT title, body, collected_at
-                        FROM news
-                        WHERE title LIKE :q OR body LIKE :q OR keywords LIKE :q
-                        ORDER BY collected_at DESC
-                        LIMIT :limit
-                    """),
-                    {"q": like_q, "limit": limit},
-                ).fetchall()
+                if cutoff is None:
+                    rows = session.execute(
+                        text("""
+                            SELECT title, body, collected_at
+                            FROM news
+                            WHERE title LIKE :q OR body LIKE :q OR keywords LIKE :q
+                            ORDER BY collected_at DESC
+                            LIMIT :limit
+                        """),
+                        {"q": like_q, "limit": limit},
+                    ).fetchall()
+                else:
+                    rows = session.execute(
+                        text("""
+                            SELECT title, body, collected_at
+                            FROM news
+                            WHERE (title LIKE :q OR body LIKE :q OR keywords LIKE :q)
+                              AND collected_at <= :cutoff
+                            ORDER BY collected_at DESC
+                            LIMIT :limit
+                        """),
+                        {"q": like_q, "cutoff": cutoff, "limit": limit},
+                    ).fetchall()
 
             results = []
             for title, body, ts in rows:

@@ -7,9 +7,13 @@
 #   3. 선두주 vs 2차 수혜주 분류 (catch-up gap 분석)
 
 import logging
+import time as _time
 from stock import kiwoom_api as kw
 
 logger = logging.getLogger("sori.stock.theme_mapper")
+
+_theme_cache: list[dict] = []
+_theme_cache_ts: float = 0.0
 
 
 def search_themes(keyword: str = "", date_tp: str = "10", sort_by: str = "1") -> list[dict]:
@@ -47,6 +51,36 @@ def search_themes(keyword: str = "", date_tp: str = "10", sort_by: str = "1") ->
             "main_stock": item.get("main_stk", "").strip(),
         })
     return results
+
+
+def get_realtime_rising_themes(limit: int = 5, cache_ttl_sec: int = 45, force_refresh: bool = False) -> list[dict]:
+    """
+    키움 ka90001 기준 급상승 테마 조회.
+    - force_refresh=True: 캐시 무시하고 즉시 새 조회
+    - force_refresh=False: cache_ttl_sec 이내면 캐시 재사용 (폴링 부하 완화)
+    """
+    global _theme_cache, _theme_cache_ts
+
+    now = _time.time()
+    if (not force_refresh) and _theme_cache and (now - _theme_cache_ts) < cache_ttl_sec:
+        themes = _theme_cache
+    else:
+        themes = search_themes(sort_by="1")
+        _theme_cache = themes
+        _theme_cache_ts = now
+
+    if not themes:
+        return []
+
+    ranked = sorted(themes, key=lambda x: x.get("change_pct", 0), reverse=True)
+    return ranked[:limit]
+
+
+def get_theme_cache_age_sec() -> int:
+    """현재 테마 캐시 경과 시간(초). 캐시가 없으면 -1."""
+    if _theme_cache_ts <= 0:
+        return -1
+    return int(max(0, _time.time() - _theme_cache_ts))
 
 
 def get_theme_stocks(theme_code: str, date_tp: str = "2") -> list[dict]:
