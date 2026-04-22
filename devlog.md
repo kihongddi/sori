@@ -2,6 +2,76 @@
 
 ---
 
+## 2026-04-22
+
+### 아침 뉴스 미전송 사건 분석 + 시스템 개선 + 아키텍처 논의
+
+**변경 파일**
+- `news/summarizer.py`
+- `stock/volume_screener.py`
+- `stock/kiwoom_api.py`
+- `devlog.md`
+
+**아침 뉴스 미전송 원인**
+- 2026-04-22 07:00 `job_morning_review` 실행 시 "수집된 뉴스 없음" 메시지 전송.
+- 근본 원인: 로컬 PC가 02:21 KST에 종료되면서 `main.py` + `channel_reader` 멈춤.
+- Railway 서버에서 별도로 `channel_reader`가 실행 중이지 않아, 02:21~07:00 사이 뉴스 수집 실패.
+- 사용자 확인: "앞으로 Railway만 사용" 결정. 로컬 실행 금지.
+
+**요약 품질 개선 (summarizer.py)**
+- 문제: AI가 프롬프트 내용("사용자가~ 규칙~")을 그대로 메시지에 노출 + 말끝 잘림.
+- 수정 1: 프롬프트에서 서론/규칙 설명 문구 제거. "오직 최종 요약 본문만 출력" 강조.
+- 수정 2: `max_tokens` 1000 → 2000 (100건 요약 시 말끝 잘림 방지).
+- 수정 3: Kimi K2.5 `reasoning` 필드 노출 차단. `content`가 비어있으면 Groq fallback.
+- 수정 4: `_call_ai()`에서 OpenRouter 빈 응답 시 `ValueError` raise → Groq 자동 전환.
+- 테스트 결과: Groq fallback 정상 작동, 깔끔한 요약 출력 확인.
+
+**거래량 급증 종목 "항상 없음" 문제 (volume_screener.py)**
+- 원인: `scan_volume_surge()`가 키움증권 REST API(`ka10023`) 호출.
+- Railway는 서버리스라 고정 IP가 없음. 키움 API는 IP 화이트리스트 필수.
+- 결과: API 호출 실패 → 예외 발생 → 빈 리스트 반환 → "거래량 급증 종목 없음".
+- 수정: `scan_and_report()`가 예외를 삼키지 않고 에러 원인을 텔레그램에 노출하도록 변경.
+- 수정: `kiwoom_api._issue_token()`에서 키 미설정 시 명확한 에러 메시지 반환.
+
+**봇 분리 아키텍처 논의 (폐기 → 원래 방식 유지)**
+- 아이디어: Railway(뉴스봇) + 로컬(주식봇)으로 분리. 로컬에서 키움API 활용.
+- 검토 결과:
+  1. 텔레그램 Conflict: 같은 봇 토큰으로 두 곳 동시 polling → `getUpdates` 충돌.
+  2. SQLite 공유 불가: `news.db`를 Railway-로컬 간 네트워크 공유 불가능.
+  3. PostgreSQL 교체 검토: Railway 물거나 외부 DB로 마이그레이션 필요 → 과도한 작업.
+  4. 프록시 서버 검토: Oracle Cloud Free Tier 권장되나 가입 번거로움 → 기각.
+- 결론: **원래 방식 유지**. Railway에서만 `main.py` 실행. 로컬 실행 금지.
+- 대안: 키움 API 대신 네이버 크롤링으로 `volume_screener` fallback 구현 (추후 검토).
+
+**리스크 / 롤백 포인트**
+- Railway만 사용 시 키움 API(`ka10023`/`ka10024`)는 영구히 사용 불가 (IP 제한).
+- `/급등`, `job_realtime_alerts` 중 키움 의존 기능은 Railway에서 동작하지 않음.
+- 해결 전까지는 네이버 fallback 또는 키움 IP 제한 해제가 필요.
+
+**Handoff**
+- **Done**
+  - summarizer.py 요약 품질 개선 (프롬프트 노출 제거 + max_tokens 2000 + Groq fallback).
+  - volume_screener.py / kiwoom_api.py 에러 원인 노출 개선.
+  - 봇 분리 아키텍처 논의 및 원래 방식 유지 결정.
+- **Not done**
+  - 키움 API IP 제한 해결 (Railway 고정 IP 없음).
+  - volume_screener 네이버 fallback 구현.
+  - `_manual_morning.py` 테스트 스크립트 삭제 완료.
+- **Next top 3**
+  1. `volume_screener.py` 네이버/네이버 모바일 API fallback 구현 (키움 없이도 동작).
+  2. Railway Variables에 KIWOOM_APP_KEY/SECRET 설정 시도 (IP 제한은 별도).
+  3. 키움증권에 동적 IP 환경에서의 사용 가능 여부 문의.
+
+---
+
+---
+
+---
+
+---
+
+---
+
 ## 2026-04-21
 
 ### 오늘 한 일
