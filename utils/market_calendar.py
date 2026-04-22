@@ -1,0 +1,90 @@
+# utils/market_calendar.py
+# 한국 장 개장일/휴장일 관리
+#
+# 원칙:
+#   - 평일(월~금)이면서 공휴일이 아닌 날이 장 개장일
+#   - data/holidays.json 에 공휴일 목록 저장
+#   - 매월 말일(25일)에 다음 달 공휴일 자동 업데이트
+#   - 전날 저녁(20:00)에 "내일 휴장일" 알람 발송
+
+import json
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import holidays
+import pytz
+
+logger = logging.getLogger("sori.market_calendar")
+
+_KST = pytz.timezone("Asia/Seoul")
+_HOLIDAY_PATH = Path("data/holidays.json")
+
+
+def _load_all() -> dict:
+    if _HOLIDAY_PATH.exists():
+        try:
+            return json.loads(_HOLIDAY_PATH.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning("holidays.json 로드 실패: %s", e)
+    return {}
+
+
+def _save_all(data: dict):
+    try:
+        _HOLIDAY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _HOLIDAY_PATH.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.error("holidays.json 저장 실패: %s", e)
+
+
+def get_holidays(year: int) -> set[str]:
+    """해당 연도의 공휴일 날짜 문자열 집합(YYYY-MM-DD) 반환.
+    데이터가 없으면 holidays 패키지로 자동 생성."""
+    data = _load_all()
+    key = str(year)
+    if key not in data:
+        logger.info("공휴일 데이터 없음 — 자동 생성: %s년", year)
+        return set(update_year(year))
+    return set(data.get(key, []))
+
+
+def is_market_day(d: datetime) -> bool:
+    """평일(월~금)이고 공휴일이 아니면 True."""
+    if d.weekday() >= 5:  # 토(5), 일(6)
+        return False
+    return d.strftime("%Y-%m-%d") not in get_holidays(d.year)
+
+
+def is_tomorrow_market_day(today: datetime | None = None) -> bool:
+    today = today or datetime.now(tz=_KST)
+    tomorrow = today + timedelta(days=1)
+    return is_market_day(tomorrow)
+
+
+def update_year(year: int) -> list[str]:
+    """holidays 패키지로 해당 연도 전체 공휴일을 갱신."""
+    kr_holidays = holidays.KR(years=year)
+    dates = sorted([d.strftime("%Y-%m-%d") for d in kr_holidays.keys()])
+    data = _load_all()
+    data[str(year)] = dates
+    _save_all(data)
+    logger.info("공휴일 갱신 완료: %s년 %d건", year, len(dates))
+    return dates
+
+
+def update_next_month(today: datetime | None = None) -> list[str]:
+    """다음 달 공휴일만 미리 업데이트 (매월 말일 실행)."""
+    today = today or datetime.now(tz=_KST)
+    next_month = today + timedelta(days=32)
+    next_month = next_month.replace(day=1)
+    year, month = next_month.year, next_month.month
+
+    # 연도 단위로 전체 갱신 (holidays 패키지 효율)
+    all_dates = update_year(year)
+    next_month_dates = [d for d in all_dates if d.startswith(f"{year}-{month:02d}")]
+    logger.info("다음 달(%d-%02d) 공휴일 %d건 업데이트", year, month, len(next_month_dates))
+    return next_month_dates

@@ -28,9 +28,10 @@ google-genai==1.70.0
 pytz==2026.1
 
 # 국내 주식 데이터 (B파트 — KRX 직접 연동)
-pykrx                  # OHLCV, 투자자매매, PER/PBR, 시가총액 (Railway/Linux)
+pykrx                  # OHLCV, 투자자매매, PER/PBR, 시가총액
 finance-datareader     # pykrx fallback + 종목 리스트 (KOSPI/KOSDAQ)
 plotly                 # finance-datareader 의존성
+holidays               # 한국 공휴일 자동 감지
 
 # WebSocket (Kiwoom 조건검색 실시간)
 websocket-client==1.9.0

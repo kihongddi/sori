@@ -200,8 +200,12 @@ def _call(api_id: str, endpoint: str, data: dict,
             try:
                 from telegram_bot.sender import send_error_alert
                 send_error_alert(
-                    f"키움 API Circuit Breaker OPEN ({api_id})",
-                    Exception(f"{_circuit_failure_count}회 연속 실패: {e}"),
+                    "키움 API 장애",
+                    Exception(
+                        f"Circuit Breaker OPEN ({api_id})\n"
+                        f"→ 네이버 API fallback으로 자동 전환됩니다.\n"
+                        f"연속 실패: {_circuit_failure_count}회 | 원인: {e}"
+                    ),
                 )
             except Exception:
                 pass

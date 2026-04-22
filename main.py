@@ -15,7 +15,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import config
-from config import check_config, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_ALERT_BOT_TOKEN, IS_RAILWAY
+from config import check_config, TELEGRAM_BOT_TOKEN
 from telegram_bot.bot import run_bot
 from telegram_bot.sender import send_message
 
@@ -97,19 +97,11 @@ def main():
     _configure_console_encoding()
     _setup_logging()
 
-    # 환경별 토큰 선택
-    if IS_RAILWAY:
-        active_token = TELEGRAM_NEWS_BOT_TOKEN
-        bot_label = "뉴스봇"
-    else:
-        active_token = TELEGRAM_ALERT_BOT_TOKEN
-        bot_label = "알림봇"
-
-    role = config.BOT_ROLE
-    display_label = f"{bot_label} [{role}]"
-
+    active_token = TELEGRAM_BOT_TOKEN
+    bot_label = "소리"
+    display_label = bot_label
     _safe_print("=" * 40)
-    _safe_print(f"  소리(SORI) - 주식 자동매매 {display_label}")
+    _safe_print(f"  소리(SORI) - 주식 자동매매 알림봇")
     _safe_print("=" * 40)
 
     # ── 1. 설정값 확인 ──────────────────────
@@ -131,6 +123,14 @@ def main():
         send_message(f"🟢 {bot_label} 시작")
     except Exception as e:
         _safe_print(f"⚠️ 시작 알림 전송 실패: {e}")
+
+    # ── 2.5 부팅 시 놓친 스케줄 catch-up ───
+    try:
+        from boot_catchup import run_catchup
+        run_catchup()
+    except Exception as e:
+        logger = logging.getLogger("sori.main")
+        logger.warning("Boot catch-up 오류 (무시): %s", e)
 
     # ── 3. 텔레그램 채널 리더 (뉴스 수집 + catch-up)
     from news.channel_reader import run_channel_reader

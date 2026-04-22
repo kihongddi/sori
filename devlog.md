@@ -1479,4 +1479,125 @@ py main.py --test
 
 ---
 
+## 2026-04-22 — SORI v2.0 대거개편 Phase 1~2: 투웨이 통합 + Boot Catch-Up
+
+**작업 요약**
+- 로컬/Railway 투웨이 운영 구조를 단일 로컬 인스턴스로 통합
+- `IS_RAILWAY`, `BOT_ROLE`, `TELEGRAM_NEWS_BOT_TOKEN`, `TELEGRAM_ALERT_BOT_TOKEN` 분기 전부 제거
+- 부팅 시 놓친 스케줄 자동 catch-up (`boot_catchup.py`) 구현
+- `data/job_state.json`으로 각 job 마지막 실행 시각 기록 → 중복 실행 방지
+
+**변경 파일 목록**
+- `config.py` — 토큰/환경 분기 제거, 단일 `TELEGRAM_BOT_TOKEN`만 사용
+- `telegram_bot/sender.py` — `_tg_url()` 내 `IS_RAILWAY` 분기 제거
+- `main.py` — `IS_RAILWAY` import 제거, 시작 알림 통일, `run_catchup()` 호출 추가
+- `news/scheduler.py` — `IS_RAILWAY`/`BOT_ROLE` 분기 제거, `_record_job_run()` 추가, setup_jobs() 단순화
+- `boot_catchup.py` — ★ 신규, missed job 식별 및 순차 실행
+- `AGENTS.md` — 구조 변경 반영
+
+**변경 이유 (왜)**
+- `IS_RAILWAY` 분기가 `main.py`, `config.py`, `sender.py`, `scheduler.py` 등 4개 파일 이상에 흩어져 있어 수정/디버깅 시 오류가 끊이지 않음.
+- 텔레그램 봇이 2개(`NEWS_BOT`, `ALERT_BOT`)라 메시지 출처 혼란 + 토큰 관리 복잡.
+- 07:00 아침 브리핑은 `run_daily` 기반 → 컴퓨터 꺼져있으면 영영 사라짐.
+- 키움API는 로컬에서만 쓸 수 있는데, Railway 쪽 코드에서도 키움 관련 호출이 섞여 있어 예외 유발.
+
+**핵심 수정 내용**
+1. `config.py`: `TELEGRAM_NEWS_BOT_TOKEN`/`TELEGRAM_ALERT_BOT_TOKEN` 제거. `IS_RAILWAY=False` 고정. `BOT_ROLE="full"` 고정.
+2. `sender.py`: `_tg_url()`이 항상 `TELEGRAM_BOT_TOKEN`만 사용.
+3. `main.py`: 시작 메시지 `"소리(SORI) - 주식 자동매매 알림봇"`으로 통일. `boot_catchup.run_catchup()` 호출.
+4. `scheduler.py`: `setup_jobs()`에서 `if BOT_ROLE == "alert"` 등 분기 전부 삭제. 전체 job 등록으로 단순화.
+5. `boot_catchup.py`: `_JOBS`에 4개 job 정의. `_should_run()`으로 "오늘 실행 안 했고 scheduled time 지남" 체크. `asyncio.run()`으로 async job 동기 실행. 오류는 로그만 남기고 텔레그램 전파 안 함.
+6. `scheduler.py`: 각 job `finally` 블록에서 `_record_job_run()` 호출 → `data/job_state.json`에 타임스탬프 기록.
+
+**리스크/롤백 포인트**
+- `.env`에 `BOT_ROLE=alert`가 있었으나 이제 무시됨. 사용자가 의도적으로 alert-only 모드를 원했을 수 있으나, 현재 요구사항은 "하나로 합치는 것"이므로 의도된 변경.
+- 키움API 키가 없는 환경에서 `job_realtime_alerts`/`job_swing_recommendation` 실행 시 오류 가능. 현재는 `kiwoom_api.py`의 Circuit Breaker가 작동하겠지만, Phase 3에서 `DISABLE_KIWOOM` graceful degradation을 추가할 예정.
+- 롤백 시 `git checkout` 또는 `REVISION_PLAN.md`의 Phase 1 이전 백업 구조로 복원.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile config.py main.py telegram_bot/sender.py news/scheduler.py boot_catchup.py`
+  - 결과: 전부 통과
+
+**Handoff**
+- **Done**
+  - Phase 1: 환경 단순화 (IS_RAILWAY/BOT_ROLE/토큰 분기 제거)
+  - Phase 2: boot_catchup.py 구현 + main.py 연동 + scheduler.py 실행 기록
+- **Not done**
+  - Phase 3: scheduler/ 디렉토리 분리 (jobs.py/catchup.py/setup.py)
+  - Phase 3: 키움API graceful degradation (`DISABLE_KIWOOM`)
+  - Windows 작업 스케줄러 가이드 문서화
+  - E2E boot catch-up 테스트 (07:05 가상 부팅 시뮬레이션)
+- **Next top 3**
+  1. `scheduler.py` → `scheduler/` 디렉토리 분리 (유지보수성)
+  2. 키움API 키 없을 때 `job_realtime_alerts`/`job_swing_recommendation` early return 처리
+  3. `AGENTS.md` 완전 갱신 + `REVISION_PLAN.md` Phase 3 스텝 실행
+
+
+
+---
+
+## 2026-04-22 — SORI v2.0 대거개편 Phase 2-1: 공휴일 감지 + Windows 작업 스케줄러 + 키움 알람 개선
+
+**작업 요약**
+- 공휴일 자동 감지 시스템 구축 (`utils/market_calendar.py`)
+- Windows 작업 스케줄러 등록 스크립트 + 가이드 문서 작성
+- 키움API Circuit Breaker OPEN 시 알람 메시지 개선 (fallback 안내 추가)
+- 모든 장중 job에 공휴일 early-return 적용
+
+**변경 파일 목록**
+- `utils/market_calendar.py` — ★ 신규, 한국 공휴일 관리 + 장 개장일 판정
+- `news/scheduler.py` — 공휴일 job 2개 추가 (`job_update_holidays`, `job_holiday_notice`), 기존 job에 휴장일 skip 추가
+- `boot_catchup.py` — `_is_market_day()`를 `utils.market_calendar.is_market_day()`로 교체
+- `stock/kiwoom_api.py` — Circuit Breaker 알람 메시지 개선 (네이버 fallback 안내)
+- `requirements.txt` — `holidays` 패키지 추가
+- `setup_windows_task.ps1` — ★ 신규, 작업 스케줄러 자동 등록 스크립트
+- `SETUP_WINDOWS_TASK.md` — ★ 신규, 상세 가이드
+
+**변경 이유 (왜)**
+- 사용자: "공휴일 자동감지 좋다. 매월 말일에 다음달걸 넣자. 전날에 텔레 알람 하나 본내줘."
+- 사용자: "windows 작업 스케줄러 이중 보험? 이건 좀더 쉽고 자세하게 설명해줘."
+- 사용자: "키움 api는 실패할일없어. fallback으로 네이버 api 있잖아. 그리고 정말 만약 실패하면 무조건 텔레그램 알람으로 알려줘."
+
+**핵심 수정 내용**
+1. `utils/market_calendar.py`:
+   - `holidays` 패키지로 한국 공휴일 수집
+   - `data/holidays.json`에 저장. 파일 없으면 `get_holidays()` 호출 시 **자동 생성**
+   - `is_market_day(d)`: 평일이고 공휴일 아니면 True
+   - `update_next_month()`: 다음 달 공휴일만 필터링해서 업데이트
+2. `news/scheduler.py`:
+   - `job_update_holidays`: 매월 25일 10:00 실행. 다음 달 공휴일 업데이트 후 텔레그램 알림.
+   - `job_holiday_notice`: 매일 20:00 실행. 내일 휴장일이면 "내일은 휴장일입니다" 알람.
+   - `job_morning_review`/`job_noon_feedback`/`job_news_digest`/`job_swing_recommendation`/`job_realtime_alerts` 시작 부분에 `if not is_market_day(): return` 추가.
+3. `setup_windows_task.ps1`:
+   - `Register-ScheduledTask`로 `SORI_AutoStart` 작업 등록
+   - 트리거: 매일 06:50 + 사용자 로그온 시
+   - 설정: `StartWhenAvailable`, 배터리 모드 허용, 3분 타임아웃
+4. `kiwoom_api.py`:
+   - Circuit Breaker OPEN 시 알람 메시지에 `→ 네이버 API fallback으로 자동 전환됩니다.` 명시
+
+**리스크/롤백 포인트**
+- `holidays` 패키지가 설치 안 된 환경에서는 `market_calendar.py` import 실패. `requirements.txt`에 추가했지만 기존 가상환경 미사용 시 pip install 필요.
+- 공휴일 데이터가 틀릴 가능성 (대체공휴일, 임시공휴일 등). `holidays` 패키지는 공식 지정 공휴일만 반영하므로, 임시공휴일은 수동으로 `data/holidays.json`에 추가해야 함.
+- 작업 스케줄러 등록 시 관리자 권한 필요. 스크립트 실행 실패 시 수동 가이드(`SETUP_WINDOWS_TASK.md`)로 우회 가능.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile config.py main.py telegram_bot/sender.py news/scheduler.py boot_catchup.py utils/market_calendar.py stock/kiwoom_api.py`
+  - 결과: 전부 통과
+- `py -c "from utils.market_calendar import is_market_day, update_year; print('market_calendar OK')"`
+  - 결과: 통과 (2026년 공휴일 자동 생성 확인)
+
+**Handoff**
+- **Done**
+  - Phase 1: 투웨이 통합 (IS_RAILWAY/BOT_ROLE/토큰 분기 제거)
+  - Phase 2: boot_catchup.py + job_state.json
+  - Phase 2-1: 공휴일 감지 + 휴장일 알람 + Windows 작업 스케줄러 + 키움 알람 개선
+- **Not done**
+  - Phase 3: scheduler/ 디렉토리 분리 (jobs.py/catchup.py/setup.py)
+  - E2E boot catch-up 테스트 (07:05 가상 부팅 시뮬레이션)
+  - `AGENTS.md` 완전 갱신 (Windows 작업 스케줄러 내용 추가 필요)
+- **Next top 3**
+  1. `scheduler.py` → `scheduler/` 디렉토리 분리
+  2. `AGENTS.md` + `REVISION_PLAN.md` 최종 갱신
+  3. E2E 테스트: 07:05 가상 부팅 시 boot_catchup이 `job_morning_review`를 실행하는지 검증
+
 ---

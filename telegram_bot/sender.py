@@ -11,7 +11,7 @@ import html
 import logging
 import re
 import requests
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_CHAT_ID, IS_RAILWAY
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
 logger = logging.getLogger("sori.sender")
 
@@ -82,8 +82,7 @@ def split_and_balance_html(text: str) -> list[str]:
 
 
 def _tg_url():
-    token = TELEGRAM_NEWS_BOT_TOKEN if IS_RAILWAY else TELEGRAM_BOT_TOKEN
-    return f"https://api.telegram.org/bot{token}"
+    return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 
 _ERROR_COOLDOWN_SECONDS = 60

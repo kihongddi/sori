@@ -12,15 +12,15 @@ load_dotenv()
 # 텔레그램 봇 토큰 (BotFather에서 받은 것)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
-# Railway / 로컬 환경별 봇 토큰 (없으면 기존 토큰 fallback)
-TELEGRAM_NEWS_BOT_TOKEN = os.getenv("TELEGRAM_NEWS_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
-TELEGRAM_ALERT_BOT_TOKEN = os.getenv("TELEGRAM_ALERT_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
+# (레거시) Railway/로컬 분리용 토큰 — v2.0 통합 후 미사용
+TELEGRAM_NEWS_BOT_TOKEN = TELEGRAM_BOT_TOKEN
+TELEGRAM_ALERT_BOT_TOKEN = TELEGRAM_BOT_TOKEN
 
-# Railway 환경 감지
-IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+# Railway 환경 감지 (v2.0 이후 미사용, 하위호환용)
+IS_RAILWAY = False
 
-# 봇 역할 (full: 전체 | news: 뉴스/브리핑/추천 | alert: 실시간 알림만)
-BOT_ROLE = os.getenv("BOT_ROLE", "full")
+# 봇 역할 (v2.0 이후 항상 full, 하위호환용)
+BOT_ROLE = "full"
 
 # 내 텔레그램 채팅 ID (메시지를 받을 곳)
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -77,16 +77,11 @@ def check_config():
     .env 파일에 값이 제대로 입력됐는지 확인해요.
     프로그램 시작할 때 한 번 호출하면 됩니다.
     """
-    # Railway: TELEGRAM_NEWS_BOT_TOKEN 필수 / 로컬: TELEGRAM_BOT_TOKEN 필수
-    active_token = TELEGRAM_NEWS_BOT_TOKEN if IS_RAILWAY else TELEGRAM_BOT_TOKEN
-    token_name = "TELEGRAM_NEWS_BOT_TOKEN" if IS_RAILWAY else "TELEGRAM_BOT_TOKEN"
-    if not active_token or active_token == "여기에_봇_토큰_입력":
-        raise ValueError(f"❌ {token_name}을 입력해주세요!")
+    if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "여기에_봇_토큰_입력":
+        raise ValueError("❌ TELEGRAM_BOT_TOKEN을 입력해주세요!")
 
     if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "여기에_채팅ID_입력":
         raise ValueError("❌ TELEGRAM_CHAT_ID를 입력해주세요!")
 
     _safe_print("✅ 설정값 확인 완료!")
-
-# Railway/로컬 환경별 토큰 체크 분기
 

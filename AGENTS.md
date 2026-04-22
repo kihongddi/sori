@@ -39,18 +39,20 @@
 ---
 
 ## 현재 파일 구조
-- `main.py` — 진입점, 로깅 설정, 시작🟢/종료🔴 전송
-- `config.py` — .env에서 설정 로드
+- `main.py` — 진입점, 로깅 설정, 시작🟢/종료🔴 전송, boot catch-up 호출
+- `config.py` — .env에서 설정 로드 (단일 토큰, 환경 분기 제거)
+- `boot_catchup.py` — ★ 부팅 시 놓친 스케줄 자동 실행 (07:00/12:00/14:50/15:00)
 - `telegram_bot/bot.py` — 텔레그램 봇 실행
 - `telegram_bot/sender.py` — send_message(동기) / send_message_async(비동기) / send_photo_async / close_session
 - `news/channel_reader.py` — Telethon 채널 실시간 감시
 - `news/collector.py` — RSS 수집 + 신문 형식 브리핑
 - `news/rss.py` — RSS 파싱 (한국경제, 연합뉴스 활성)
 - `news/summarizer.py` — AI 요약 (simplify_batch로 1회 호출 처리)
-- `news/scheduler.py` — 스케줄러 (평일만: 07:00 브리핑 + 14:00 뉴스 + 15:00 추천, 월요일은 주말 뉴스 포함)
+- `news/scheduler.py` — 스케줄러 (평일만: 07:00 브리핑 + 12:00 피드백 + 14:50 다이제스트 + 15:00 추천 + 5분마다 실시간 알림)
 - `news/dart.py` — DART 공시 (비활성화 중)
 - `stock/kiwoom_api.py` — 키움증권 REST API 클라이언트 (토큰 자동관리 + 시세/호가/투자자/주문)
-- `last_seen.json` — catch-up용 마지막 접속 시간
+- `data/last_seen.json` — Telethon catch-up용 마지막 접속 시간
+- `data/job_state.json` — ★ 스케줄별 마지막 실행 기록 (boot catch-up 중복 방지)
 - `devlog.md` — 개발 일지 (작업 마무리마다 자동 업데이트)
 
 ---
@@ -84,8 +86,17 @@ Groq → Gemini → 원문
 - Gemini 할당량 문제 (limit:0)
 - catch-up `limit=100` → `iter_messages` 교체 필요
 - RSS 중복 체크 URL 기반으로 개선 필요
+- 키움API 없는 환경 graceful degradation (Phase 3)
+- scheduler/ 디렉토리 분리 (Phase 3)
 
 ---
+
+## 부팅 시 Missed Job Catch-Up (v2.0)
+- `boot_catchup.py`가 `main.py` 시작 직후 실행됨
+- `data/job_state.json`에 각 job 마지막 실행 시각 기록
+- 07:00 브리핑을 놓쳤는데 07:05에 부팅 → 즉시 catch-up 실행
+- 06:50에 부팅 → 07:00까지 대기, 정상 스케줄로 실행
+- 실패핏 로그만 남기고 텔레그램 전파 안 함 (오류 누적 방지)
 
 ## AI 고도화 로드맵 (수츠케버 논문 기반)
 - [단기] 임베딩 기반 중복 뉴스 필터 (faiss + SQLite)
@@ -96,7 +107,10 @@ Groq → Gemini → 원문
 ---
 
 ## 작업 워크플로
-1. 작업 후: `devlog.md` 하단에 날짜 항목 추가 → `git add devlog.md && git commit && git push`
+1. 작업 후: `devlog.md` **기존 마지막 항목 위**에 날짜 항목 삽입 → `git add devlog.md && git commit && git push`
+   - **절대 `WriteFile(mode="append")` 금지**: EOF에 붙이면 `---` 구분선이 꼬임
+   - **삽입 위치**: 기존 마지막 `## 날짜 — 제목` **위**에 새 항목을 넣는다
+   - **구분선 유지**: 새 항목 앞뒤로 `---`가 정확히 하나씩 있어야 함
 2. 실수 발생 시: 아래 목록에 즉시 추가
 
 ### 커밋 규칙 (AI 공통, 항상 적용)
@@ -110,6 +124,7 @@ Groq → Gemini → 원문
    - 변경 이유 (왜)
    - 리스크/롤백 포인트
    - 검증 커맨드 + 결과
+   - **작성 위치**: 기존 마지막 항목 **위**에 삽입 (`append` 금지)
 3. **다음 AI용 handoff 블록 필수**  
    - 이번 턴에서 한 것
    - 이번 턴에서 안 한 것

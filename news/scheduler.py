@@ -10,12 +10,15 @@
 #   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
 
 import asyncio
+import json
 import logging
 import os
 from datetime import time, datetime, timedelta
+from pathlib import Path
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message, _split_message
+from utils.market_calendar import is_market_day
 import pytz
 
 logger = logging.getLogger("sori.scheduler")
@@ -23,8 +26,23 @@ logger = logging.getLogger("sori.scheduler")
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 
-IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
-BOT_ROLE = os.getenv("BOT_ROLE", "full")  # full | news | alert
+IS_RAILWAY = False  # v2.0 이후 로컬 단일 인스턴스
+BOT_ROLE = "full"     # v2.0 이후 항상 full
+
+
+def _record_job_run(job_name: str):
+    """정상 스케줄 실행 후 job_state.json에 기록 (boot catch-up 중복 방지)."""
+    path = Path("data/job_state.json")
+    try:
+        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        state = {}
+    state[job_name] = datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.warning("job_state.json 기록 실패 (%s): %s", job_name, e)
 
 
 def _run_sync(func, *args):
@@ -40,11 +58,12 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     raw 뉴스 전송 없음 — 요약본만.
     ※ 백테스트/피드백은 12:00 job으로 분리됨.
     """
-    env_name = "Railway" if IS_RAILWAY else "로컬"
-    logger.info("[%s] job_morning_review 시작", env_name)
+    if not is_market_day(datetime.now(tz=_KST)):
+        logger.info("휴장일 — job_morning_review skip")
+        return
+    logger.info("[로컬] job_morning_review 시작")
     try:
-        env_label = "Railway 서버" if IS_RAILWAY else "로컬"
-        await _run_sync(send_message, f"🌅 아침 브리핑 ({env_label})")
+        await _run_sync(send_message, "🌅 아침 브리핑")
 
         from news.news_db import get_news_since
 
@@ -102,6 +121,8 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "07:00 아침 뉴스 요약 오류", e, traceback.format_exc()[-600:])
+    finally:
+        _record_job_run("job_morning_review")
 
 
 async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
@@ -110,8 +131,7 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
     어제 15:00에 추천한 종목이 오늘 장에서 어떻게 됐는지 분석.
     ※ 월요일은 금요일 추천 기준 (주말 이틀 건너뜀)
     """
-    env_name = "Railway" if IS_RAILWAY else "로컬"
-    logger.info("[%s] job_noon_feedback 시작", env_name)
+    logger.info("[로컬] job_noon_feedback 시작")
     try:
         from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
 
@@ -179,8 +199,8 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "12:00 피드백 오류", e, traceback.format_exc()[-600:])
-
-
+    finally:
+        _record_job_run("job_noon_feedback")
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
@@ -188,8 +208,10 @@ async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
     매일 14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음).
     15:00 스크리너의 뉴스 감성 분석(호재/악재)에 활용됨.
     """
-    env_name = "Railway" if IS_RAILWAY else "로컬"
-    logger.info("[%s] job_news_digest 시작", env_name)
+    if not is_market_day(datetime.now(tz=_KST)):
+        logger.info("휴장일 — job_news_digest skip")
+        return
+    logger.info("[로컬] job_news_digest 시작")
     try:
         from news.digest import build_daily_digest
         await _run_sync(build_daily_digest)
@@ -198,6 +220,8 @@ async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "14:50 뉴스 다이제스트 빌드 오류", e, traceback.format_exc()[-400:])
+    finally:
+        _record_job_run("job_news_digest")
 
 
 async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
@@ -212,8 +236,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
       5. AI 분석 → 종목별 단기 매매 리포트
       6. 텔레그램 전송
     """
-    env_name = "Railway" if IS_RAILWAY else "로컬"
-    logger.info("[%s] job_swing_recommendation 시작", env_name)
+    if not is_market_day(datetime.now(tz=_KST)):
+        logger.info("휴장일 — job_swing_recommendation skip")
+        return
+    logger.info("[로컬] job_swing_recommendation 시작")
     loop = asyncio.get_event_loop()
 
     await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
@@ -460,6 +486,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "15:00 오버나이트 추천 오류", e, traceback.format_exc()[-600:])
+    finally:
+        _record_job_run("job_swing_recommendation")
 
 
 def _get_today_str() -> str:
@@ -490,10 +518,11 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
     2) 공포지수 >= 75 (공매도 세력 급증)
     3) 쇼트 스퀴즈 후보 등장
     """
-    env_name = "Railway" if IS_RAILWAY else "로컬"
-    logger.info("[%s] job_realtime_alerts 시작", env_name)
+    logger.info("[로컬] job_realtime_alerts 시작")
     now = datetime.now(tz=_KST)
     if now.weekday() not in _WEEKDAYS:
+        return
+    if not is_market_day(now):
         return
     if not (time(9, 0) <= now.time() <= time(15, 30)):
         return
@@ -554,49 +583,66 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
         logger.warning("숏스퀴즈 알림 오류: %s", e)
 
 
+async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
+    """매월 25일 10:00 — 다음 달 공휴일 자동 업데이트."""
+    now = datetime.now(tz=_KST)
+    if now.day != 25:
+        return
+    try:
+        from utils.market_calendar import update_next_month
+        updated = await _run_sync(update_next_month, now)
+        if updated:
+            await _run_sync(send_message,
+                f"📅 <b>[공휴일 업데이트]</b>\n"
+                f"다음 달 공휴일 {len(updated)}건이 등록되었습니다.\n"
+                f"{', '.join(updated[:5])}" +
+                (" …" if len(updated) > 5 else "")
+            )
+        else:
+            await _run_sync(send_message,
+                "📅 <b>[공휴일 업데이트]</b>\n다음 달은 등록된 공휴일이 없습니다."
+            )
+    except Exception as e:
+        logger.error("공휴일 업데이트 오류: %s", e, exc_info=True)
+
+
+async def job_holiday_notice(context: ContextTypes.DEFAULT_TYPE):
+    """매일 20:00 — 내일이 휴장일이면 알람."""
+    try:
+        from utils.market_calendar import is_tomorrow_market_day
+        if is_tomorrow_market_day():
+            return
+        tomorrow = datetime.now(tz=_KST) + timedelta(days=1)
+        date_str = tomorrow.strftime("%m월 %d일")
+        await _run_sync(send_message,
+            f"📅 <b>[휴장 안내]</b>\n\n"
+            f"내일 {date_str}은 휴장일입니다.\n"
+            f"아침 브리핑과 실시간 알림은 발송되지 않습니다.\n\n"
+            f"편안한 밤 되세요 🌙"
+        )
+    except Exception as e:
+        logger.error("휴장 안내 오류: %s", e, exc_info=True)
+
+
 def setup_jobs(application):
     job_queue = application.job_queue
-    env_label = "Railway" if IS_RAILWAY else "로컬"
 
-    if BOT_ROLE == "alert":
-        # 실시간 알림 전용 (로컬 PC 권장)
-        job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
-        logger.info("알림봇 잡 등록 완료 (실시간 알림 전용)")
-        print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 역할=alert, 평일만 실행)")
-        print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
+    # v2.0: 단일 로컬 인스턴스 — 전체 기능 등록
+    job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
+    job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+    job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
+    job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
+    # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
+    job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
+    job_queue.run_daily(job_holiday_notice,       time=time(20, 0, tzinfo=_KST), days=tuple(range(7)), name="휴장일안내")
+    logger.info("봇 잡 등록 완료 (전체 기능)")
 
-    elif BOT_ROLE == "news":
-        # 뉴스/브리핑/피드백 전용 (추천 제외)
-        job_queue.run_daily(job_morning_review, time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
-        job_queue.run_daily(job_noon_feedback,  time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-        job_queue.run_daily(job_news_digest,    time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
-        logger.info("뉴스봇 잡 등록 완료 (브리핑/피드백, 추천 제외)")
-        print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 역할=news, 평일만 실행)")
-        print("   - 07:00 아침 뉴스 요약")
-        print("   - 12:00 정오 피드백")
-        print("   - 14:50 뉴스 다이제스트")
-
-    else:
-        # full: 전체 기능
-        if IS_RAILWAY:
-            job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
-            job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-            job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
-            job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-            logger.info("Railway full 봇 잡 등록 완료 (브리핑/추천/피드백)")
-        else:
-            # 로컬 full도 실시간 알림 + 추천을 같이 등록할 수 있음
-            job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
-            job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
-            job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-            job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
-            job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-            logger.info("로컬 full 봇 잡 등록 완료 (실시간알림 + 브리핑/추천/피드백)")
-
-        print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 역할=full, 평일만 실행)")
-        print("   - 07:00 아침 뉴스 요약")
-        print("   - 12:00 정오 피드백")
-        print("   - 14:50 뉴스 다이제스트")
-        print("   - 15:00 오버나이트 스윙 추천")
-        if not IS_RAILWAY:
-            print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
+    print("✅ 자동 스케줄 등록 완료! (역할=full, 평일만 실행)")
+    print("   - 07:00 아침 뉴스 요약")
+    print("   - 12:00 정오 피드백")
+    print("   - 14:50 뉴스 다이제스트")
+    print("   - 15:00 오버나이트 스윙 추천")
+    print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
+    print("   - 매월 25일 10:00 공휴일 업데이트")
+    print("   - 매일 20:00 휴장일 안내")
