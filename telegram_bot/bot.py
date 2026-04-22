@@ -118,6 +118,12 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{usage['primary_status']}\n"
         f"├ 모델: {usage['primary_model']}\n"
         f"└ 상태: 정상 작동\n\n"
+        f"🆓 <b>OpenRouter Free Chain</b>\n"
+        f"└ 상태: {usage.get('openrouter_free_chain', '미설정')}\n\n"
+        f"⚡ <b>Cerebras Fallback</b>\n"
+        f"└ 상태: {usage.get('cerebras_status', '미설정')}\n\n"
+        f"🧩 <b>Together Fallback</b>\n"
+        f"└ 상태: {usage.get('together_status', '미설정')}\n\n"
         f"🔑 <b>Groq Fallback</b>\n"
         f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
         f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
@@ -130,7 +136,11 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /theme — 키움 급상승 테마 TOP5 + 이유 + 관련 뉴스 1줄
     (요청 시각 기준 데이터 컷오프 적용)
     """
-    from stock.theme_mapper import get_realtime_rising_themes, get_theme_cache_age_sec
+    from stock.theme_mapper import (
+        get_realtime_rising_themes,
+        get_theme_cache_age_sec,
+        get_theme_stocks,
+    )
     from news.news_db import search_news
     requested_at = update.message.date if update and update.message and update.message.date else datetime.now(timezone.utc)
     msg = await update.message.reply_text("⏳ 테마 검색 중...")
@@ -149,10 +159,24 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             falling = t.get("falling_count", 0)
             total = rising + falling
             strength_ratio = (rising / total * 100) if total else 0.0
+            # 키움 원본 main_stock에는 해외 종목명이 섞일 수 있어, 한국 6자리 코드 기반 대표종목으로 보정
+            main_stock = t.get("main_stock", "N/A")
+            theme_code = t.get("code", "")
+            if theme_code:
+                try:
+                    k_stocks = [
+                        s for s in get_theme_stocks(theme_code)
+                        if _STOCK_CODE_RE.match(str(s.get("code", "")).strip())
+                    ]
+                    if k_stocks:
+                        k_stocks.sort(key=lambda s: float(s.get("change_pct", 0) or 0), reverse=True)
+                        main_stock = k_stocks[0].get("name", main_stock) or main_stock
+                except Exception:
+                    pass
             reason = (
                 f"상승률 {change_pct:+.1f}%"
                 f", 상승종목 비중 {strength_ratio:.0f}%"
-                f", 대표종목 {t.get('main_stock', 'N/A')}"
+                f", 대표종목 {main_stock}"
             )
 
             related = search_news(theme_name, limit=1, until_dt=requested_at)

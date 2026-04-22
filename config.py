@@ -40,6 +40,12 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 # OpenRouter API 키 (openrouter.ai) — Kimi/Groq/Claude 통합
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
+# Cerebras API 키 (cloud.cerebras.ai)
+CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY")
+
+# Together API 키 (api.together.xyz)
+TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
+
 # Telethon StringSession 문자열 (generate_session.py로 생성, 로컬 영구 세션용)
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 

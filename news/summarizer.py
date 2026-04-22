@@ -1,5 +1,5 @@
 # summarizer.py
-# AI LLM 관리 — OpenRouter(primary) + Groq fallback + Gemini fallback
+# AI LLM 관리 — OpenRouter(primary) + Groq/Gemini fallback
 #
 # 우선순위: OpenRouter → Groq fallback → Gemini fallback
 # Groq Token Bucket: 일일 90k 토큰 한도 (fallback용 보수적 관리)
@@ -9,9 +9,28 @@ import logging
 from datetime import date
 from openai import OpenAI
 from groq import Groq
-from config import OPENROUTER_API_KEY, GROQ_API_KEY, GEMINI_API_KEY
+from config import (
+    OPENROUTER_API_KEY,
+    CEREBRAS_API_KEY,
+    TOGETHER_API_KEY,
+    GROQ_API_KEY,
+    GEMINI_API_KEY,
+)
 
 logger = logging.getLogger("sori.llm")
+
+# OpenRouter 무료 모델 후보군 (순차 fallback)
+# 주의: free 모델 가용성은 수시로 바뀌므로 실패 시 자동으로 다음 모델로 진행한다.
+OPENROUTER_FREE_MODELS = [
+    "openrouter/free",
+    "nvidia/nemotron-3-super:free",
+    "deepseek/deepseek-r1:free",
+    "qwen/qwen-2.5-72b-instruct:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "arcee-ai/trinity-large-preview:free",
+    "z-ai/glm-4.5-air:free",
+    "openrouter/elephant:free",
+]
 
 # ─────────────────────────────────────────
 # AI 클라이언트 초기화
@@ -21,6 +40,16 @@ _openrouter_client = OpenAI(
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
 ) if OPENROUTER_API_KEY else None
+
+_cerebras_client = OpenAI(
+    api_key=CEREBRAS_API_KEY,
+    base_url="https://api.cerebras.ai/v1",
+) if CEREBRAS_API_KEY else None
+
+_together_client = OpenAI(
+    api_key=TOGETHER_API_KEY,
+    base_url="https://api.together.xyz/v1",
+) if TOGETHER_API_KEY else None
 
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 _gemini_client = None
@@ -68,6 +97,9 @@ def get_token_usage() -> dict:
     return {
         "primary_status": "OpenRouter 활성 (Primary)" if _openrouter_client else "미설정",
         "primary_model": primary_model,
+        "openrouter_free_chain": "활성" if _openrouter_client else "미설정",
+        "cerebras_status": "활성 (Fallback)" if _cerebras_client else "미설정",
+        "together_status": "활성 (Fallback)" if _together_client else "미설정",
         "groq_used": _token_count,
         "groq_limit": GROQ_DAILY_LIMIT,
         "groq_remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
@@ -98,6 +130,73 @@ _SYSTEM_TERM = """
 def _call_openrouter(system: str, user: str, max_tokens: int = 400) -> str:
     model = os.getenv("OPENROUTER_MODEL", "openai/gpt-4.1-mini")
     resp = _openrouter_client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        max_tokens=max_tokens,
+        temperature=0.1,
+    )
+    msg = resp.choices[0].message
+    if msg.content:
+        return msg.content.strip()
+    return ""
+
+
+def _call_openrouter_with_model(model: str, system: str, user: str, max_tokens: int = 400) -> str:
+    resp = _openrouter_client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        max_tokens=max_tokens,
+        temperature=0.1,
+    )
+    msg = resp.choices[0].message
+    if msg.content:
+        return msg.content.strip()
+    return ""
+
+
+def _call_openrouter_free_chain(system: str, user: str, max_tokens: int = 400) -> str | None:
+    """
+    OpenRouter 무료 모델 체인을 순차 시도.
+    특정 모델이 비활성/쿼터초과/오류여도 다음 후보로 계속 진행한다.
+    """
+    for model in OPENROUTER_FREE_MODELS:
+        try:
+            out = _call_openrouter_with_model(model, system, user, max_tokens)
+            if out:
+                logger.info("OpenRouter free fallback 성공: %s", model)
+                return out
+            logger.warning("OpenRouter free fallback 빈응답: %s", model)
+        except Exception as e:
+            logger.warning("OpenRouter free fallback 실패 (%s): %s", model, e)
+    return None
+
+
+def _call_cerebras(system: str, user: str, max_tokens: int = 400) -> str:
+    model = os.getenv("CEREBRAS_MODEL", "qwen-3-235b-a22b-instruct-2507")
+    resp = _cerebras_client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        max_tokens=max_tokens,
+        temperature=0.1,
+    )
+    msg = resp.choices[0].message
+    if msg.content:
+        return msg.content.strip()
+    return ""
+
+
+def _call_together(system: str, user: str, max_tokens: int = 400) -> str:
+    model = os.getenv("TOGETHER_MODEL", "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free")
+    resp = _together_client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": system},
@@ -153,9 +252,12 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     """
     Auto-Fallback 체인.
     1. OpenRouter primary
-    2. OpenRouter 실패 → Groq fallback (토큰 한도 내)
-    3. Groq 실패 or 한도 소진 → Gemini fallback
-    4. 모두 실패 → None
+    2. OpenRouter 실패 → OpenRouter free chain
+    3. Cerebras fallback
+    4. Together fallback
+    5. Groq fallback (토큰 한도 내)
+    6. Groq 실패 or 한도 소진 → Gemini fallback
+    7. 모두 실패 → None
     """
     # ── OpenRouter primary ───────────────────
     if _openrouter_client:
@@ -165,9 +267,38 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
                 raise ValueError("OpenRouter 반환값 비어있음")
             return result
         except Exception as e:
-            logger.warning("OpenRouter 오류 → Groq fallback: %s", e)
+            logger.warning("OpenRouter 오류 → OpenRouter free chain fallback: %s", e)
+            # 1차 실패 시 OpenRouter 무료 모델 체인으로 즉시 전환
+            free_result = _call_openrouter_free_chain(system, user, max_tokens)
+            if free_result:
+                return free_result
+            logger.warning("OpenRouter free chain 실패 → Cerebras fallback")
     else:
-        logger.info("OpenRouter API 키 없음 → Groq fallback")
+        logger.info("OpenRouter API 키 없음 → Cerebras fallback")
+
+    # ── Cerebras fallback ────────────────────
+    if _cerebras_client:
+        try:
+            out = _call_cerebras(system, user, max_tokens)
+            if out:
+                return out
+            logger.warning("Cerebras fallback 빈응답")
+        except Exception as e:
+            logger.warning("Cerebras fallback 실패 → Together fallback: %s", e)
+    else:
+        logger.info("Cerebras API 키 없음 → Together fallback")
+
+    # ── Together fallback ────────────────────
+    if _together_client:
+        try:
+            out = _call_together(system, user, max_tokens)
+            if out:
+                return out
+            logger.warning("Together fallback 빈응답")
+        except Exception as e:
+            logger.warning("Together fallback 실패 → Groq fallback: %s", e)
+    else:
+        logger.info("Together API 키 없음 → Groq fallback")
 
     # ── Groq fallback ────────────────────────
     if _groq_client and _has_groq_budget(max_tokens):
@@ -194,8 +325,8 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     try:
         from telegram_bot.sender import send_error_alert
         send_error_alert(
-            "AI API 전체 실패 (OpenRouter→Groq→Gemini)",
-            Exception("3개 AI 모두 응답 실패 또는 반환값 없음"),
+            "AI API 전체 실패 (OpenRouter→FreeChain→Cerebras→Together→Groq→Gemini)",
+            Exception("6개 경로 모두 응답 실패 또는 반환값 없음"),
         )
     except Exception:
         pass

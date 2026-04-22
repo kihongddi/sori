@@ -345,7 +345,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         except Exception as _te:
             logger.warning("테마 뉴스 수집 실패 (계속 진행): %s", _te)
 
-        # 3. 스크리닝 (메인 + 고위험 + 하드 제외)
+        # 3. 스크리닝 (메인 + 고위험 + 초고위험)
         from stock.screener import screen_stocks
         buckets = await loop.run_in_executor(
             None, lambda: screen_stocks(candidates, main_top_n=5, high_risk_top_n=3)
@@ -353,9 +353,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
         main_stocks    = buckets.get("main", [])
         high_risk      = buckets.get("high_risk", [])
+        ultra_high_risk = buckets.get("ultra_high_risk", [])
         filtered_out   = buckets.get("filtered_out", [])
 
-        if not main_stocks and not high_risk:
+        if not main_stocks and not high_risk and not ultra_high_risk:
             filter_summary = ""
             if filtered_out:
                 filter_summary = "\n\n<b>필터링 사유:</b>\n" + "\n".join(
@@ -402,6 +403,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"추천 시각 현재가(실시간 스냅샷) 기준 진입 → 내일 <b>08:00 프장</b> 또는 <b>09:00 본장</b> 급등 시 매도\n\n"
             f"📌 메인 추천 {len(main_stocks)}종목"
             + (f" + ⚠️ 고위험 {len(high_risk)}종목" if high_risk else "")
+            + (f" + 🚨 초고위험 {len(ultra_high_risk)}종목" if ultra_high_risk else "")
             + filter_note
         )
         await _run_sync(send_message, header)
@@ -548,6 +550,25 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 if ok:
                     approved_risk += 1
                     approved_items.append(stock)
+
+        # ── 초고위험 종목 (관찰 전용) ──
+        if ultra_high_risk:
+            await _run_sync(
+                send_message,
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🚨 <b>초고위험 — 관찰 전용</b>\n"
+                "(악재/유동성/수급 등 구조적 리스크 감지)\n"
+                "<b>자동 추천 제외급</b>, 반드시 수동 판단",
+            )
+            for i, stock in enumerate(ultra_high_risk, 1):
+                risks = stock.get("risk_warnings", []) or ["초고위험 사유 없음"]
+                await _run_sync(
+                    send_message,
+                    f"[초고위험 {i}/{len(ultra_high_risk)}] <b>{stock.get('name','?')}({stock.get('stock_code','')})</b>\n"
+                    f"- 테마: {stock.get('theme','')} ({stock.get('theme_diff',0):+.1f}%)\n"
+                    f"- 스코어: {stock.get('screen_score',0)}점\n"
+                    f"- 사유: {' / '.join(risks[:4])}",
+                )
 
         # 20:00 재점검용으로 15시 승인 종목 저장
         if approved_items:

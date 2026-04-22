@@ -5,10 +5,15 @@
 #   테마 2차 수혜주 — 테마는 뜨겁지만 종목은 아직 덜 오른 것 (catch-up 기대)
 #
 # 안전 필터 (04-17 추가):
-#   1. 외국인+기관 순매수 체크 — 둘 다 순매도면 제외 (개미 추격매수 방지)
-#   2. 종가 > MA5 — 단기 추세 이탈 종목 제외
-#   3. RSI < 75 — 과매수 구간 진입 종목 제외
-#   4. 상한가(+29%↑) 종목 전면 제외 — 기대값 음수
+#   1. 외국인+기관 순매수 체크
+#   2. 종가 > MA5
+#   3. RSI < 75
+#   4. 상한가(+29%↑) 구간
+#
+# 위험등급(2026-04-23):
+#   - main: 기본 추천
+#   - high_risk: 주의 필요
+#   - ultra_high_risk: 초고위험(기존 하드 제외 조건 + 치명/일반 악재)
 #
 # 정렬 기준:
 #   수급점수(30%) + catch_up_gap(20%) + 거래대금(25%) + 거래량비율(15%) + 체결강도(10%)
@@ -421,12 +426,13 @@ def screen_stocks(
     """
     2-Bucket 스크리닝 (2026-04-17 개편).
 
-    하드 제외 (절대 추천 안 함):
-      1. 상한가(+29%↑) → 기대값 음수
-      2. 거래대금 50억 미만 → 유동성 부족
-      3. 거래량 20일평균 2배 미만 → 수급 미유입
-      4. 외국인+기관 둘 다 순매도 → 개미 추격매수
-      5. 종가 < MA5 → 단기 추세 이탈
+    초고위험 분류 (기존 하드 제외 조건):
+      1. 상한가(+29%↑)
+      2. 거래대금 50억 미만
+      3. 거래량 20일평균 2배 미만
+      4. 외국인+기관 둘 다 순매도
+      5. 종가 < MA5
+      6. 뉴스 악재 1건 이상
 
     소프트 경고 → 고위험 버킷 (제외 대신 경고 딱지):
       - RSI > 75 → 과매수 경고
@@ -436,11 +442,13 @@ def screen_stocks(
       {
         "main":         [...],  # 안전 필터 전체 통과
         "high_risk":    [...],  # 하드 통과 + 소프트 경고
-        "filtered_out": [...],  # 하드 제외 사유 로그
+        "ultra_high_risk": [...], # 기존 하드 제외/악재 감지
+        "filtered_out": [...],    # 호환용 사유 로그(초고위험과 동일)
       }
     """
     main_pool     = []
     high_risk_pool = []
+    ultra_high_risk_pool = []
     filtered_out  = []
     total = len(candidates)
 
@@ -485,40 +493,6 @@ def screen_stocks(
         stock_diff = e.get("stock_diff", 0)
 
         # ════════════════════════════════════
-        # 하드 제외 — 이건 진짜 안 된다
-        # ════════════════════════════════════
-
-        # 1. 상한가 전면 제외
-        if e["is_sanghan"]:
-            filtered_out.append({"name": name, "reason": f"상한가 제외 ({stock_diff:+.1f}%)"})
-            continue
-
-        # 2. 유동성 부족
-        if tv < min_trading_value:
-            filtered_out.append({"name": name, "reason": f"거래대금 부족 ({tv//100_000_000}억)"})
-            continue
-
-        # 3. 거래량 미달
-        if vr < MIN_VOLUME_RATIO:
-            filtered_out.append({"name": name, "reason": f"거래량 미달 (20일평균 {vr}배)"})
-            continue
-
-        # 4. 외국인+기관 둘 다 순매도
-        inv_f = e.get("inv_foreign", 0)
-        inv_i = e.get("inv_inst", 0)
-        if inv_f < 0 and inv_i < 0:
-            filtered_out.append({
-                "name": name,
-                "reason": f"외국인({inv_f:+,})+기관({inv_i:+,}) 동시 매도"
-            })
-            continue
-
-        # 5. MA5 아래 → 단기 추세 이탈
-        if not e.get("above_ma5", True):
-            filtered_out.append({"name": name, "reason": f"종가 < MA5({e.get('ma5',0):,.0f})"})
-            continue
-
-        # ════════════════════════════════════
         # 뉴스 다이제스트 조회 (이슈/키워드 기반)
         # ════════════════════════════════════
         news_info = lookup_news_digest(name)
@@ -545,18 +519,41 @@ def screen_stocks(
         e["screen_score"] = score["total"]
 
         # ════════════════════════════════════
-        # 소프트 경고 → 고위험 버킷
+        # 위험등급 분류
         # ════════════════════════════════════
         rsi = e.get("rsi", 50.0)
         warnings = []
+        ultra_reasons = []
+
+        # 기존 하드 제외 조건은 이제 "초고위험"으로 승격
+        if e["is_sanghan"]:
+            ultra_reasons.append(f"상한가 구간 ({stock_diff:+.1f}%)")
+        if tv < min_trading_value:
+            ultra_reasons.append(f"거래대금 부족 ({tv//100_000_000}억)")
+        if vr < MIN_VOLUME_RATIO:
+            ultra_reasons.append(f"거래량 미달 (20일평균 {vr}배)")
+        inv_f = e.get("inv_foreign", 0)
+        inv_i = e.get("inv_inst", 0)
+        if inv_f < 0 and inv_i < 0:
+            ultra_reasons.append(f"외국인({inv_f:+,})+기관({inv_i:+,}) 동시 매도")
+        if not e.get("above_ma5", True):
+            ultra_reasons.append(f"종가 < MA5({e.get('ma5',0):,.0f})")
+
+        # 요청 반영: 악재 하나라도 있으면 즉시 초고위험
+        if news_risks:
+            ultra_reasons.append(f"악재 뉴스 감지: {', '.join(news_risks[:3])}")
+
         if rsi > MAX_RSI_MAIN:
             warnings.append(f"RSI {rsi:.1f} 과매수")
         if stock_diff >= HIGH_DAILY_GAIN:
             warnings.append(f"당일 {stock_diff:+.1f}% 급등")
-        if news_risks:
-            warnings.append(f"뉴스 리스크: {', '.join(news_risks[:3])}")
 
-        if warnings:
+        if ultra_reasons:
+            e["bucket"] = "ultra_high_risk"
+            e["risk_warnings"] = ultra_reasons + warnings
+            ultra_high_risk_pool.append(e)
+            filtered_out.append({"name": name, "reason": "; ".join(ultra_reasons)})
+        elif warnings:
             e["bucket"] = "high_risk"
             e["risk_warnings"] = warnings
             high_risk_pool.append(e)
@@ -566,6 +563,7 @@ def screen_stocks(
 
     main_pool.sort(     key=lambda x: x["screen_score"], reverse=True)
     high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+    ultra_high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
 
     # 필터링 로그 출력
     if filtered_out:
@@ -576,10 +574,15 @@ def screen_stocks(
         logger.info("-- high risk %d --", len(high_risk_pool))
         for h in high_risk_pool:
             logger.info("  ! %s: %s", h["name"], ", ".join(h.get("risk_warnings", [])))
+    if ultra_high_risk_pool:
+        logger.info("-- ultra high risk %d --", len(ultra_high_risk_pool))
+        for u in ultra_high_risk_pool:
+            logger.info("  !! %s: %s", u["name"], ", ".join(u.get("risk_warnings", [])))
 
     return {
         "main":         main_pool[:main_top_n],
         "high_risk":    high_risk_pool[:high_risk_top_n],
+        "ultra_high_risk": ultra_high_risk_pool[:2],
         "filtered_out": filtered_out,
     }
 
