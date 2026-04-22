@@ -95,16 +95,16 @@ async def _run_analysis(update: Update, query: str):
             news_snippets = await loop.run_in_executor(None, search_news, query, 5)
             result = await analyze_stock(query, news_snippets)
 
-        # Telegram editMessage 한도: 4096자 → 초과 시 분할 전송
-        if len(result) <= 4096:
-            await msg.edit_text(result, parse_mode="HTML")
+        # Telegram editMessage 한도: 4096자 → 초과 시 줄 단위 분할 전송
+        from telegram_bot.sender import _split_message
+        chunks = _split_message(result)
+        if len(chunks) == 1:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
             # 첫 파트는 edit, 나머지는 reply
-            await msg.edit_text(result[:4096], parse_mode="HTML")
-            remaining = result[4096:]
-            while remaining:
-                await update.message.reply_text(remaining[:4096], parse_mode="HTML")
-                remaining = remaining[4096:]
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
 
     except Exception as e:
         import traceback
@@ -188,14 +188,14 @@ async def condition_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"  • {name} ({code}){risk_tag}")
 
         text = "\n".join(lines)
-        if len(text) <= 4096:
-            await msg.edit_text(text, parse_mode="HTML")
+        from telegram_bot.sender import _split_message
+        chunks = _split_message(text)
+        if len(chunks) == 1:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
-            await msg.edit_text(text[:4096], parse_mode="HTML")
-            remaining = text[4096:]
-            while remaining:
-                await update.message.reply_text(remaining[:4096], parse_mode="HTML")
-                remaining = remaining[4096:]
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
     except Exception as e:
         await msg.edit_text(f"❌ 조건식 실행 오류: {e}")
 
@@ -218,10 +218,14 @@ async def surge_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ 거래량 급증 종목 스캔 중...")
     try:
         text = scan_and_report(top_n=10)
-        if len(text) <= 4096:
-            await msg.edit_text(text, parse_mode="HTML")
+        from telegram_bot.sender import _split_message
+        chunks = _split_message(text)
+        if len(chunks) == 1:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
-            await msg.edit_text(text[:4096], parse_mode="HTML")
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
     except Exception as e:
         await msg.edit_text(f"❌ 거래량 스캔 오류: {e}")
 
@@ -251,7 +255,14 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"  대표종목: {t['main_stock']} | 상승/하락: {t['rising_count']}/{t['falling_count']}"
             )
         lines.append("\n(테마 종목 분석은 낮 12시 백테스트/추천 보고서에서 자동 제공됩니다)")
-        await msg.edit_text("\n".join(lines), parse_mode="HTML")
+        from telegram_bot.sender import _split_message
+        chunks = _split_message("\n".join(lines))
+        if len(chunks) == 1:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+        else:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
     except Exception as e:
         await msg.edit_text(f"❌ 테마 검색 오류: {e}")
 
@@ -262,10 +273,14 @@ async def etf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ ETF NAV 차익 스캔 중...")
     try:
         text = get_etf_report(top_n=10)
-        if len(text) <= 4096:
-            await msg.edit_text(text, parse_mode="HTML")
+        from telegram_bot.sender import _split_message
+        chunks = _split_message(text)
+        if len(chunks) == 1:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
-            await msg.edit_text(text[:4096], parse_mode="HTML")
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
     except Exception as e:
         await msg.edit_text(f"❌ ETF 스캔 오류: {e}")
 

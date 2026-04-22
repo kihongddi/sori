@@ -77,10 +77,13 @@ def check_config():
     .env 파일에 값이 제대로 입력됐는지 확인해요.
     프로그램 시작할 때 한 번 호출하면 됩니다.
     """
-    if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "여기에_봇_토큰_입력":
-        raise ValueError("❌ .env 파일에 TELEGRAM_BOT_TOKEN을 입력해주세요!")
+    # Railway: TELEGRAM_NEWS_BOT_TOKEN 필수 / 로컬: TELEGRAM_BOT_TOKEN 필수
+    active_token = TELEGRAM_NEWS_BOT_TOKEN if IS_RAILWAY else TELEGRAM_BOT_TOKEN
+    token_name = "TELEGRAM_NEWS_BOT_TOKEN" if IS_RAILWAY else "TELEGRAM_BOT_TOKEN"
+    if not active_token or active_token == "여기에_봇_토큰_입력":
+        raise ValueError(f"❌ {token_name}을 입력해주세요!")
 
     if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "여기에_채팅ID_입력":
-        raise ValueError("❌ .env 파일에 TELEGRAM_CHAT_ID를 입력해주세요!")
+        raise ValueError("❌ TELEGRAM_CHAT_ID를 입력해주세요!")
 
     _safe_print("✅ 설정값 확인 완료!")

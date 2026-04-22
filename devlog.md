@@ -6,6 +6,21 @@
 
 ## 2026-04-22
 
+### 텔레그램 메시지 분할 로직 개선 + 설정 검증 강화
+
+**변경 파일**
+- `telegram_bot/bot.py`
+- `config.py`
+- `devlog.md`
+
+**문제: 종목추천 DM 끝이 잘려서 옴**
+- 원인: `bot.py`의 `_run_analysis`, `condition_command`, `surge_command`, `theme_command`, `etf_command`에서 텔레그램 메시지를 4096자로 **단순 문자열 슬라이싱** (`text[:4096]`) → HTML 태그가 중간에 잘리면 텔레그램이 뒷부분을 버림.
+- 수정: `telegram_bot.sender._split_message()`를 import하여 **줄 단위(`\n`)로 안전하게 분할** 후 여러 메시지로 전송. `sender.py`의 `MAX_LEN=4000`과 연동되어 HTML 태그 깨짐 없이 전체 내용 전달.
+
+**설정 검증 강화 (config.py)**
+- Railway 환경에서는 `TELEGRAM_NEWS_BOT_TOKEN`, 로컬에서는 `TELEGRAM_BOT_TOKEN`을 각각 필수 체크하도록 분기 처리.
+- 기존에는 Railway에서도 `TELEGRAM_BOT_TOKEN`만 검증해서 뉴스봇 토큰 누락 시 런타임 오류 발생.
+
 ### 최적화 보고서 기반 Phase 1 안정화 + 알림 시스템 개선 + devlog 정렬
 
 **변경 파일**
