@@ -16,6 +16,15 @@ _STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
 
 
+def _safe_print(text: str):
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
+
 # ─────────────────────────────────────────
 # 명령어 핸들러 (슬래시로 시작하는 것들)
 # ─────────────────────────────────────────
@@ -26,48 +35,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     text = (
         "🤖 <b>소리(SORI) 명령어 안내</b>\n\n"
-        "<b>📊 기존 기능</b>\n"
-        "/start — 인사 메시지\n"
-        "/ping — 봇 상태 확인\n"
+        "<b>📌 사용 명령어</b>\n"
         "/restart — 봇 재시작(관리자)\n"
-        "/analyze [종목명] — 종목 상세 분석\n"
-        "/report [일수] — 백테스트 성적표\n"
-        "/token — AI 토큰 사용량 (OpenRouter + Groq fallback)\n\n"
-        "<b>🔥 신규 기능 (1~9번)</b>\n\n"
-        "<b>1. 조건검색 자동화</b>\n"
-        "/condition — HTS 조건식 목록 조회\n"
-        "/condition [번호] — 해당 조건식 즉시 실행\n\n"
-        "<b>2. 실시간 시세 웹소켓</b>\n"
-        "(백그라운드 자동 실행, 별도 명령어 없음)\n\n"
-        "<b>3. 수급 기반 스마트 필터</b>\n"
-        "(스크리너 자동 적용, 별도 명령어 없음)\n\n"
-        "<b>4. 계좌 자동 모니터링</b> (시스템 안정화 중)\n"
-        "/account — 일시 중단\n\n"
-        "<b>5. 거래량 급증 실시간 랭킹</b>\n"
-        "/surge — 거래량 급증 종목 속보\n\n"
-        "<b>6. 테마+종목 매핑 자동화</b>\n"
+        "/ping — 봇 상태 확인\n"
+        "/token — AI 토큰 사용량\n"
         "/theme [키워드] — 테마 검색\n\n"
-        "<b>7. ETF/NAV 차익 스캐너</b>\n"
-        "/etf — ETF NAV 괴리율 스캔\n\n"
-        "<b>8. 대차거래+공매도 추이</b>\n"
-        "/squeeze — 쇼트 스퀴즈 후보 종목\n\n"
-        "<b>9. 고빈도 차트 데이터</b>\n"
-        "(백테스트 엔진 난부 사용, 별도 명령어 없음)\n\n"
-        "💡 종목명을 그냥 입력핸면 AI 분석이 실행돼요!"
+        "<b>💬 일반 입력</b>\n"
+        "뉴스 / news — 실시간 뉴스 요약\n"
+        "종목명 또는 종목코드 — AI 종목 분석(매수/매도/관망)\n\n"
+        "💡 예: 삼성전자, 005930, 뉴스"
     )
     await update.message.reply_text(text, parse_mode="HTML")
-
-
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /start 명령어를 받으면 실행돼요.
-    봇을 처음 시작했을 때 인사 메시지를 보냅니다.
-    """
-    await update.message.reply_text(
-        "안녕하세요! 저는 소리(SORI)예요 🎵\n"
-        "종목명을 보내면 매수/매도/관망을 분석해드려요!\n\n"
-        "전체 명령어는 /help를 입력해주세요."
-    )
 
 
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -129,28 +107,6 @@ async def _run_analysis(update: Update, query: str):
         await msg.edit_text(f"❌ 분석 중 오류 발생: {e}")
 
 
-async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /analyze [종목명or코드]
-    예: /analyze 삼성전자  /  /analyze 005930
-    """
-    query = " ".join(context.args).strip() if context.args else ""
-    if not query:
-        await update.message.reply_text("종목명 또는 종목코드를 입력해주세요.\n예: /analyze 삼성전자")
-        return
-    await _run_analysis(update, query)
-
-
-async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/report — 백테스트 성적표 조회."""
-    import asyncio
-    from stock.backtest import get_report
-    loop = asyncio.get_event_loop()
-    days = int(context.args[0]) if context.args and context.args[0].isdigit() else 7
-    report = await loop.run_in_executor(None, get_report, days)
-    await update.message.reply_text(report, parse_mode="HTML")
-
-
 async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/token — AI 토큰 사용량 조회."""
     from news.summarizer import get_token_usage
@@ -165,86 +121,6 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
         parse_mode="HTML"
     )
-
-
-async def condition_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /조건 — HTS 조건식 목록 조회 및 실행
-    /조건         → 조건식 목록
-    /조건 [번호]  → 해당 조건식 실행 → 결과 텔레그램
-    """
-    from stock import condition_search as cs
-
-    if not context.args:
-        conditions = cs.get_conditions()
-        if not conditions:
-            await update.message.reply_text("❌ 조건식 목록을 가져올 수 없어요.")
-            return
-        lines = ["📋 <b>HTS 조건식 목록</b>\n"]
-        for c in conditions:
-            lines.append(f"  [{c['seq']}] {c['name']}")
-        lines.append("\n실행하려면: /조건 [번호]")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-        return
-
-    seq = context.args[0].strip()
-    msg = await update.message.reply_text(f"⏳ 조건식 [{seq}] 실행 중...")
-
-    try:
-        results = cs.scan_and_enrich(seq)
-        if not results:
-            await msg.edit_text(f"📭 조건식 [{seq}] 결과 없음")
-            return
-
-        lines = [f"📊 <b>조건식 [{seq}] 결과</b> ({len(results)}종목)\n"]
-        for r in results[:20]:
-            code = r.get("stock_code", "")
-            name = r.get("name", "")
-            risks = r.get("risk_warnings", [])
-            risk_tag = f" ⚠️{', '.join(risks)}" if risks else ""
-            lines.append(f"  • {name} ({code}){risk_tag}")
-
-        text = "\n".join(lines)
-        from telegram_bot.sender import split_and_balance_html
-        chunks = split_and_balance_html(text)
-        if len(chunks) == 1:
-            await msg.edit_text(chunks[0], parse_mode="HTML")
-        else:
-            await msg.edit_text(chunks[0], parse_mode="HTML")
-            for chunk in chunks[1:]:
-                await update.message.reply_text(chunk, parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ 조건식 실행 오류: {e}")
-
-
-async def account_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/내계좌 — 계좌 요약 조회 (시스템 안정화 중)"""
-    await update.message.reply_text(
-        "🔒 <b>계좌 API 연동 보류 중</b>\n\n"
-        "시스템 안정화 및 주문 로직 검증이 완료될 때까지\n"
-        "계좌 조회/자동매매 기능은 잠시 중단됩니다.\n\n"
-        "📊 스크리너, 뉴스 분석, 백테스트 등\n"
-        "조회/분석 기능은 정상 사용 가능합니다.",
-        parse_mode="HTML"
-    )
-
-
-async def surge_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/급등 — 거래량 급증 실시간 랭킹"""
-    from stock.volume_screener import scan_and_report
-    msg = await update.message.reply_text("⏳ 거래량 급증 종목 스캔 중...")
-    try:
-        text = scan_and_report(top_n=10)
-        from telegram_bot.sender import split_and_balance_html
-        chunks = split_and_balance_html(text)
-        if len(chunks) == 1:
-            await msg.edit_text(chunks[0], parse_mode="HTML")
-        else:
-            await msg.edit_text(chunks[0], parse_mode="HTML")
-            for chunk in chunks[1:]:
-                await update.message.reply_text(chunk, parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ 거래량 스캔 오류: {e}")
 
 
 async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -284,45 +160,6 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 테마 검색 오류: {e}")
 
 
-async def etf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/etf — ETF NAV 차익 스캔"""
-    from stock.etf_nav import get_etf_report
-    msg = await update.message.reply_text("⏳ ETF NAV 차익 스캔 중...")
-    try:
-        text = get_etf_report(top_n=10)
-        from telegram_bot.sender import split_and_balance_html
-        chunks = split_and_balance_html(text)
-        if len(chunks) == 1:
-            await msg.edit_text(chunks[0], parse_mode="HTML")
-        else:
-            await msg.edit_text(chunks[0], parse_mode="HTML")
-            for chunk in chunks[1:]:
-                await update.message.reply_text(chunk, parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ ETF 스캔 오류: {e}")
-
-
-async def squeeze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/스퀴즈 — 쇼트 스퀴즈 후보 종목"""
-    from stock.short_squeeze import get_short_squeeze_candidates
-    msg = await update.message.reply_text("⏳ 쇼트 스퀴즈 후보 스캔 중...")
-    try:
-        candidates = get_short_squeeze_candidates(top_n=10)
-        if not candidates:
-            await msg.edit_text("📭 쇼트 스퀴즈 후보 없음")
-            return
-
-        lines = [f"🎯 <b>쇼트 스퀴즈 후보</b> ({len(candidates)}건)\n"]
-        for c in candidates:
-            lines.append(
-                f"• <b>{c['name']}</b>({c['code']}) | 공포지수: {c['fear_index']}\n"
-                f"  대차잔고: {c['balance_qty']:,}주 | 공매도추이: {c['shorts_trend']} | 주가: {c['price_trend']}"
-            )
-        await msg.edit_text("\n".join(lines), parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ 스캔 오류: {e}")
-
-
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -335,7 +172,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     text = update.message.text.strip()
     user_name = update.effective_user.first_name
-    print(f"📩 '{user_name}'님: {text}")
+    _safe_print(f"📩 '{user_name}'님: {text}")
 
     # "뉴스" 키워드 → 실시간 뉴스 요약
     if text.lower() in ("뉴스", "news"):
@@ -378,7 +215,7 @@ def run_bot(token=None):
     텔레그램 봇을 시작하는 함수예요.
     main.py에서 이 함수를 호출해서 봇을 켭니다.
     """
-    print("🤖 소리(SORI) 봇을 시작합니다...")
+    _safe_print("🤖 소리(SORI) 봇을 시작합니다...")
 
     try:
         # Python 3.10+ 에서 이벤트 루프를 명시적으로 만들어줘야 해요
@@ -389,18 +226,10 @@ def run_bot(token=None):
 
         # 명령어 핸들러 등록
         app.add_handler(CommandHandler("help", help_command))
-        app.add_handler(CommandHandler("start", start_command))
         app.add_handler(CommandHandler("ping", ping_command))
         app.add_handler(CommandHandler("restart", restart_command))
-        app.add_handler(CommandHandler("analyze", analyze_command))
-        app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("token", token_command))
-        app.add_handler(CommandHandler("condition", condition_command))
-        app.add_handler(CommandHandler("account", account_command))
-        app.add_handler(CommandHandler("surge", surge_command))
         app.add_handler(CommandHandler("theme", theme_command))
-        app.add_handler(CommandHandler("etf", etf_command))
-        app.add_handler(CommandHandler("squeeze", squeeze_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
@@ -410,26 +239,18 @@ def run_bot(token=None):
         from news.scheduler import setup_jobs
         setup_jobs(app)
 
-        print("✅ 봇 준비 완료! 텔레그램에서 메시지를 보내보세요.")
-        print("⏹️  종료하려면 Ctrl+C를 누르세요.")
+        _safe_print("✅ 봇 준비 완료! 텔레그램에서 메시지를 보내보세요.")
+        _safe_print("⏹️  종료하려면 Ctrl+C를 누르세요.")
 
         # 슬래시 메뉴 (/ 버튼)에 명령어 목록 등록
         from telegram import BotCommand
         async def _setup_commands():
             await app.bot.set_my_commands([
                 BotCommand("help", "전체 명령어 안내"),
-                BotCommand("start", "인사 메시지"),
                 BotCommand("ping", "봇 상태 확인"),
                 BotCommand("restart", "봇 재시작(관리자)"),
-                BotCommand("analyze", "종목 상세 분석"),
-                BotCommand("report", "백테스트 성적표"),
                 BotCommand("token", "AI 토큰 사용량"),
-                BotCommand("condition", "HTS 조건식 목록"),
-                BotCommand("account", "계좌 요약 (안정화 중)"),
-                BotCommand("surge", "거래량 급증 종목"),
                 BotCommand("theme", "테마 검색"),
-                BotCommand("etf", "ETF NAV 스캔"),
-                BotCommand("squeeze", "쇼트 스퀴즈 후보"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())
 
@@ -438,5 +259,5 @@ def run_bot(token=None):
         app.run_polling(poll_interval=1.0)
 
     except Exception as e:
-        print(f"❌ 봇 실행 중 오류 발생: {e}")
+        _safe_print(f"❌ 봇 실행 중 오류 발생: {e}")
         raise

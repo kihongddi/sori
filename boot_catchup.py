@@ -26,6 +26,8 @@ _JOBS = [
     ("job_noon_feedback", time(12, 0), "정오 피드백"),
     ("job_news_digest", time(14, 50), "뉴스 다이제스트"),
     ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
+    ("job_swing_recommendation_evening", time(19, 30), "야간 추천"),
+    ("job_holiday_notice", time(20, 0), "휴장 안내"),
 ]
 
 

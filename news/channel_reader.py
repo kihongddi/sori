@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from telethon import TelegramClient, events
@@ -68,6 +69,24 @@ _DAILY_CAP: dict[str, int] = {
 
 _daily_counts: dict[str, int] = {}
 _daily_cap_date: str = ""
+
+
+def _safe_print(text: str):
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
+
+def _save_to_news_db(text: str, topic: str):
+    """catch-up 메시지를 news_db에 개별 저장."""
+    try:
+        from news.news_db import save_news
+        save_news(title=text[:200], body=text, source=topic)
+    except Exception:
+        logger.exception("catch-up 메시지 저장 실패")
 
 
 def _check_daily_cap(topic: str) -> bool:
@@ -185,7 +204,7 @@ async def _periodic_flush():
 async def start_channel_reader():
     global _client
 
-    print("📡 텔레그램 채널 리더 시작 중...")
+    _safe_print("📡 텔레그램 채널 리더 시작 중...")
 
     session = StringSession(TELEGRAM_SESSION_STRING) if TELEGRAM_SESSION_STRING else "sori_session"
     _client = TelegramClient(session, TELEGRAM_API_ID, TELEGRAM_API_HASH)
@@ -197,7 +216,7 @@ async def start_channel_reader():
         try:
             entity = await _client.get_entity(ch)
             entities.append(entity)
-            print(f"   ✅ {ch}")
+            _safe_print(f"   ✅ {ch}")
         except Exception as e:
             logger.error("채널 엔티티 로드 실패 (%s): %s", ch, e)
             try:
@@ -216,12 +235,12 @@ async def start_channel_reader():
         for eid in (raw_id, -1000000000000 - raw_id, int(f"-100{raw_id}")):
             id_to_topic[eid] = topic
 
-    print(f"   감시 채널 {len(entities)}개 등록 완료")
+    _safe_print(f"   감시 채널 {len(entities)}개 등록 완료")
 
     # ── catch-up: 꺼진 동안 쌓인 메시지 복구 ──────────
     last_seen = _load_last_seen()
     if last_seen:
-        print(f"🔄 catch-up 시작 (기준: {last_seen.strftime('%Y-%m-%d %H:%M KST')})")
+        _safe_print(f"🔄 catch-up 시작 (기준: {last_seen.strftime('%Y-%m-%d %H:%M KST')})")
         total_catchup = 0
         for entity in entities:
             topic = id_to_topic.get(entity.id, "속보")
@@ -247,12 +266,12 @@ async def start_channel_reader():
                     send_error_alert(f"channel_reader catch-up 실패 ({topic})", e, traceback.format_exc())
                 except Exception:
                     pass
-        print(f"   catch-up 완료: {total_catchup}건 복구 → news_db 저장")
+        _safe_print(f"   catch-up 완료: {total_catchup}건 복구 → news_db 저장")
     else:
-        print("   (최초 실행 — catch-up 건너뜀)")
+        _safe_print("   (최초 실행 — catch-up 건너뜀)")
 
     _save_last_seen(datetime.now(timezone.utc))
-    print("✅ 채널 리더 연결 완료!")
+    _safe_print("✅ 채널 리더 연결 완료!")
 
     @_client.on(events.NewMessage)
     async def on_new_message(event):

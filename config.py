@@ -12,16 +12,6 @@ load_dotenv()
 # 텔레그램 봇 토큰 (BotFather에서 받은 것)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
-# (레거시) Railway/로컬 분리용 토큰 — v2.0 통합 후 미사용
-TELEGRAM_NEWS_BOT_TOKEN = TELEGRAM_BOT_TOKEN
-TELEGRAM_ALERT_BOT_TOKEN = TELEGRAM_BOT_TOKEN
-
-# Railway 환경 감지 (v2.0 이후 미사용, 하위호환용)
-IS_RAILWAY = False
-
-# 봇 역할 (v2.0 이후 항상 full, 하위호환용)
-BOT_ROLE = "full"
-
 # 내 텔레그램 채팅 ID (메시지를 받을 곳)
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -50,16 +40,12 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 # OpenRouter API 키 (openrouter.ai) — Kimi/Groq/Claude 통합
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
-# Telethon StringSession 문자열 (generate_session.py로 생성, 서버 배포용)
+# Telethon StringSession 문자열 (generate_session.py로 생성, 로컬 영구 세션용)
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 
 # 키움증권 REST API (openapi.kiwoom.com에서 발급)
 KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")
 KIWOOM_SECRET_KEY = os.getenv("KIWOOM_SECRET_KEY")
-
-# PostgreSQL (Railway 제공, 없으면 SQLite fallback)
-DATABASE_URL = os.getenv("DATABASE_URL")
-
 
 def _safe_print(text: str):
     """cp949 콘솔에서도 이모지 출력 시 예외를 방지."""

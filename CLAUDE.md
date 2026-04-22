@@ -39,18 +39,18 @@
 ---
 
 ## 현재 파일 구조
-- `main.py` — 진입점, 로깅 설정, 시작🟢/종료🔴 전송
+- `main.py` — 진입점, 로깅 설정, 시작/종료 전송
 - `config.py` — .env에서 설정 로드
-- `telegram_bot/bot.py` — 텔레그램 봇 실행
-- `telegram_bot/sender.py` — send_message(동기) / send_message_async(비동기) / send_photo_async / close_session
-- `news/channel_reader.py` — Telethon 채널 실시간 감시
-- `news/collector.py` — RSS 수집 + 신문 형식 브리핑
-- `news/rss.py` — RSS 파싱 (한국경제, 연합뉴스 활성)
-- `news/summarizer.py` — AI 요약 (simplify_batch로 1회 호출 처리)
-- `news/scheduler.py` — 스케줄러 (평일만: 07:00 브리핑 + 14:00 뉴스 + 15:00 추천, 월요일은 주말 뉴스 포함)
-- `news/dart.py` — DART 공시 (비활성화 중)
-- `stock/kiwoom_api.py` — 키움증권 REST API 클라이언트 (토큰 자동관리 + 시세/호가/투자자/주문)
-- `last_seen.json` — catch-up용 마지막 접속 시간
+- `boot_catchup.py` — 부팅 시 놓친 스케줄 자동 실행
+- `telegram_bot/bot.py` — 텔레그램 봇 실행 + `/kiwoom` 조회
+- `telegram_bot/sender.py` — send_message/send_message_async
+- `news/channel_reader.py` — Telethon 채널 실시간 감시 + catch-up
+- `news/news_db.py` — SQLite 뉴스 저장/검색(FTS5)
+- `news/summarizer.py` — AI 요약
+- `news/scheduler.py` — 스케줄러 (07:00/12:00/14:50/15:00/19:30 + 실시간 08:00~20:00)
+- `stock/kiwoom_api.py` — 키움증권 REST API 클라이언트 (토큰자동관리 + 시세/호가/수급/주문)
+- `data/last_seen.json` — catch-up용 마지막 접속 시간
+- `data/job_state.json` — 스케줄 실행 이력
 - `devlog.md` — 개발 일지 (작업 마무리마다 자동 업데이트)
 
 ---
@@ -82,8 +82,7 @@ Groq → Gemini → 원문
 
 ## 미완료 이슈
 - Gemini 할당량 문제 (limit:0)
-- catch-up `limit=100` → `iter_messages` 교체 필요
-- RSS 중복 체크 URL 기반으로 개선 필요
+- scheduler 모듈 분리
 
 ---
 

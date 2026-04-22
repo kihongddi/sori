@@ -4,6 +4,78 @@
 
 ---
 
+## 2026-04-23
+
+### 로컬 단일봇 재정비 + Railway 잔재 정리 + 키움 조회 명령 추가
+
+**변경 파일**
+- `config.py`
+- `main.py`
+- `boot_catchup.py`
+- `news/scheduler.py`
+- `news/channel_reader.py`
+- `news/news_db.py`
+- `telegram_bot/bot.py`
+- `stock/kiwoom_api.py`
+- `requirements.txt`
+- `AGENTS.md`
+- `CLAUDE.md`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자 요구사항에 맞춰 Railway/멀티봇 흔적을 로컬 단일봇 기준으로 정리하고, 부팅 중단 구간의 누락 알림 복구 범위를 넓히기 위해.
+- 이전 진단에서 발견된 런타임 리스크(인코딩 크래시, 누락 import, 과한 프로세스 종료 범위, 임시 디버그 파일)를 함께 정리해 운영 안정성을 높이기 위해.
+
+**핵심 수정 내용**
+- `main.py`
+  - 시작 시 `debug.txt` 강제 기록 코드 제거.
+  - 로그 포맷을 ASCII(`-`) 기반으로 조정해 cp949 콘솔에서 로깅 인코딩 오류 가능성 축소.
+  - 중복 프로세스 정리 시 `main.py` + 현재 프로젝트 경로 매칭 조건으로 축소.
+- `news/channel_reader.py`, `telegram_bot/bot.py`
+  - 콘솔 출력에 `_safe_print()` 적용하여 이모지 출력 시 `UnicodeEncodeError`로 스레드/봇이 죽는 문제 완화.
+- `stock/kiwoom_api.py`
+  - 런타임 누락 import(`json`, `threading`) 추가.
+  - 키 미설정 안내 문구에서 Railway 의존 표현 제거.
+- `news/news_db.py`
+  - PostgreSQL/Railway 분기 제거, SQLite(FTS5) 단일 저장소로 단순화.
+  - `save_news`, `save_news_batch`, `search_news`, `rebuild_fts`를 SQLite 전용 흐름으로 정리.
+- `boot_catchup.py`
+  - 누락 잡 복구 대상에 `job_swing_recommendation_evening(19:30)`, `job_holiday_notice(20:00)` 추가.
+- `telegram_bot/bot.py`
+  - `/kiwoom [종목명/코드]` 명령 추가 (키움 현재가/수급 즉시 조회).
+  - `/help` 문구 및 슬래시 메뉴에 `/kiwoom` 반영.
+- 문서/의존성 정리
+  - `requirements.txt`에서 PostgreSQL 의존(`psycopg2-binary`) 제거.
+  - `AGENTS.md`, `CLAUDE.md`를 현재 로컬 단일봇 구조/스케줄/파일 구성에 맞게 갱신.
+
+**리스크 / 롤백 포인트**
+- `news/news_db.py`를 SQLite 단일로 고정했기 때문에 외부 DB 재전환 시 해당 파일의 분기 복원이 필요.
+- `_kill_previous_sori()` 경로 조건을 강화해서 오탐 kill은 줄었지만, 비표준 실행 경로에서는 중복 프로세스 탐지가 약해질 수 있음.
+- `/kiwoom` 명령은 키움 API 키/네트워크 상태에 따라 실패할 수 있으며, 실패 시 오류 메시지로 안내됨.
+
+**검증 커맨드 + 결과**
+```powershell
+py -m py_compile main.py config.py boot_catchup.py news/scheduler.py news/channel_reader.py news/news_db.py telegram_bot/bot.py stock/kiwoom_api.py
+# -> 통과
+
+py main.py --test
+# -> 실행 통과, 설정 로드/뉴스 DB 조회 정상
+```
+
+**Handoff**
+- **Done**
+  - Railway/멀티봇 잔재 정리 및 로컬 단일봇 기준 코드/문서 재정렬 완료.
+  - 누락 메시지 복구 범위(19:30/20:00 잡 포함) 확장 완료.
+  - 키움 직접 조회 `/kiwoom` 명령 추가 완료.
+  - 이전 진단 항목(인코딩/누락 import/디버그 잔재/kill 범위) 반영 완료.
+- **Not done**
+  - `main.py` 중복 프로세스 정리를 PID 파일 우선 + 엄격 매칭(실행경로/가상환경 식별)으로 한 번 더 단순화.
+  - 실시간 알림(08:00~20:00)의 종목별 알림량 튜닝(시장 급변일 기준) 추가 검증.
+- **Next top 3**
+  1. `/kiwoom` 조회 결과를 `/analyze` 흐름과 연결(즉시 분석 보강).
+  2. `scheduler.py`를 모듈 분리해 유지보수성 개선.
+  3. 재부팅 실전 시나리오(오프라인 구간 후 부팅) 1회 E2E 로그 검증.
+
 ## 2026-04-22
 
 ### Windows 자동시작/재시작 안정화 + AI Primary OpenRouter 전환

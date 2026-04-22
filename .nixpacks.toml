@@ -1,7 +1,0 @@
-# Railway Nixpacks 빌드 설정
-# Python 3.14 + 한국어 locale 지원
-
-[variables]
-PYTHON_VERSION = "3.14"
-LANG = "ko_KR.UTF-8"
-LC_ALL = "ko_KR.UTF-8"

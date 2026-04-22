@@ -42,7 +42,7 @@ def _kill_previous_sori():
         except (ValueError, OSError):
             pass
 
-    # 2) 프로세스 목록 기반 — PID 파일 유실 / 다른 python 경로 대응
+    # 2) 프로세스 목록 기반 — 동일 작업폴더에서 실행된 main.py만 정리
     try:
         result = subprocess.run(
             [
@@ -50,7 +50,7 @@ def _kill_previous_sori():
                 "-NoProfile",
                 "-Command",
                 "Get-WmiObject Win32_Process -Filter \"Name='python.exe'\" "
-                "| Where-Object { $_.CommandLine -like '*main.py*' } "
+                "| Where-Object { $_.CommandLine -like '*main.py*' -and $_.CommandLine -like '*OneDrive\\Desktop\\sori*' } "
                 "| Select-Object -ExpandProperty ProcessId",
             ],
             capture_output=True,
@@ -109,10 +109,7 @@ def _setup_logging():
     콘솔 + 파일 동시 로깅 설정.
     sori.log → 5MB 초과 시 자동 교체, 최대 3개 파일 보관.
     """
-    fmt = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -133,10 +130,6 @@ def _setup_logging():
 
 def main():
     _kill_previous_sori()
-    with open('debug.txt', 'w', encoding='utf-8') as f:
-        f.write(f'after kill, pid={os.getpid()}\n')
-        f.write(f'stdout is None: {sys.stdout is None}\n')
-        f.write(f'stderr is None: {sys.stderr is None}\n')
     _configure_console_encoding()
     _setup_logging()
 

@@ -15,6 +15,7 @@ import logging
 import os
 from datetime import time, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message, _split_message
@@ -25,10 +26,38 @@ logger = logging.getLogger("sori.scheduler")
 
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
+_REALTIME_INTERVAL_SECONDS = 120  # 로컬 운영 기준: 2분 간격
+_EVENING_QUEUE_PATH = Path("data/evening_recommendations.json")
 
-IS_RAILWAY = False  # v2.0 이후 로컬 단일 인스턴스
-BOT_ROLE = "full"     # v2.0 이후 항상 full
 
+def _load_evening_queue() -> dict:
+    try:
+        if _EVENING_QUEUE_PATH.exists():
+            return json.loads(_EVENING_QUEUE_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("evening queue 로드 실패: %s", e)
+    return {}
+
+
+def _save_evening_queue(payload: dict):
+    try:
+        _EVENING_QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _EVENING_QUEUE_PATH.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning("evening queue 저장 실패: %s", e)
+
+
+def _is_extended_tradable(stock: dict) -> bool:
+    """
+    19:30 이월 기준:
+    - trading_hours.last_buy에 20:00이 포함되면 "시외(애프터) 연장 가능"으로 간주.
+    """
+    th = stock.get("trading_hours", {}) or {}
+    last_buy = str(th.get("last_buy", ""))
+    return "20:00" in last_buy
 
 def _record_job_run(job_name: str):
     """정상 스케줄 실행 후 job_state.json에 기록 (boot catch-up 중복 방지)."""
@@ -156,6 +185,16 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         report = await _run_sync(get_report, 7)
         if report:
             await _run_sync(send_message, report)
+
+        # 종목별 상세 피드백 (복사/재학습용)
+        try:
+            from stock.backtest import build_feedback_detail_report
+            detail_report = await _run_sync(build_feedback_detail_report, results)
+            if detail_report:
+                for chunk in _split_message(detail_report):
+                    await _run_sync(send_message, chunk)
+        except Exception as _de:
+            logger.warning("정오 상세 피드백 생성 실패 (계속 진행): %s", _de)
 
         # 학습 보고서
         learning = await _run_sync(generate_learning_report, results)
@@ -373,10 +412,16 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             reason_body = "\n".join(body_lines) if body_lines else report[len(verdict_line):500].strip()
             return f"{verdict_line}\n\n{reason_body}" if reason_body else verdict_line
 
-        async def _analyze_and_send(stock, label_prefix, is_high_risk=False):
-            """AI 리포트 생성 + 보류 판정 체크 + 전송. 승인되면 True 반환."""
+        async def _analyze_and_dispatch(
+            stock,
+            label_prefix,
+            is_high_risk: bool = False,
+            dispatch: Callable[[str], asyncio.Future] | None = None,
+        ):
+            """AI 리포트 생성 + 보류 판정 체크 + 분배. 승인되면 True 반환."""
             from telegram_bot.sender import send_error_alert
             stock_name = stock.get("name", "?")
+            dispatch = dispatch or (lambda msg: _run_sync(send_message, msg))
 
             try:
                 # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
@@ -400,7 +445,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 report = await analyze_swing(stock, news_snippets)
 
                 if not report:
-                    await _run_sync(send_message,
+                    await dispatch(
                         f"⚠️ <b>{label_prefix} {stock_name}</b> — AI 분석 결과 없음 (API 오류 가능)"
                     )
                     return False
@@ -412,7 +457,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 if is_rejected:
                     # 보류 이유를 정확하고 구체적으로 추출해서 전송
                     reason = _extract_reject_reason(report)
-                    await _run_sync(send_message,
+                    await dispatch(
                         f"🚫 <b>{label_prefix} {stock_name}</b> — AI 판정 보류\n\n"
                         f"<b>보류 근거:</b>\n{reason}"
                     )
@@ -428,7 +473,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
                 full = f"<b>{label_prefix}</b> {warning_tag}" + report
                 for chunk in _split_message(full):
-                    await _run_sync(send_message, chunk)
+                    await dispatch(chunk)
                 return True
 
             except Exception as e:
@@ -437,34 +482,99 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 await _run_sync(send_error_alert, f"AI 분석 실패 — {stock_name}", e, tb[-600:])
                 return False
 
-        # ── 메인 추천 ──
+        # 15:00 즉시 전송군 / 19:30 이월군 분리
+        now_send_main = [s for s in main_stocks if not _is_extended_tradable(s)]
+        now_send_risk = [s for s in high_risk if not _is_extended_tradable(s)]
+        evening_main = [s for s in main_stocks if _is_extended_tradable(s)]
+        evening_risk = [s for s in high_risk if _is_extended_tradable(s)]
+
+        # ── 메인 추천 (15:00 즉시) ──
         approved_main = 0
-        if main_stocks:
+        if now_send_main:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📈 <b>메인 추천 — 안전 필터 통과</b>\n"
                 f"(수급 양호 + RSI 정상 + 급등 미해당)"
             )
-            for i, stock in enumerate(main_stocks, 1):
-                ok = await _analyze_and_send(stock, f"[메인 {i}/{len(main_stocks)}]")
+            for i, stock in enumerate(now_send_main, 1):
+                ok = await _analyze_and_dispatch(stock, f"[메인 {i}/{len(now_send_main)}]")
                 if ok:
                     approved_main += 1
 
-        # ── 고위험 종목 ──
+        # ── 고위험 종목 (15:00 즉시) ──
         approved_risk = 0
-        if high_risk:
+        if now_send_risk:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ <b>고위험 — 되돌림 주의</b>\n"
                 f"(RSI 과매수 또는 당일 +15%↑ 급등)\n"
                 f"<b>소액만 접근, 프장 즉시 매도 권장</b>"
             )
-            for i, stock in enumerate(high_risk, 1):
-                ok = await _analyze_and_send(
-                    stock, f"[고위험 {i}/{len(high_risk)}]", is_high_risk=True
+            for i, stock in enumerate(now_send_risk, 1):
+                ok = await _analyze_and_dispatch(
+                    stock, f"[고위험 {i}/{len(now_send_risk)}]", is_high_risk=True
                 )
                 if ok:
                     approved_risk += 1
+
+        # ── 19:30 이월군 분석 및 큐 저장 ──
+        evening_messages: list[str] = []
+
+        async def _collect_message(msg: str):
+            evening_messages.append(msg)
+
+        approved_evening_main = 0
+        approved_evening_risk = 0
+
+        if evening_main:
+            evening_messages.append(
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🌙 <b>19:30 예약 메인 추천</b>\n"
+                "(20:00까지 매수 가능한 종목만 이 시간에 발송)"
+            )
+            for i, stock in enumerate(evening_main, 1):
+                ok = await _analyze_and_dispatch(
+                    stock,
+                    f"[메인(야간) {i}/{len(evening_main)}]",
+                    dispatch=_collect_message,
+                )
+                if ok:
+                    approved_evening_main += 1
+
+        if evening_risk:
+            evening_messages.append(
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🌙⚠️ <b>19:30 예약 고위험 추천</b>\n"
+                "(20:00까지 매수 가능한 고위험 종목)"
+            )
+            for i, stock in enumerate(evening_risk, 1):
+                ok = await _analyze_and_dispatch(
+                    stock,
+                    f"[고위험(야간) {i}/{len(evening_risk)}]",
+                    is_high_risk=True,
+                    dispatch=_collect_message,
+                )
+                if ok:
+                    approved_evening_risk += 1
+
+        # 오늘 날짜 큐 저장
+        if evening_messages:
+            key = datetime.now(tz=_KST).strftime("%Y-%m-%d")
+            queue = _load_evening_queue()
+            queue[key] = {
+                "created_at": datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S"),
+                "messages": evening_messages,
+                "meta": {
+                    "approved_main": approved_evening_main,
+                    "approved_risk": approved_evening_risk,
+                },
+            }
+            _save_evening_queue(queue)
+            await _run_sync(
+                send_message,
+                f"🌙 <b>[19:30 예약 완료]</b> 야간 전송 대기 "
+                f"(메인 {approved_evening_main} + 고위험 {approved_evening_risk})",
+            )
 
         total_approved = approved_main + approved_risk
         if total_approved == 0:
@@ -490,6 +600,36 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         _record_job_run("job_swing_recommendation")
 
 
+async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
+    """매일 19:30 — 15:00에 예약된 '20:00까지 매수 가능' 종목 전송."""
+    now = datetime.now(tz=_KST)
+    if now.weekday() not in _WEEKDAYS:
+        return
+    if not is_market_day(now):
+        return
+
+    key = now.strftime("%Y-%m-%d")
+    queue = _load_evening_queue()
+    payload = queue.get(key)
+    if not payload:
+        logger.info("19:30 예약 전송 없음 (%s)", key)
+        return
+
+    messages = payload.get("messages", [])
+    if not messages:
+        return
+
+    await _run_sync(send_message, f"🌙 <b>[19:30 야간 추천]</b> 시간외 가능 종목 전송")
+    for msg in messages:
+        for chunk in _split_message(msg):
+            await _run_sync(send_message, chunk)
+
+    # 전송 후 큐 정리
+    queue.pop(key, None)
+    _save_evening_queue(queue)
+    _record_job_run("job_swing_recommendation_evening")
+
+
 def _get_today_str() -> str:
     from datetime import datetime
     return datetime.now(tz=_KST).strftime("%Y-%m-%d (%a)")
@@ -499,21 +639,51 @@ def _get_today_str() -> str:
 # 실시간 알림 (ETF 괴리율 / 공포지수 / 쇼트스퀴즈)
 # ─────────────────────────────────────────
 
-_ALERT_COOLDOWN_MINUTES = 60   # 동일 종목 재알림 대기 시간
 _alert_last_sent: dict[str, datetime] = {}
 
+# 신호 중요도별 쿨다운(분)
+_COOLDOWN_BY_IMPORTANCE = {
+    "strong": 7,   # 강신호/급변
+    "normal": 15,  # 일반 신호
+    "info": 30,    # 정보성
+}
 
-def _should_alert(key: str, now: datetime) -> bool:
+
+def _get_importance_by_etf_gap(gap_pct_abs: float, threshold: float) -> str:
+    if gap_pct_abs >= threshold * 2.0:
+        return "strong"
+    if gap_pct_abs >= threshold * 1.3:
+        return "normal"
+    return "info"
+
+
+def _get_importance_by_fear_z(z_score: float) -> str:
+    if z_score >= 4.5:
+        return "strong"
+    if z_score >= 3.5:
+        return "normal"
+    return "info"
+
+
+def _get_importance_by_squeeze(change_pct: float, volume_ratio: float) -> str:
+    if change_pct >= 10 or volume_ratio >= 5:
+        return "strong"
+    if change_pct >= 5 or volume_ratio >= 3:
+        return "normal"
+    return "info"
+
+
+def _should_alert(key: str, now: datetime, cooldown_minutes: int) -> bool:
     """동일 알림은 쿨다운 시간 동안 중복 전송 방지."""
     last = _alert_last_sent.get(key)
     if not last:
         return True
-    return (now - last) > timedelta(minutes=_ALERT_COOLDOWN_MINUTES)
+    return (now - last) > timedelta(minutes=cooldown_minutes)
 
 
 async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
     """
-    5분마다 실행 — 장중(09:00~15:30) 평일에만 동작.
+    2분마다 실행 — 장중(08:00~20:00) 평일에만 동작.
     1) ETF NAV 괴리율 >= 0.3%
     2) 공포지수 >= 75 (공매도 세력 급증)
     3) 쇼트 스퀴즈 후보 등장
@@ -524,7 +694,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
         return
     if not is_market_day(now):
         return
-    if not (time(9, 0) <= now.time() <= time(15, 30)):
+    if not (time(8, 0) <= now.time() <= time(20, 0)):
         return
 
     # 1. ETF NAV 괴리율 (국내 1.0% / 테마·해외 2.0%)
@@ -533,9 +703,13 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
         etfs = await _run_sync(scan_etf_arbitrage)
         for etf in etfs[:5]:
             key = f"etf:{etf['code']}"
-            if _should_alert(key, now):
+            gap_abs = abs(float(etf.get("gap_pct", 0) or 0))
+            threshold = float(etf.get("threshold", 1.0) or 1.0)
+            level = _get_importance_by_etf_gap(gap_abs, threshold)
+            cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+            if _should_alert(key, now, cooldown):
                 await _run_sync(send_message,
-                    f"[알림] ETF NAV 괴리율 ({etf['threshold']:.1f}% 기준)\n"
+                    f"[알림] ETF NAV 괴리율 ({etf['threshold']:.1f}% 기준, {level}, {cooldown}분 쿨다운)\n"
                     f"{etf['name']}({etf['code']}) | {etf['direction']}\n"
                     f"현재가: {etf['price']:,}원 | NAV: {etf['nav']:,}원 | 괴리율: {etf['gap_pct']:+.2f}%"
                 )
@@ -552,9 +726,12 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
             analysis = await _run_sync(analyze_fear_index, s["code"])
             if analysis.get("z_score", 0) >= 3.0:
                 key = f"fear:{s['code']}"
-                if _should_alert(key, now):
+                z = float(analysis.get("z_score", 0) or 0)
+                level = _get_importance_by_fear_z(z)
+                cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+                if _should_alert(key, now, cooldown):
                     await _run_sync(send_message,
-                        f"[알림] 공포지수 폭발 (Z-Score)\n"
+                        f"[알림] 공포지수 폭발 (Z-Score, {level}, {cooldown}분 쿨다운)\n"
                         f"{s['name']}({s['code']}) | Z-Score: {analysis['z_score']}\n"
                         f"ATR(20): {analysis['atr_20']:,}원 | 당일TR: {analysis['today_tr']:,}원\n"
                         f"신호: {analysis['signal']}"
@@ -572,9 +749,13 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
         candidates = await _run_sync(get_short_squeeze_candidates, top_n=5)
         for c in candidates:
             key = f"sq:{c['code']}"
-            if _should_alert(key, now):
+            change_pct = float(c.get("change_pct", 0) or 0)
+            volume_ratio = float(c.get("volume_ratio", 0) or 0)
+            level = _get_importance_by_squeeze(change_pct, volume_ratio)
+            cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+            if _should_alert(key, now, cooldown):
                 await _run_sync(send_message,
-                    f"[알림] 쇼트 스퀴즈 후보 (3조건)\n"
+                    f"[알림] 쇼트 스퀴즈 후보 (3조건, {level}, {cooldown}분 쿨다운)\n"
                     f"{c['name']}({c['code']}) | +{c['change_pct']}% | 거래량 {c['volume_ratio']}x\n"
                     f"대차잔고: {c['balance_qty']:,}주 | 공매도: {c.get('shorts_qty', 0):,}주"
                 )
@@ -584,23 +765,34 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
-    """매월 25일 10:00 — 다음 달 공휴일 자동 업데이트."""
+    """매일 10:00 — (1) 매월 25일 다음 달 공휴일 갱신, (2) 내일 휴장일이면 안내."""
     now = datetime.now(tz=_KST)
-    if now.day != 25:
-        return
     try:
-        from utils.market_calendar import update_next_month
-        updated = await _run_sync(update_next_month, now)
-        if updated:
+        from utils.market_calendar import update_next_month, is_tomorrow_market_day
+
+        # 1) 매월 25일: 다음 달 공휴일 갱신
+        if now.day == 25:
+            updated = await _run_sync(update_next_month, now)
+            if updated:
+                await _run_sync(send_message,
+                    f"📅 <b>[공휴일 업데이트]</b>\n"
+                    f"다음 달 공휴일 {len(updated)}건이 등록되었습니다.\n"
+                    f"{', '.join(updated[:5])}" +
+                    (" …" if len(updated) > 5 else "")
+                )
+            else:
+                await _run_sync(send_message,
+                    "📅 <b>[공휴일 업데이트]</b>\n다음 달은 등록된 공휴일이 없습니다."
+                )
+
+        # 2) 매일: 다음날 휴장 여부 DM 안내
+        if not is_tomorrow_market_day():
+            tomorrow = now + timedelta(days=1)
+            date_str = tomorrow.strftime("%m월 %d일")
             await _run_sync(send_message,
-                f"📅 <b>[공휴일 업데이트]</b>\n"
-                f"다음 달 공휴일 {len(updated)}건이 등록되었습니다.\n"
-                f"{', '.join(updated[:5])}" +
-                (" …" if len(updated) > 5 else "")
-            )
-        else:
-            await _run_sync(send_message,
-                "📅 <b>[공휴일 업데이트]</b>\n다음 달은 등록된 공휴일이 없습니다."
+                f"📅 <b>[내일 휴장 안내(10시)]</b>\n\n"
+                f"내일 {date_str}은 휴장일입니다.\n"
+                f"아침 브리핑과 실시간 알림은 발송되지 않습니다."
             )
     except Exception as e:
         logger.error("공휴일 업데이트 오류: %s", e, exc_info=True)
@@ -628,21 +820,23 @@ def setup_jobs(application):
     job_queue = application.job_queue
 
     # v2.0: 단일 로컬 인스턴스 — 전체 기능 등록
-    job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
+    job_queue.run_repeating(job_realtime_alerts, interval=_REALTIME_INTERVAL_SECONDS, first=10, name="실시간알림")
     job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
+    job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천_야간")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
     job_queue.run_daily(job_holiday_notice,       time=time(20, 0, tzinfo=_KST), days=tuple(range(7)), name="휴장일안내")
     logger.info("봇 잡 등록 완료 (전체 기능)")
 
-    print("✅ 자동 스케줄 등록 완료! (역할=full, 평일만 실행)")
-    print("   - 07:00 아침 뉴스 요약")
-    print("   - 12:00 정오 피드백")
-    print("   - 14:50 뉴스 다이제스트")
-    print("   - 15:00 오버나이트 스윙 추천")
-    print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
-    print("   - 매월 25일 10:00 공휴일 업데이트")
-    print("   - 매일 20:00 휴장일 안내")
+    logger.info("자동 스케줄 등록 완료 (로컬 단일봇)")
+    logger.info(" - 07:00 아침 뉴스 요약")
+    logger.info(" - 12:00 정오 피드백")
+    logger.info(" - 14:50 뉴스 다이제스트")
+    logger.info(" - 15:00 오버나이트 스윙 추천")
+    logger.info(" - 19:30 오버나이트 야간 추천 (20:00까지 매수 가능 종목)")
+    logger.info(" - 08:00~20:00 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 2분간격)")
+    logger.info(" - 매월 25일 10:00 공휴일 업데이트")
+    logger.info(" - 매일 20:00 휴장일 안내")

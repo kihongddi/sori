@@ -24,6 +24,8 @@
 #   /api/dostk/acnt    — ka00001 계좌번호
 
 import logging
+import json
+import threading
 import requests
 import time as _time
 from datetime import datetime, timedelta
@@ -59,7 +61,7 @@ def _issue_token() -> str:
     if not KIWOOM_APP_KEY or not KIWOOM_SECRET_KEY:
         raise ValueError(
             "키움 API 키 미설정: KIWOOM_APP_KEY / KIWOOM_SECRET_KEY를 "
-            ".env 파일 또는 Railway Variables에 추가해주세요."
+            ".env 파일에 추가해주세요."
         )
 
     res = requests.post(

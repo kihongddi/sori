@@ -38,22 +38,20 @@
 
 ---
 
-## 현재 파일 구조
-- `main.py` — 진입점, 로깅 설정, 시작🟢/종료🔴 전송, boot catch-up 호출
-- `config.py` — .env에서 설정 로드 (단일 토큰, 환경 분기 제거)
-- `boot_catchup.py` — ★ 부팅 시 놓친 스케줄 자동 실행 (07:00/12:00/14:50/15:00)
-- `telegram_bot/bot.py` — 텔레그램 봇 실행
-- `telegram_bot/sender.py` — send_message(동기) / send_message_async(비동기) / send_photo_async / close_session
-- `news/channel_reader.py` — Telethon 채널 실시간 감시
-- `news/collector.py` — RSS 수집 + 신문 형식 브리핑
-- `news/rss.py` — RSS 파싱 (한국경제, 연합뉴스 활성)
-- `news/summarizer.py` — AI 요약 (simplify_batch로 1회 호출 처리)
-- `news/scheduler.py` — 스케줄러 (평일만: 07:00 브리핑 + 12:00 피드백 + 14:50 다이제스트 + 15:00 추천 + 5분마다 실시간 알림)
-- `news/dart.py` — DART 공시 (비활성화 중)
-- `stock/kiwoom_api.py` — 키움증권 REST API 클라이언트 (토큰 자동관리 + 시세/호가/투자자/주문)
-- `data/last_seen.json` — Telethon catch-up용 마지막 접속 시간
-- `data/job_state.json` — ★ 스케줄별 마지막 실행 기록 (boot catch-up 중복 방지)
-- `devlog.md` — 개발 일지 (작업 마무리마다 자동 업데이트)
+## 현재 파일 구조 (로컬 단일봇 기준)
+- `main.py` — 진입점, 로깅, 시작/종료 전송, boot catch-up 실행
+- `config.py` — .env 설정 로드 (로컬 단일 토큰)
+- `boot_catchup.py` — 부팅 시 놓친 잡 자동 실행
+- `telegram_bot/bot.py` — 텔레그램 명령 핸들러 + `/kiwoom` 조회
+- `telegram_bot/sender.py` — 동기/비동기 텔레그램 전송
+- `news/channel_reader.py` — 채널 수집 + catch-up + DB 배치 저장
+- `news/news_db.py` — SQLite 뉴스 저장/검색(FTS5)
+- `news/scheduler.py` — 스케줄러 (07:00/12:00/14:50/15:00/19:30 + 실시간 08:00~20:00)
+- `news/summarizer.py` — AI 요약 체인
+- `stock/kiwoom_api.py` — 키움 REST/WebSocket 클라이언트
+- `data/last_seen.json` — 채널 마지막 읽은 시각
+- `data/job_state.json` — 잡 마지막 실행 시각
+- `devlog.md` — 개발 일지
 
 ---
 
@@ -84,10 +82,8 @@ Groq → Gemini → 원문
 
 ## 미완료 이슈
 - Gemini 할당량 문제 (limit:0)
-- catch-up `limit=100` → `iter_messages` 교체 필요
-- RSS 중복 체크 URL 기반으로 개선 필요
-- 키움API 없는 환경 graceful degradation (Phase 3)
-- scheduler/ 디렉토리 분리 (Phase 3)
+- 키움API 없는 환경 graceful degradation
+- scheduler 모듈 분리 (가독성 개선)
 
 ---
 
