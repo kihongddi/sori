@@ -6,6 +6,94 @@
 
 ## 2026-04-22
 
+### 최적화 보고서 기반 Phase 1 안정화 + 알림 시스템 개선 + devlog 정렬
+
+**변경 파일**
+- `decorators.py` (신규)
+- `news/channel_reader.py`
+- `news/news_db.py`
+- `news/scheduler.py`
+- `news/summarizer.py`
+- `news/theme_news.py`
+- `stock/analyzer.py`
+- `stock/kiwoom_api.py`
+- `telegram_bot/sender.py`
+- `main.py`
+- `devlog.md`
+- `requirements-lock.txt` (신규)
+
+**배치 뉴스 저장 (channel_reader.py + news_db.py)**
+- 문제: 실시간 채널 메시지가 들어올 때마다 동기 SQLite INSERT → 메시지 폭주 시 병목.
+- 수정: `_news_buffer` 큐 + `_flush_buffer()` 1초 주기 또는 50건 쌓이면 `save_news_batch()` 배치 저장.
+- SQLite: 단일 트랜잭션 내 반복 INSERT + FTS5 동기화.
+- PostgreSQL: multi-row INSERT + ON CONFLICT DO NOTHING.
+
+**채널별 하루 수집 상한 (channel_reader.py)**
+- 문제: 오늘 1,694건 폭증 → AI 토큰/DB 용량 폭발.
+- 수정: `_DAILY_CAP` 도입. 프리마켓 50건, 퀀트알고 20건, 미국속보 80건 등.
+- 상한 도달 시 `send_status_alert()`로 텔레그램 알림 + 이후 메시지 무시.
+
+**키움 API Circuit Breaker (kiwoom_api.py)**
+- 문제: 연속조회 실패 시 무한 재시도 → 15:00 추천 잡 2분 이상 멈춤.
+- 수정: 3회 연속 실패 시 5분간 OPEN 상태. 이후 fallback(네이버/pykrx)만 사용.
+
+**에러/상태 알림 시스템 보강 (sender.py + 전역)**
+- `send_error_alert`: 기존 1분 쿨다운 유지. 뉴스 저장, 채널 리더, 키움 API, 데이터 조회, AI 실패 등 적용.
+- `send_status_alert` (신규): 1분 쿨다운. 상한 도달, 검색 0건, 테마 뉴스 0건 저장 등 "오류 아닌 상태" 알림.
+- `summarizer.py`: 3사 AI 모두 실패 시 `send_error_alert` 추가.
+- `analyzer.py`: 스윙 분석 실패 시 `send_error_alert` 추가.
+- `theme_news.py`: 네이버 검색 0건/실패 시 각각 `send_status_alert`/`send_error_alert` 추가.
+
+**종목별 뉴스 수집 추가 (scheduler.py + theme_news.py)**
+- 문제: 15:00 추천 시 "관련 뉴스 없음" — 테마명으로만 뉴스를 수집해서 `search_news(종목명)`이 못 찾음.
+- 수정: 스크리닝 후 `main_stocks`+`high_risk` 각 종목에 대해 `collect_news_for_stock(종목명, 테마명)` 추가 호출.
+- 종목명이 keywords에 들어가므로 `search_news()`에서 정상 검색 가능.
+
+**숨겨진 버그 수정 (news_db.py)**
+- `get_today_news`, `get_recent_news`, `get_news_since`에서 PostgreSQL 전용 `collected_at::text`를 SQLite에서 사용 → `OperationalError`.
+- `str()` 파싱으로 교체하여 PostgreSQL/SQLite 양쪽 호환.
+
+**devlog 날짜 최신순 정렬**
+- 문제: 4/21 섹션이 8개로 중복 삽입되어 있고, 중간에 날짜 순서 뒤바뀜.
+- 수정: Python 스크립트로 `## YYYY-MM-DD` 헤더 기준 파싱 → 내림차순 정렬 → 재조립.
+
+**수동 실행 테스트 결과**
+- `main.py --test`: ✅ 통과 (news_db 2,093건, 오늘 20건 정상 조회).
+- `build_daily_digest()`: ❌ AI 3사 전체 실패 (OpenRouter reasoning-only → Groq rate limit → Gemini quota 0).
+- `job_swing_recommendation()`: ❌ 5분 타임아웃. 네이버 뉴스 검색 403 Forbidden 다수 + AI 실패.
+
+**리스크 / 롤백 포인트**
+- 배치 저장: 버퍼 유실 위험 (프로세스 비정상 종료 시). 1초 flush 주기이므로 최대 1초치만 유실.
+- 채널 상한: 중요한 속보를 놓칠 수 있음. 상한 값은 `.env`나 config로 외부 조정 예정.
+- Circuit Breaker: 5분간 키움 API 완전 차단. 장중 긴급 상황 시 수동 복구 필요.
+- **AI 전체 실패**: 15:00 추천/07:00 브리핑/뉴스 다이제스트 전체 불가. 즉시 해결 필요.
+- **네이버 403**: `theme_news.py` 크롤링 차단. 네이버 뉴스 RSS 또는 모바일 API로 대체 필요.
+
+**검증 커맨드 + 결과**
+```
+py main.py --test
+# → news_db 전체: 2093건, 오늘 뉴스: 20건 ✅
+```
+
+**Handoff**
+- **Done**
+  - 배치 뉴스 저장, 채널 상한, Circuit Breaker, 알림 시스템 구현.
+  - 종목별 뉴스 수집 추가 (search_news 안 됨 문제 해결).
+  - devlog 날짜 최신순 정렬.
+  - git commit & push (`188dab8`).
+- **Not done**
+  - AI API 전체 실패 해결 (OpenRouter/Groq/Gemini).
+  - 네이버 403 크롤링 차단 우회 (네이버 뉴스 RSS 또는 모바일 API).
+  - `volume_screener.py` 네이버 fallback (이전 턴 미완).
+- **Next top 3**
+  1. AI API 복구: OpenRouter 모델 변경 또는 Groq rate limit 대응. Gemini는 quota 0으로 사용 불가.
+  2. 네이버 403 우회: `_search_naver_news`를 네이버 뉴스 RSS 기반으로 교체.
+  3. 키움 API IP 제한 해결 (Railway 고정 IP 없음).
+
+---
+
+## 2026-04-22
+
 ### 아침 뉴스 미전송 사건 분석 + 시스템 개선 + 아키텍처 논의
 
 **변경 파일**
