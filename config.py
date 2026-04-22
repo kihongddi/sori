@@ -12,9 +12,9 @@ load_dotenv()
 # 텔레그램 봇 토큰 (BotFather에서 받은 것)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
-# Railway / 로컬 환경별 봇 토큰 (없으면 기존 토큰 fallback)
-TELEGRAM_NEWS_BOT_TOKEN = os.getenv("TELEGRAM_NEWS_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
-TELEGRAM_ALERT_BOT_TOKEN = os.getenv("TELEGRAM_ALERT_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
+# Railway / 로컬 환경별 봇 토큰 (환경별로 독립 토큰 사용, fallback 없음)
+TELEGRAM_NEWS_BOT_TOKEN = os.getenv("TELEGRAM_NEWS_BOT_TOKEN")
+TELEGRAM_ALERT_BOT_TOKEN = os.getenv("TELEGRAM_ALERT_BOT_TOKEN")
 
 # Railway 환경 감지
 IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
