@@ -13,9 +13,9 @@
 
 import json
 import logging
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 
-from sqlalchemy import Column, Integer, Text, Float
+from sqlalchemy import Column, Integer, Text, Float, and_, or_, text
 from sqlalchemy.orm import sessionmaker
 
 from sqlalchemy import create_engine
@@ -38,7 +38,13 @@ SessionLocal = sessionmaker(bind=_get_engine())
 
 def _ensure_tables():
     """SQLAlchemy 메타데이터로 테이블을 생성/동기화한다."""
-    Base.metadata.create_all(_get_engine())
+    engine = _get_engine()
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        cols = conn.execute(text("PRAGMA table_info(recommendations)")).fetchall()
+        col_names = {str(c[1]) for c in cols}
+        if "evaluated_at" not in col_names:
+            conn.execute(text("ALTER TABLE recommendations ADD COLUMN evaluated_at TEXT"))
 
 
 # ─────────────────────────────────────────
@@ -80,6 +86,7 @@ class Recommendation(Base):
     t1_hit_target2 = Column(Integer)
     t1_hit_stop = Column(Integer)
     evaluated = Column(Integer, default=0)
+    evaluated_at = Column(Text)
     created_at = Column(Text)
 
 
@@ -156,7 +163,9 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     _ensure_tables()
     session = SessionLocal()
     try:
-        target = (date.today() - timedelta(days=days_back)).isoformat()
+        target_date = date.today() - timedelta(days=days_back)
+        target = target_date.isoformat()
+        eval_date = target_date + timedelta(days=1)
         rows = (
             session.query(Recommendation)
             .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
@@ -176,11 +185,27 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                 if df.empty or len(df) < 1:
                     continue
 
-                latest = df.iloc[-1]
-                t1_open = float(latest["Open"])
-                t1_high = float(latest["High"])
-                t1_low = float(latest["Low"])
-                t1_close = float(latest["Close"])
+                eval_row = None
+                for idx, row in df.iterrows():
+                    try:
+                        row_date = idx.date()
+                    except Exception:
+                        continue
+                    if row_date == eval_date:
+                        eval_row = row
+                        break
+                if eval_row is None:
+                    logger.info(
+                        "T+1 평가 대기 (%s): 평가일 %s 일봉 없음",
+                        rec.stock_code,
+                        eval_date.isoformat(),
+                    )
+                    continue
+
+                t1_open = float(eval_row["Open"])
+                t1_high = float(eval_row["High"])
+                t1_low = float(eval_row["Low"])
+                t1_close = float(eval_row["Close"])
 
                 entry = rec.entry_price
                 if entry <= 0:
@@ -207,6 +232,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                 rec.t1_hit_target2 = hit_t2
                 rec.t1_hit_stop = hit_stop
                 rec.evaluated = 1
+                rec.evaluated_at = datetime.now(timezone.utc).isoformat()
 
                 results.append(
                     {
@@ -501,16 +527,42 @@ def get_recent_learnings(days: int = 7) -> str:
         session.close()
 
 
-def get_report(days: int = 7) -> str:
-    """최근 N일 성적표 생성."""
+def get_report(days: int = 7, as_of: datetime | None = None) -> str:
+    """기준시각(as_of) 기준 최근 N일 성적표 생성."""
     _ensure_tables()
     session = SessionLocal()
     try:
-        since = (date.today() - timedelta(days=days)).isoformat()
+        if as_of is None:
+            as_of_utc = datetime.now(timezone.utc)
+        elif as_of.tzinfo is None:
+            as_of_utc = as_of.replace(tzinfo=timezone.utc)
+        else:
+            as_of_utc = as_of.astimezone(timezone.utc)
+
+        since_utc = as_of_utc - timedelta(days=days)
+        since_iso = since_utc.isoformat()
+        as_of_iso = as_of_utc.isoformat()
+        since_date = since_utc.date().isoformat()
+        as_of_date = as_of_utc.date().isoformat()
+
         rows = (
             session.query(Recommendation)
-            .filter(Recommendation.rec_date >= since, Recommendation.evaluated == 1)
-            .order_by(Recommendation.rec_date.desc())
+            .filter(Recommendation.evaluated == 1)
+            .filter(
+                or_(
+                    and_(
+                        Recommendation.evaluated_at.isnot(None),
+                        Recommendation.evaluated_at >= since_iso,
+                        Recommendation.evaluated_at <= as_of_iso,
+                    ),
+                    and_(
+                        Recommendation.evaluated_at.is_(None),
+                        Recommendation.rec_date >= since_date,
+                        Recommendation.rec_date <= as_of_date,
+                    ),
+                )
+            )
+            .order_by(Recommendation.rec_date.desc(), Recommendation.id.desc())
             .all()
         )
 
@@ -530,8 +582,9 @@ def get_report(days: int = 7) -> str:
         hit_stop = sum(1 for r in rows if r.t1_hit_stop)
 
         lines = [
-            f"📊 <b>백테스트 성적표 (최근 {days}일)</b>\n",
+            f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
             "기준: 추천 시각 진입가 → 다음날 시가(T+1 open)\n",
+            f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
             f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",

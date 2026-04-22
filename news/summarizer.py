@@ -1,48 +1,36 @@
 # summarizer.py
-# AI LLM 관리 — OpenAI(primary) + Gemini/Groq/Cerebras fallback
+# AI LLM 관리 — OpenRouter 단일 게이트웨이 + 모델 fallback
 #
-# 우선순위: OpenAI → Gemini fallback → Groq fallback → Cerebras fallback
-# Groq Token Bucket: 일일 90k 토큰 한도 (fallback용 보수적 관리)
+# 우선순위: OPENROUTER_MODEL → OPENROUTER_FALLBACK_* 순서
 
 import os
 import logging
 import time
 from datetime import date
 from openai import OpenAI
-from groq import Groq
-from config import OPENAI_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, GEMINI_API_KEY
+from config import OPENROUTER_API_KEY
 
 logger = logging.getLogger("sori.llm")
 
 # ─────────────────────────────────────────
-# AI 클라이언트 초기화
+# AI 클라이언트 초기화 (OpenRouter)
 # ─────────────────────────────────────────
 
-_openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
-
-_cerebras_client = OpenAI(
-    api_key=CEREBRAS_API_KEY,
-    base_url="https://api.cerebras.ai/v1",
-) if CEREBRAS_API_KEY else None
-
-_groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
-_gemini_client = None
+_openrouter_client = OpenAI(
+    api_key=OPENROUTER_API_KEY,
+    base_url="https://openrouter.ai/api/v1",
+) if OPENROUTER_API_KEY else None
 
 # ─────────────────────────────────────────
-# Token Bucket — Groq fallback 한도 관리
+# Token Bucket — OpenRouter 일일 추적
 # ─────────────────────────────────────────
 
-GROQ_DAILY_LIMIT = 90_000   # 100k 중 90k만 사용 (여유분 10k)
-GROQ_WARN_THRESHOLD = 70_000  # 70% 소진 시 경고
+OPENROUTER_DAILY_LIMIT = int(os.getenv("OPENROUTER_DAILY_LIMIT", "300000"))
+OPENROUTER_WARN_THRESHOLD = int(OPENROUTER_DAILY_LIMIT * 0.8)
 
 _token_count = 0
 _token_date = date.today()
-_provider_health = {
-    "openai": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
-    "gemini": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
-    "groq": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
-    "cerebras": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
-}
+_provider_health: dict[str, dict[str, str | bool | None]] = {}
 
 
 def _now_str() -> str:
@@ -56,18 +44,18 @@ def _short_err(e: Exception, max_len: int = 160) -> str:
 
 
 def _mark_ok(provider: str):
-    row = _provider_health.get(provider)
-    if not row:
-        return
+    row = _provider_health.setdefault(
+        provider, {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""}
+    )
     row["ok"] = True
     row["last_error"] = ""
     row["last_ok_at"] = _now_str()
 
 
 def _mark_fail(provider: str, e: Exception):
-    row = _provider_health.get(provider)
-    if not row:
-        return
+    row = _provider_health.setdefault(
+        provider, {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""}
+    )
     row["ok"] = False
     row["last_error"] = _short_err(e)
     row["last_fail_at"] = _now_str()
@@ -77,47 +65,76 @@ def _check_token_reset():
     """자정 지나면 카운터 리셋."""
     global _token_count, _token_date
     if date.today() != _token_date:
-        logger.info("Groq Token Bucket 리셋 (어제 사용: %d토큰)", _token_count)
+        logger.info("OpenRouter Token Bucket 리셋 (어제 사용: %d토큰)", _token_count)
         _token_count = 0
         _token_date = date.today()
 
 
 def _add_tokens(n: int):
-    """Groq 사용 토큰 누적 (fallback 추적용)."""
+    """OpenRouter 사용 토큰 누적."""
     global _token_count
     _token_count += n
-    if _token_count >= GROQ_WARN_THRESHOLD:
-        logger.warning("Groq fallback 토큰 %d/%d 사용 (%.0f%%)",
-                       _token_count, GROQ_DAILY_LIMIT,
-                       _token_count / GROQ_DAILY_LIMIT * 100)
+    if _token_count >= OPENROUTER_WARN_THRESHOLD:
+        logger.warning(
+            "OpenRouter 토큰 %d/%d 사용 (%.0f%%)",
+            _token_count,
+            OPENROUTER_DAILY_LIMIT,
+            _token_count / OPENROUTER_DAILY_LIMIT * 100,
+        )
 
 
-def _has_groq_budget(max_tokens: int) -> bool:
-    """Groq fallback 여유가 있는지."""
+def _has_budget(max_tokens: int) -> bool:
+    """OpenRouter 호출 여유가 있는지."""
     _check_token_reset()
-    return _token_count + max_tokens <= GROQ_DAILY_LIMIT
+    return _token_count + max_tokens <= OPENROUTER_DAILY_LIMIT
+
+
+def _model_chain() -> list[str]:
+    chain = [
+        os.getenv("OPENROUTER_MODEL", "openrouter/free"),
+        os.getenv("OPENROUTER_FALLBACK_1", "nvidia/nemotron-3-nano-30b-a3b:free"),
+        os.getenv("OPENROUTER_FALLBACK_2", "openai/gpt-oss-20b:free"),
+        os.getenv("OPENROUTER_FALLBACK_3", "google/gemma-3-27b-it:free"),
+        os.getenv("OPENROUTER_FALLBACK_4", "meta-llama/llama-3.3-70b-instruct:free"),
+    ]
+    deduped = []
+    for m in chain:
+        if m and m not in deduped:
+            deduped.append(m)
+    return deduped
 
 
 def get_token_usage() -> dict:
     """현재 토큰 사용량 조회 (외부용)."""
     _check_token_reset()
-    primary_model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+    models = _model_chain()
+    primary_model = models[0]
+    fallback_models = []
+    for idx, model in enumerate(models[1:], start=1):
+        key = f"openrouter_fb_{idx}"
+        fallback_models.append(
+            {
+                "name": f"Fallback {idx}",
+                "model": model,
+                "health_key": key,
+                "status": "활성" if _openrouter_client else "미설정",
+            }
+        )
     return {
-        "primary_status": "OpenAI 활성 (Primary)" if _openai_client else "미설정",
+        "primary_provider": "openrouter",
+        "primary_status": "OpenRouter 활성 (Primary)" if _openrouter_client else "미설정",
         "primary_model": primary_model,
-        "gemini_status": "활성 (Fallback)" if GEMINI_API_KEY else "미설정",
-        "cerebras_status": "활성 (Fallback)" if _cerebras_client else "미설정",
-        "groq_status": "활성 (Fallback)" if _groq_client else "미설정",
+        "fallback_models": fallback_models,
         "health": _provider_health,
-        "groq_used": _token_count,
-        "groq_limit": GROQ_DAILY_LIMIT,
-        "groq_remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
-        "groq_pct": round(_token_count / GROQ_DAILY_LIMIT * 100, 1),
+        "openrouter_used": _token_count,
+        "openrouter_limit": OPENROUTER_DAILY_LIMIT,
+        "openrouter_remaining": max(0, OPENROUTER_DAILY_LIMIT - _token_count),
+        "openrouter_pct": round(_token_count / OPENROUTER_DAILY_LIMIT * 100, 1),
     }
 
 
 # ─────────────────────────────────────────
-# AI 호출 — OpenAI / Gemini / Groq / Cerebras
+# AI 호출 — OpenRouter 모델 체인
 # ─────────────────────────────────────────
 
 _SYSTEM_TERM = """
@@ -136,9 +153,8 @@ _SYSTEM_TERM = """
 """
 
 
-def _call_openai(system: str, user: str, max_tokens: int = 400) -> str:
-    model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
-    resp = _openai_client.chat.completions.create(
+def _call_openrouter_model(model: str, system: str, user: str, max_tokens: int = 400) -> str:
+    resp = _openrouter_client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": system},
@@ -148,168 +164,57 @@ def _call_openai(system: str, user: str, max_tokens: int = 400) -> str:
         temperature=0.1,
     )
     msg = resp.choices[0].message
+    usage = getattr(resp, "usage", None)
+    if usage and getattr(usage, "total_tokens", None):
+        _add_tokens(int(usage.total_tokens))
+    else:
+        _add_tokens(max_tokens)
     if msg.content:
         return msg.content.strip()
     return ""
 
 
-def _call_cerebras(system: str, user: str, max_tokens: int = 400) -> str:
-    model = os.getenv("CEREBRAS_MODEL", "qwen-3-235b-a22b-instruct-2507")
-    last_err = None
-    for i in range(3):
-        try:
-            resp = _cerebras_client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                max_tokens=max_tokens,
-                temperature=0.1,
-            )
-            msg = resp.choices[0].message
-            if msg.content:
-                logger.info("Cerebras fallback 성공")
-                return msg.content.strip()
-            return ""
-        except Exception as e:
-            last_err = e
-            err = str(e).lower()
-            if ("429" in str(e) or "queue" in err or "traffic" in err) and i < 2:
-                time.sleep(1.0 * (i + 1))
-                continue
-            raise
-    if last_err:
-        raise last_err
-    return ""
-
-
-def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
-    last_err = None
-    for i in range(3):
-        try:
-            response = _groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user",   "content": user},
-                ],
-                max_tokens=max_tokens,
-                temperature=0.1,
-            )
-            usage = getattr(response, "usage", None)
-            if usage:
-                _add_tokens(usage.total_tokens)
-            else:
-                _add_tokens(max_tokens)
-            return response.choices[0].message.content.strip()
-        except Exception as e:
-            last_err = e
-            err = str(e).lower()
-            if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and i < 2:
-                time.sleep(0.8 * (i + 1))
-                continue
-            raise
-    if last_err:
-        raise last_err
-    return ""
-
-
-def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
-    from google import genai
-    from google.genai import types
-    global _gemini_client
-    if _gemini_client is None and GEMINI_API_KEY:
-        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-    resp = _gemini_client.models.generate_content(
-        model="gemini-2.0-flash-lite",
-        contents=user,
-        config=types.GenerateContentConfig(
-            system_instruction=system or "You are a helpful assistant.",
-            max_output_tokens=max_tokens,
-            temperature=0.1,
-        ),
-    )
-    return resp.text.strip()
-
-
 def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool = True) -> str:
     """
-    Auto-Fallback 체인.
-    1. OpenAI primary
-    2. OpenAI 실패 → Gemini fallback
-    3. Gemini 실패 → Groq fallback (토큰 한도 내)
-    4. Groq 실패/한도소진 → Cerebras fallback
-    5. 모두 실패 → None
+    OpenRouter 모델 체인 fallback.
+    1. OPENROUTER_MODEL(primary)
+    2. OPENROUTER_FALLBACK_1~
+    3. 모두 실패 시 None
     """
-    # ── OpenAI primary ───────────────────────
-    if _openai_client:
-        try:
-            result = _call_openai(system, user, max_tokens)
-            if not result:
-                raise ValueError("OpenAI 반환값 비어있음")
-            _mark_ok("openai")
-            return result
-        except Exception as e:
-            _mark_fail("openai", e)
-            logger.warning("OpenAI 오류 → Gemini fallback: %s", e)
-    else:
-        logger.info("OpenAI API 키 없음 → Gemini fallback")
+    if not _openrouter_client:
+        logger.error("OPENROUTER_API_KEY 미설정")
+        return None
 
-    # ── Gemini fallback ──────────────────────
-    if GEMINI_API_KEY:
-        try:
-            out = _call_gemini(system, user, max_tokens)
-            if out:
-                logger.info("Gemini fallback 성공")
-                _mark_ok("gemini")
-                return out
-            logger.warning("Gemini fallback 빈응답")
-        except Exception as e:
-            _mark_fail("gemini", e)
-            logger.warning("Gemini fallback 실패 → Groq fallback: %s", e)
-    else:
-        logger.info("Gemini API 키 없음 → Groq fallback")
+    if not _has_budget(max_tokens):
+        logger.warning("OpenRouter 예산 한도 도달 (%d/%d)", _token_count, OPENROUTER_DAILY_LIMIT)
+        return None
 
-    # ── Groq fallback ────────────────────────
-    if _groq_client and _has_groq_budget(max_tokens):
-        try:
-            out = _call_groq(system, user, max_tokens)
-            if out:
-                logger.info("Groq fallback 성공")
-                _mark_ok("groq")
-                return out
-            logger.warning("Groq fallback 빈응답")
-        except Exception as e:
-            _mark_fail("groq", e)
-            err = str(e).lower()
-            if "429" in str(e) or "rate" in err or "quota" in err or "402" in str(e):
-                logger.warning("Groq rate/quota limit → Cerebras fallback")
-            else:
-                logger.warning("Groq 오류 → Cerebras fallback: %s", e)
-    elif _groq_client and not _has_groq_budget(max_tokens):
-        logger.info("Groq 토큰 한도 도달 (%d/%d) → Cerebras fallback",
-                     _token_count, GROQ_DAILY_LIMIT)
+    models = _model_chain()
+    for idx, model in enumerate(models):
+        key = "openrouter_primary" if idx == 0 else f"openrouter_fb_{idx}"
+        for attempt in range(3):
+            try:
+                out = _call_openrouter_model(model, system, user, max_tokens)
+                if out:
+                    _mark_ok(key)
+                    logger.info("OpenRouter 성공: %s", model)
+                    return out
+                raise ValueError("반환값 비어있음")
+            except Exception as e:
+                _mark_fail(key, e)
+                err = str(e).lower()
+                if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and attempt < 2:
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                logger.warning("OpenRouter 모델 실패 (%s) → 다음 fallback: %s", model, e)
+                break
 
-    # ── Cerebras fallback ────────────────────
-    if _cerebras_client:
-        try:
-            out = _call_cerebras(system, user, max_tokens)
-            if out:
-                _mark_ok("cerebras")
-                return out
-            logger.warning("Cerebras fallback 빈응답")
-        except Exception as e:
-            _mark_fail("cerebras", e)
-            logger.error("Cerebras fallback 실패: %s", e)
-
-    # 4사 모두 실패
     if alert_on_fail:
         try:
             from telegram_bot.sender import send_error_alert
             send_error_alert(
-                "AI API 전체 실패 (OpenAI→Gemini→Groq→Cerebras)",
-                Exception("4개 AI 경로 모두 응답 실패 또는 반환값 없음"),
+                "AI API 전체 실패 (OpenRouter 모델 체인)",
+                Exception("OpenRouter primary/fallback 모델 전체 응답 실패 또는 반환값 없음"),
             )
         except Exception:
             pass

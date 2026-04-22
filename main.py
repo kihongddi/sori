@@ -11,6 +11,8 @@ import sys
 import logging
 import subprocess
 import threading
+import signal
+import atexit
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -20,6 +22,48 @@ from telegram_bot.bot import run_bot
 from telegram_bot.sender import send_message
 
 _PID_FILE = Path(".sori.pid")
+_shutdown_notice_sent = False
+
+
+def _send_shutdown_notice(reason: str = ""):
+    """종료 알림을 텔레그램으로 1회만 전송."""
+    global _shutdown_notice_sent
+    if _shutdown_notice_sent:
+        return
+    _shutdown_notice_sent = True
+    try:
+        suffix = f" ({reason})" if reason else ""
+        send_message(f"🔴 서버가 종료되었습니다{suffix}")
+    except Exception as e:
+        _safe_print(f"⚠️ 종료 알림 전송 실패: {e}")
+
+
+def _on_exit():
+    _send_shutdown_notice("프로세스 종료")
+
+
+def _on_signal(signum, frame):
+    name = signal.Signals(signum).name if signum else str(signum)
+    _send_shutdown_notice(f"신호 수신: {name}")
+
+
+def _install_shutdown_hooks():
+    atexit.register(_on_exit)
+    for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _on_signal)
+        except Exception:
+            pass
+
+    prev_excepthook = sys.excepthook
+
+    def _excepthook(exc_type, exc_value, exc_traceback):
+        _send_shutdown_notice(f"치명적 예외: {exc_type.__name__}")
+        prev_excepthook(exc_type, exc_value, exc_traceback)
+
+    sys.excepthook = _excepthook
 
 
 def _kill_previous_sori():
@@ -132,6 +176,7 @@ def main():
     _kill_previous_sori()
     _configure_console_encoding()
     _setup_logging()
+    _install_shutdown_hooks()
 
     active_token = TELEGRAM_BOT_TOKEN
     bot_label = "소리"
@@ -177,7 +222,7 @@ def main():
     try:
         run_bot(token=active_token)
     finally:
-        send_message(f"🔴 {bot_label} 종료")
+        _send_shutdown_notice(f"{bot_label} 봇 종료")
 
 
 def run_news_test():

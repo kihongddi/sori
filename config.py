@@ -28,6 +28,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # OpenAI API 키 (platform.openai.com)
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
+# OpenRouter API 키 (openrouter.ai)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
 # Groq API 키 (console.groq.com에서 발급) — fallback 전용
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 

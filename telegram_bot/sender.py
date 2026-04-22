@@ -16,7 +16,9 @@ from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 logger = logging.getLogger("sori.sender")
 
 
-MAX_LEN = 4000
+MAX_LEN = 4096
+# HTML 태그 균형(close/reopen)으로 길이가 늘어나는 것을 고려한 안전 분할 길이
+SAFE_CHUNK_LEN = 3500
 
 # 텔레그램 HTML 태그 중 chunk 경계에서 균형을 맞춰야 하는 태그
 _BALANCE_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "tg-spoiler", "code", "pre"}
@@ -39,27 +41,27 @@ def _get_open_tags(text: str) -> list[str]:
 
 
 def _split_message(text: str) -> list[str]:
-    """4096자 초과 시 줄 단위로 분할"""
-    if len(text) <= MAX_LEN:
+    """안전 길이 기준으로 줄 단위 분할 (원문 무손실)."""
+    if len(text) <= SAFE_CHUNK_LEN:
         return [text]
     chunks = []
     current = ""
     for line in text.splitlines(keepends=True):
-        # 줄 하나가 MAX_LEN보다 긴 경우 강제로 잘라서 유실 방지
-        while len(line) > MAX_LEN:
+        # 줄 하나가 안전 길이보다 긴 경우 강제 분할 (문자 유실 없이)
+        while len(line) > SAFE_CHUNK_LEN:
             if current:
-                chunks.append(current.rstrip())
+                chunks.append(current)
                 current = ""
-            chunks.append(line[:MAX_LEN].rstrip())
-            line = line[MAX_LEN:]
-        if len(current) + len(line) > MAX_LEN:
+            chunks.append(line[:SAFE_CHUNK_LEN])
+            line = line[SAFE_CHUNK_LEN:]
+        if len(current) + len(line) > SAFE_CHUNK_LEN:
             if current:
-                chunks.append(current.rstrip())
+                chunks.append(current)
             current = line
         else:
             current += line
-    if current.strip():
-        chunks.append(current.rstrip())
+    if current:
+        chunks.append(current)
     return chunks
 
 
@@ -81,6 +83,15 @@ def split_and_balance_html(text: str) -> list[str]:
         open_at_end = _get_open_tags(chunk)
         if open_at_end:
             chunk = chunk + "".join(f"</{t}>" for t in reversed(open_at_end))
+
+        # 태그 균형으로 길이가 4096을 넘는 경우를 대비한 최종 안전 분할
+        if len(chunk) > MAX_LEN:
+            start = 0
+            while start < len(chunk):
+                balanced.append(chunk[start:start + MAX_LEN])
+                start += MAX_LEN
+            carry_over = []
+            continue
 
         balanced.append(chunk)
         carry_over = open_at_end

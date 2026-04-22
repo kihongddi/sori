@@ -47,7 +47,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>📌 사용 명령어</b>\n"
         "/restart — 봇 재시작(관리자)\n"
         "/ping — 봇 상태 확인\n"
+        "/test — 텔레그램/AI 연결 테스트\n"
         "/token — AI 토큰 사용량\n"
+        "/report — 백테스트 성적표(최근 7일)\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
         "<b>💬 일반 입력</b>\n"
         "뉴스 / news — 실시간 뉴스 요약\n"
@@ -63,6 +65,45 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     봇이 정상 작동 중인지 확인할 때 씁니다.
     """
     await update.message.reply_text("🟢 소리가 잘 듣고 있어요! 정상 작동 중입니다.")
+
+
+async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /test — 텔레그램 왕복 + AI 간단 호출 테스트
+    """
+    msg = await update.message.reply_text("🧪 테스트 시작... (텔레그램 OK, AI 호출 확인 중)")
+    try:
+        from news.summarizer import call_ai, get_token_usage
+        loop = asyncio.get_event_loop()
+        ai_out = await loop.run_in_executor(
+            None,
+            lambda: call_ai(
+                "짧고 단순하게 한 줄로 응답하는 테스트 봇.",
+                "연결 테스트 성공 문구를 한국어로 10자 이내로 답해줘.",
+                max_tokens=30,
+                alert_on_fail=False,
+            ),
+        )
+        usage = get_token_usage()
+        provider = usage.get("primary_provider", "-")
+        model = usage.get("primary_model", "-")
+        if ai_out:
+            await msg.edit_text(
+                f"✅ /test 성공\n"
+                f"├ Telegram: 수신/응답 OK\n"
+                f"├ AI: 호출 OK\n"
+                f"├ Provider: {provider}\n"
+                f"├ Model: {model}\n"
+                f"└ 응답: {ai_out}"
+            )
+        else:
+            await msg.edit_text(
+                f"⚠️ /test 부분 성공\n"
+                f"├ Telegram: 수신/응답 OK\n"
+                f"└ AI: 빈 응답 (Provider: {provider}, Model: {model})"
+            )
+    except Exception as e:
+        await msg.edit_text(f"❌ /test 실패: {e}")
 
 
 async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -134,21 +175,60 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             err = row.get("last_error", "최근 호출 실패")
             return f"오류 ({err})"
         return "호출 이력 없음"
-    await update.message.reply_text(
-        f"🤖 <b>AI 사용 현황</b>\n\n"
-        f"{usage['primary_status']}\n"
-        f"├ 모델: {usage['primary_model']}\n"
-        f"└ 상태: {_status_line('openai', usage['primary_status'])}\n\n"
-        f"💎 <b>Gemini Fallback</b>\n"
-        f"└ 상태: {_status_line('gemini', usage.get('gemini_status', '미설정'))}\n\n"
-        f"⚡ <b>Cerebras Fallback</b>\n"
-        f"└ 상태: {_status_line('cerebras', usage.get('cerebras_status', '미설정'))}\n\n"
-        f"🔑 <b>Groq Fallback</b>\n"
-        f"├ 상태: {_status_line('groq', usage.get('groq_status', '미설정'))}\n"
-        f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
-        f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
-        parse_mode="HTML"
-    )
+    provider_labels = {
+        "openrouter": "OpenRouter",
+        "openai": "OpenAI",
+        "gemini": "Gemini",
+        "groq": "Groq",
+        "cerebras": "Cerebras",
+    }
+    primary_provider = usage.get("primary_provider", "openai")
+    primary_name = provider_labels.get(primary_provider, primary_provider.upper())
+    primary_status_key = f"{primary_provider}_status"
+    primary_status = usage.get(primary_status_key, usage.get("primary_status", "미설정"))
+
+    sections = [
+        "🤖 <b>AI 사용 현황</b>\n",
+        (
+            f"⭐ <b>Primary: {primary_name}</b>\n"
+            f"├ 모델: {usage.get('primary_model', '-')}\n"
+            f"└ 상태: {_status_line(primary_provider, primary_status)}\n"
+        ),
+    ]
+
+    fallback_models = usage.get("fallback_models", [])
+    if isinstance(fallback_models, list) and fallback_models:
+        for fb in fallback_models:
+            health_key = fb.get("health_key", "")
+            sections.append(
+                f"• <b>{fb.get('name', 'Fallback')}</b>\n"
+                f"├ 모델: {fb.get('model', '-')}\n"
+                f"└ 상태: {_status_line(health_key, fb.get('status', '미설정'))}\n"
+            )
+    else:
+        for provider in ("openai", "gemini", "cerebras"):
+            if provider == primary_provider:
+                continue
+            status = usage.get(f"{provider}_status", "미설정")
+            sections.append(
+                f"• <b>{provider_labels[provider]} Fallback</b>\n"
+                f"└ 상태: {_status_line(provider, status)}\n"
+            )
+
+    if "openrouter_used" in usage:
+        sections.append(
+            f"🔑 <b>OpenRouter 예산</b>\n"
+            f"├ 사용: {usage['openrouter_used']:,} / {usage['openrouter_limit']:,}\n"
+            f"└ 잔여: {usage['openrouter_remaining']:,} ({100-usage['openrouter_pct']:.0f}%)"
+        )
+    else:
+        sections.append(
+            f"🔑 <b>Groq 예산</b>\n"
+            f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
+            f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)"
+        )
+
+    await update.message.reply_text("\n".join(sections), parse_mode="HTML")
 
 
 async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -237,6 +317,35 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 테마 검색 오류: {e}")
 
 
+async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /report — 최근 7일 이내 평가 완료된 백테스트 성적표 조회
+    (명령어 요청 시각 기준)
+    """
+    msg = await update.message.reply_text("⏳ 백테스트 성적표 조회 중...")
+    try:
+        from stock.backtest import get_report
+        from telegram_bot.sender import split_and_balance_html
+
+        requested_at = (
+            update.message.date
+            if update and update.message and update.message.date
+            else datetime.now(timezone.utc)
+        )
+        loop = asyncio.get_event_loop()
+        report = await loop.run_in_executor(None, lambda: get_report(days=7, as_of=requested_at))
+
+        chunks = split_and_balance_html(report)
+        if len(chunks) == 1:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+        else:
+            await msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ 성적표 조회 오류: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -255,18 +364,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.lower() in ("뉴스", "news"):
         msg = await update.message.reply_text("⏳ 뉴스 요약 중...")
         try:
-            from news.news_db import get_today_news
+            from news.news_db import get_today_news, get_news_since
             from news.summarizer import summarize_catchup
 
             loop = asyncio.get_event_loop()
             news = await loop.run_in_executor(None, get_today_news, 100)
+            title_prefix = "📰 <b>[실시간 뉴스 요약]</b>"
+            # 새벽/휴장 시간대에는 오늘자(00:00 이후)가 0건일 수 있어
+            # 최근 24시간 데이터로 자동 fallback한다.
+            if not news:
+                news = await loop.run_in_executor(
+                    None, lambda: get_news_since(days_back=1, limit=100)
+                )
+                if news:
+                    title_prefix = "📰 <b>[최근 24시간 뉴스 요약]</b>"
             if news:
                 texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
                 if texts:
                     summary = await loop.run_in_executor(None, summarize_catchup, texts)
                     if summary:
                         await msg.edit_text(
-                            f"📰 <b>[실시간 뉴스 요약]</b> {len(texts)}건\n\n{summary}",
+                            f"{title_prefix} {len(texts)}건\n\n{summary}",
                             parse_mode="HTML"
                         )
                         return
@@ -304,8 +422,10 @@ def run_bot(token=None):
         # 명령어 핸들러 등록
         app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CommandHandler("ping", ping_command))
+        app.add_handler(CommandHandler("test", test_command))
         app.add_handler(CommandHandler("restart", restart_command))
         app.add_handler(CommandHandler("token", token_command))
+        app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("theme", theme_command))
 
         # 일반 텍스트 메시지 핸들러 등록
@@ -325,8 +445,10 @@ def run_bot(token=None):
             await app.bot.set_my_commands([
                 BotCommand("help", "전체 명령어 안내"),
                 BotCommand("ping", "봇 상태 확인"),
+                BotCommand("test", "텔레그램/AI 연결 테스트"),
                 BotCommand("restart", "봇 재시작(관리자)"),
                 BotCommand("token", "AI 토큰 사용량"),
+                BotCommand("report", "백테스트 성적표(최근 7일)"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())
