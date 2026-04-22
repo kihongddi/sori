@@ -87,3 +87,6 @@ def check_config():
         raise ValueError("âŒ TELEGRAM_CHAT_IDë¥¼ ì…ë ¥í•´ì£¼ì„¸ìš”!")
 
     _safe_print("âœ… ì„¤ì •ê°’ í™•ì¸ ì™„ë£Œ!")
+
+# Railway/·ÎÄÃ ÅäÅ« ºĞ¸® ¼öÁ¤
+
