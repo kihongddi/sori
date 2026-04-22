@@ -1,0 +1,10 @@
+[
+  {
+    "token": "삼",
+    "label": "B-ORG"
+  },
+  {
+    "token": "##성",
+    "label": "I-ORG"
+  }
+]
