@@ -35,7 +35,9 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
     comp     = ind.get("composite", {})
 
     curr_price = realtime.get("price") or price.get("current", "N/A")
-    change_pct = realtime.get("change_pct") or price.get("change_pct", "N/A")
+    change_pct = realtime.get("change_pct")
+    if change_pct is None:
+        change_pct = price.get("change_pct", "N/A")
     inv_lines  = "\n".join(f"  - {k}: {v}원" for k, v in investor.items()) if investor else "  - 데이터 없음"
     news_text  = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
 
@@ -152,7 +154,13 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
             return "❌ AI 분석 결과를 받지 못했어요."
 
         # 헤더 붙여서 반환
-        header = f"📊 <b>{name}</b>\n현재가 {realtime.get('price', indicators.get('price',{}).get('current','N/A'))}원  {realtime.get('change_pct', indicators.get('price',{}).get('change_pct',''))}%\n\n"
+        header_change = realtime.get("change_pct")
+        if header_change is None:
+            header_change = indicators.get("price", {}).get("change_pct", "")
+        header = (
+            f"📊 <b>{name}</b>\n"
+            f"현재가 {realtime.get('price', indicators.get('price',{}).get('current','N/A'))}원  {header_change}%\n\n"
+        )
         return header + result
 
     except Exception as e:
@@ -337,7 +345,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         result = await loop.run_in_executor(
             None,
             lambda: call_ai(
-                "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해. 한자(漢자)는 절대 사용하지 마세요.",
+                "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해. 한자(漢字)는 절대 사용하지 마세요.",
                 prompt,
                 max_tokens=1200,
             )

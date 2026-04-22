@@ -113,13 +113,18 @@ def record_recommendation(stock: dict, rec_date: str = None):
     try:
         if not rec_date:
             rec_date = date.today().isoformat()
+        entry_price = stock.get("current_price") or stock.get("close_price", 0)
+        if not entry_price or float(entry_price) <= 0:
+            logger.warning("추천 기록 스킵 (진입가 없음): %s", stock.get("stock_code"))
+            return
+
         rec = Recommendation(
             rec_date=rec_date,
             stock_code=stock.get("stock_code", ""),
             stock_name=stock.get("name", ""),
             theme=stock.get("theme", ""),
             bucket=stock.get("bucket", "main"),
-            entry_price=stock.get("current_price") or stock.get("close_price", 0),
+            entry_price=float(entry_price),
             screen_score=stock.get("screen_score", 0),
             catchup_gap=stock.get("catchup_gap", 0),
             trading_value=stock.get("trading_value", 0),
@@ -227,7 +232,9 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                         "news_issues": json.loads(rec.news_issues)
                         if rec.news_issues
                         else [],
-                        "risk_warnings": rec.risk_warnings,
+                        "risk_warnings": json.loads(rec.risk_warnings)
+                        if rec.risk_warnings
+                        else [],
                         "stock_diff": rec.stock_diff,
                         "rec_date": target,
                     }
@@ -262,7 +269,8 @@ def generate_learning_report(results: list[dict]) -> str | None:
     stock_details = []
     for r in results:
         icon = "O" if r["return_pct"] > 0 else "X"
-        warnings = r.get("risk_warnings", "[]")
+        warnings = r.get("risk_warnings", [])
+        warnings_str = ", ".join(warnings) if warnings else "없음"
         issues = r.get("news_issues", [])
         issues_str = ", ".join(issues) if issues else "없음"
         stock_details.append(
@@ -273,7 +281,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
             f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
             f"  뉴스 이슈: {issues_str}\n"
-            f"  당일등락: {r.get('stock_diff', 0):+.1f}% / 경고: {warnings}\n"
+            f"  당일등락: {r.get('stock_diff', 0):+.1f}% / 경고: {warnings_str}\n"
             f"  목표1(+3%) {'도달' if r['hit_target1'] else '미달'} / 손절(-5%) {'터치' if r['hit_stop'] else '안전'}"
         )
 
@@ -297,7 +305,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
 {prev_context}
 ## 분석 지침
 
-아래 항목을 반드시 포함해서 학습 보고서를 작성핸라.
+아래 항목을 반드시 포함해서 학습 보고서를 작성해라.
 
 1. **승패 원인 분석** — 각 종목이 왜 올랐거나 왜 빠졌는지. RSI/수급/뉴스/당일등락률 등 어떤 요인이 결정적이었는지.
 

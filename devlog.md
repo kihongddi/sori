@@ -6,6 +6,49 @@
 
 ## 2026-04-23
 
+### analyzer/backtest 안정화 점검 (계약 유지)
+
+**변경 파일**
+- `stock/analyzer.py`
+- `stock/backtest.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `news/scheduler.py`와 맞물린 출력/필드 계약을 유지하면서, 분석/백테스트 결과 텍스트의 안정성과 데이터 파싱 안전성을 높이기 위해.
+
+**핵심 수정 내용**
+- `stock/analyzer.py`
+  - 현재가 등락률 처리 시 `0`이 falsy로 누락되지 않도록 `None` 기준으로 분기 수정.
+  - 리포트 헤더의 등락률 표시 계산을 안정화.
+  - AI 시스템 메시지 내 한자 표기 오타(`漢자`)를 `漢字`로 정정.
+- `stock/backtest.py`
+  - `record_recommendation()`에서 진입가가 비어있거나 0 이하인 경우 저장 스킵(잘못된 기록 방지).
+  - `evaluate_yesterday()`에서 `risk_warnings`를 JSON 문자열이 아닌 리스트로 복원.
+  - `generate_learning_report()`의 경고 항목을 사람이 읽기 쉬운 문자열로 정리.
+  - 프롬프트 문장 오타(작성핸라) 수정.
+
+**계약 유지 확인**
+- 버킷 문자열(`main`, `high_risk`, `ultra_high_risk`) 변경 없음.
+- 추천/백테스트 핵심 필드 키(`bucket`, `news_issues`, `risk_warnings`, `screen_score`, `catchup_gap`) 변경 없음.
+- `analyze_swing()`의 보류 판정 키워드 체계와 섹션 구조(`1. ...판단...`) 변경 없음.
+
+**검증 커맨드 + 결과**
+```powershell
+py -m py_compile stock/analyzer.py stock/backtest.py
+# -> 통과
+```
+
+**Handoff**
+- **Done**
+  - analyzer/backtest 안정화 수정 완료(계약 유지).
+  - 컴파일 검증 완료.
+- **Not done**
+  - 실제 장중 데이터로 `/report` 및 12:00 피드백 메시지 실전 출력 확인.
+- **Next top 3**
+  1. 12:00 피드백 결과 메시지(경고/뉴스 항목) 실전 검증
+  2. `/report` 가독성 미세 조정
+  3. backtest 저장 건수 모니터링(진입가 스킵 로그 포함)
+
 ### 로컬 단일봇 재정비 + Railway 잔재 정리 + 키움 조회 명령 추가
 
 **변경 파일**
