@@ -17,6 +17,14 @@ _STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
 
 
+def _base_stock_code(raw_code: str) -> str:
+    return str(raw_code or "").strip().split("_")[0]
+
+
+def _is_korean_stock_code(raw_code: str) -> bool:
+    return bool(_STOCK_CODE_RE.match(_base_stock_code(raw_code)))
+
+
 def _safe_print(text: str):
     try:
         print(text)
@@ -113,17 +121,30 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/token — AI 토큰 사용량 조회."""
     from news.summarizer import get_token_usage
     usage = get_token_usage()
+    health = usage.get("health", {})
+
+    def _status_line(provider: str, configured_status: str) -> str:
+        row = health.get(provider, {}) if isinstance(health, dict) else {}
+        ok = row.get("ok")
+        if configured_status == "미설정":
+            return "미설정"
+        if ok is True:
+            return f"정상 (최근성공: {row.get('last_ok_at','-')})"
+        if ok is False:
+            err = row.get("last_error", "최근 호출 실패")
+            return f"오류 ({err})"
+        return "호출 이력 없음"
     await update.message.reply_text(
         f"🤖 <b>AI 사용 현황</b>\n\n"
         f"{usage['primary_status']}\n"
         f"├ 모델: {usage['primary_model']}\n"
-        f"└ 상태: 정상 작동\n\n"
+        f"└ 상태: {_status_line('openai', usage['primary_status'])}\n\n"
         f"💎 <b>Gemini Fallback</b>\n"
-        f"└ 상태: {usage.get('gemini_status', '미설정')}\n\n"
+        f"└ 상태: {_status_line('gemini', usage.get('gemini_status', '미설정'))}\n\n"
         f"⚡ <b>Cerebras Fallback</b>\n"
-        f"└ 상태: {usage.get('cerebras_status', '미설정')}\n\n"
+        f"└ 상태: {_status_line('cerebras', usage.get('cerebras_status', '미설정'))}\n\n"
         f"🔑 <b>Groq Fallback</b>\n"
-        f"├ 상태: {usage.get('groq_status', '미설정')}\n"
+        f"├ 상태: {_status_line('groq', usage.get('groq_status', '미설정'))}\n"
         f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
         f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
         parse_mode="HTML"
@@ -145,9 +166,35 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ 테마 검색 중...")
 
     try:
-        themes = get_realtime_rising_themes(limit=5, cache_ttl_sec=45, force_refresh=False)
-        if not themes:
+        # 원본 테마 목록에는 해외 종목 중심 테마가 섞일 수 있어 넉넉히 가져온 뒤 국내만 필터링.
+        raw_themes = get_realtime_rising_themes(limit=20, cache_ttl_sec=45, force_refresh=False)
+        if not raw_themes:
             await msg.edit_text("📭 테마 검색 결과 없음")
+            return
+
+        themes = []
+        for t in raw_themes:
+            theme_code = t.get("code", "")
+            if not theme_code:
+                continue
+            try:
+                k_stocks = [
+                    s for s in get_theme_stocks(theme_code)
+                    if _is_korean_stock_code(s.get("code", ""))
+                ]
+            except Exception:
+                continue
+            if not k_stocks:
+                continue
+            k_stocks.sort(key=lambda s: float(s.get("change_pct", 0) or 0), reverse=True)
+            copied = dict(t)
+            copied["main_stock"] = k_stocks[0].get("name", "") or "국내 대표종목 없음"
+            themes.append(copied)
+            if len(themes) >= 5:
+                break
+
+        if not themes:
+            await msg.edit_text("📭 국내주식 기준 테마 검색 결과 없음")
             return
 
         lines = [f"🔥 <b>키움 급상승 테마 TOP5</b> ({len(themes)}건, 요청시각 기준)\n"]
@@ -158,25 +205,7 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             falling = t.get("falling_count", 0)
             total = rising + falling
             strength_ratio = (rising / total * 100) if total else 0.0
-            # 키움 원본 main_stock에는 해외 종목명이 섞일 수 있어, 한국 종목코드 기반으로 강제 보정
-            # 코드 형식은 "005930" 또는 "005930_AL"처럼 접미가 붙을 수 있다.
-            main_stock = "국내 대표종목 없음"
-            theme_code = t.get("code", "")
-            if theme_code:
-                try:
-                    def _is_korean_stock_code(raw_code: str) -> bool:
-                        base = str(raw_code or "").strip().split("_")[0]
-                        return bool(_STOCK_CODE_RE.match(base))
-
-                    k_stocks = [
-                        s for s in get_theme_stocks(theme_code)
-                        if _is_korean_stock_code(s.get("code", ""))
-                    ]
-                    if k_stocks:
-                        k_stocks.sort(key=lambda s: float(s.get("change_pct", 0) or 0), reverse=True)
-                        main_stock = k_stocks[0].get("name", "") or "국내 대표종목 없음"
-                except Exception:
-                    pass
+            main_stock = t.get("main_stock", "") or "국내 대표종목 없음"
             reason = (
                 f"상승률 {change_pct:+.1f}%"
                 f", 상승종목 비중 {strength_ratio:.0f}%"

@@ -45,6 +45,13 @@ def _split_message(text: str) -> list[str]:
     chunks = []
     current = ""
     for line in text.splitlines(keepends=True):
+        # 줄 하나가 MAX_LEN보다 긴 경우 강제로 잘라서 유실 방지
+        while len(line) > MAX_LEN:
+            if current:
+                chunks.append(current.rstrip())
+                current = ""
+            chunks.append(line[:MAX_LEN].rstrip())
+            line = line[MAX_LEN:]
         if len(current) + len(line) > MAX_LEN:
             if current:
                 chunks.append(current.rstrip())

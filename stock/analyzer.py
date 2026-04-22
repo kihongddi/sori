@@ -4,6 +4,7 @@
 
 import asyncio
 import logging
+import re
 from stock.data import resolve_code, get_ohlcv, get_fundamental, get_investor_trading, get_realtime_price
 from stock.indicators import get_all_indicators
 
@@ -328,6 +329,44 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
     code = stock.get("stock_code", "")
     name = stock.get("name", code)
 
+    def _build_swing_fallback_report(s: dict, ind: dict, news: list[str]) -> str:
+        """
+        AI 실패 시에도 끊기지 않는 규칙 기반 백업 리포트.
+        """
+        rsi = ind.get("rsi", 50)
+        ma_align = (ind.get("ma_align", {}) or {}).get("label", "중립")
+        vol_ratio = float(s.get("volume_ratio20", 0) or 0)
+        diff = float(s.get("stock_diff", 0) or 0)
+        strength = float(s.get("execution_strength", 50) or 50)
+        theme = s.get("theme", "N/A")
+        theme_diff = float(s.get("theme_diff", 0) or 0)
+        price = s.get("current_price", "N/A")
+
+        verdict = "보류"
+        reason = []
+        if isinstance(rsi, (int, float)) and rsi >= 75:
+            reason.append(f"RSI {rsi:.1f} 과열")
+        if diff >= 15:
+            reason.append(f"당일 {diff:+.1f}% 급등")
+        if vol_ratio < 1.2:
+            reason.append(f"거래량 {vol_ratio:.1f}배로 약함")
+        if not reason and strength >= 110 and vol_ratio >= 2.0 and diff <= 12:
+            verdict = "매수 적합"
+            reason = [f"체결강도 {strength:.0f}", f"거래량 {vol_ratio:.1f}배", f"당일 {diff:+.1f}%"]
+        elif not reason:
+            reason = ["모멘텀 혼재(확신 부족)"]
+
+        n1 = re.sub(r"\s+", " ", str(news[0]))[:70] if news else "관련 뉴스 부족"
+        n2 = re.sub(r"\s+", " ", str(news[1]))[:70] if len(news) > 1 else "테마 뉴스 추가 확인 필요"
+
+        return (
+            f"오버나이트 진입 판단: {verdict} — " + ", ".join(reason[:2]) + "\n"
+            f"• 테마 모멘텀: {theme} {theme_diff:+.1f}% / 종목 {diff:+.1f}%\n"
+            f"• 기술/수급: RSI {rsi} | MA배열 {ma_align} | 체결강도 {strength:.0f} | 거래량 {vol_ratio:.1f}배\n"
+            f"• 뉴스: {n1} / {n2}\n"
+            f"• 매매 기준: 진입 {price}원, 목표 +3%/+5%, 손절 -5%"
+        )
+
     try:
         df, fund, investor = await asyncio.gather(
             loop.run_in_executor(None, lambda: get_ohlcv(code, days=90)),
@@ -347,11 +386,12 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             lambda: call_ai(
                 "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해. 한자(漢字)는 절대 사용하지 마세요.",
                 prompt,
-                max_tokens=1200,
+                max_tokens=700,
+                alert_on_fail=False,
             )
         )
         if not result:
-            return f"❌ <b>{name}</b> AI 분석 결과를 받지 못했어요."
+            result = _build_swing_fallback_report(stock, indicators, news_snippets)
 
         th = stock.get("trading_hours", {})
         nxt_tag = " + NXT" if th.get('nxt') else ""
@@ -369,10 +409,9 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
 
     except Exception as e:
         logger.error("swing 분석 실패 (%s): %s", code, e)
+        # 최종 안전망: 예외가 나도 규칙 기반 리포트 반환
         try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert(f"스윙 분석 실패 — {name}", e, traceback.format_exc())
+            fallback_ind = get_all_indicators(get_ohlcv(code, days=90)) if code else {}
         except Exception:
-            pass
-        return f"❌ <b>{name}</b> 분석 중 오류 발생"
+            fallback_ind = {}
+        return _build_swing_fallback_report(stock, fallback_ind, news_snippets)

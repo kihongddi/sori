@@ -11,6 +11,8 @@ import html
 import logging
 import requests
 import re
+import time
+import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 from urllib.parse import quote
 
@@ -21,6 +23,7 @@ _HEADERS = {
                   "AppleWebKit/537.36 (KHTML, like Gecko) "
                   "Chrome/120.0.0.0 Safari/537.36",
     "Referer": "https://search.naver.com",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 
@@ -54,17 +57,33 @@ def _search_naver_news_once(query: str, limit: int = 8) -> list[dict]:
     네이버 뉴스 단일 쿼리 검색 (최신순).
     반환: [{"title": str, "body": str, "url": str}, ...]
     """
-    url = (
+    desktop_url = (
         f"https://search.naver.com/search.naver"
         f"?where=news&query={quote(query)}&sort=1&pd=1"  # sort=1: 최신순, pd=1: 1일
     )
+    mobile_url = (
+        f"https://m.search.naver.com/search.naver"
+        f"?where=m_news&query={quote(query)}&sort=1"
+    )
     try:
-        res = requests.get(url, headers=_HEADERS, timeout=8)
-        if res.status_code != 200:
-            logger.warning("네이버 뉴스 검색 실패 (%s): HTTP %d", query, res.status_code)
+        html_text = None
+        last_status = 0
+
+        for i, url in enumerate((desktop_url, mobile_url)):
+            res = requests.get(url, headers=_HEADERS, timeout=8)
+            last_status = res.status_code
+            if res.status_code == 200:
+                html_text = res.text
+                break
+            # 403/429는 짧게 쉬고 모바일 폴백까지 시도
+            if res.status_code in (403, 429) and i == 0:
+                time.sleep(0.35)
+
+        if not html_text:
+            logger.warning("네이버 뉴스 검색 실패 (%s): HTTP %d", query, last_status)
             return []
 
-        soup = BeautifulSoup(res.text, "html.parser")
+        soup = BeautifulSoup(html_text, "html.parser")
         items = []
 
         # 2026-04: 뉴스 카드 구조가 간헐적으로 바뀌므로 다중 셀렉터로 대응
@@ -111,16 +130,36 @@ def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
             return items
 
     logger.warning("네이버 뉴스 검색 결과 없음 (%s) — 시도: %s", query, ", ".join(tried))
-    try:
-        from telegram_bot.sender import send_status_alert
-        send_status_alert(
-            f"naver_news_empty:{query}",
-            f"📭 <b>[뉴스 검색 0건]</b> 네이버 검색: <code>{html.escape(query)}</code>\n"
-            f"시도 쿼리: {html.escape(', '.join(tried))}\n"
-            f"검색어/HTML 구조 변경 가능성."
-        )
-    except Exception:
-        pass
+    return []
+
+
+def _search_google_news_rss(query: str, limit: int = 8) -> list[dict]:
+    """
+    네이버 차단/캡차 시 Google News RSS를 보조 소스로 사용.
+    """
+    url = (
+        "https://news.google.com/rss/search?"
+        f"q={quote(query)}%20when:1d&hl=ko&gl=KR&ceid=KR:ko"
+    )
+    for i in range(2):
+        try:
+            res = requests.get(url, headers=_HEADERS, timeout=12)
+            if res.status_code != 200:
+                logger.warning("Google RSS 검색 실패 (%s): HTTP %d", query, res.status_code)
+                continue
+            root = ET.fromstring(res.text)
+            items: list[dict] = []
+            for node in root.findall(".//item")[:limit]:
+                title = (node.findtext("title") or "").strip()
+                link = (node.findtext("link") or "").strip()
+                if title:
+                    items.append({"title": title, "body": "", "url": link})
+            if items:
+                logger.info("Google RSS 폴백 성공 (%s): %d건", query, len(items))
+                return items
+        except Exception as e:
+            logger.warning("Google RSS 폴백 오류 (%s): %s", query, e)
+        time.sleep(0.5 * (i + 1))
     return []
 
 
@@ -134,7 +173,28 @@ def collect_news_for_theme(theme_name: str, limit: int = 8) -> int:
 
     from news.news_db import save_news
 
-    articles = _search_naver_news(theme_name.strip(), limit=limit)
+    q = theme_name.strip()
+    source_prefix = "네이버뉴스"
+    articles = _search_naver_news(q, limit=limit)
+    if not articles:
+        # 네이버 차단/빈결과 대비 보조 수집
+        for alt in _normalize_query_variants(q):
+            articles = _search_google_news_rss(alt, limit=limit)
+            if not articles and "주식" not in alt:
+                articles = _search_google_news_rss(f"{alt} 주식", limit=limit)
+            if articles:
+                source_prefix = "구글뉴스"
+                break
+    if not articles:
+        try:
+            from telegram_bot.sender import send_status_alert
+            send_status_alert(
+                f"theme_news_empty:{q}",
+                f"📭 <b>[뉴스 검색 0건]</b> 검색: <code>{html.escape(q)}</code>\n"
+                f"네이버 + 구글뉴스(RSS) 모두 결과가 없습니다."
+            )
+        except Exception:
+            pass
     saved = 0
     for art in articles:
         if not art.get("title"):
@@ -142,7 +202,7 @@ def collect_news_for_theme(theme_name: str, limit: int = 8) -> int:
         rowid = save_news(
             title=art["title"],
             body=art.get("body", ""),
-            source=f"네이버뉴스:{theme_name}",
+            source=f"{source_prefix}:{theme_name}",
             url=art.get("url", art["title"]),  # url 없으면 title로 중복 방지
             keywords=[theme_name],
         )
@@ -150,16 +210,12 @@ def collect_news_for_theme(theme_name: str, limit: int = 8) -> int:
             saved += 1
 
     if saved == 0 and articles:
-        # 네이버는 찾았는데 save_news에서 중복/실패로 0건
-        try:
-            from telegram_bot.sender import send_status_alert
-            send_status_alert(
-                f"theme_news_zero:{theme_name}",
-                f"⚠️ <b>[테마 뉴스 0건 저장]</b> {theme_name}\n"
-                f"네이버에서 {len(articles)}건 검색했으나 모두 중복/실패."
-            )
-        except Exception:
-            pass
+        # 검색은 되었지만 신규 저장이 없는 경우: 로그만 남기고 텔레그램 알림은 보내지 않음
+        logger.info(
+            "테마 '%s' 뉴스 검색 %d건 중 신규 저장 0건(중복 가능성 높음)",
+            theme_name,
+            len(articles),
+        )
     logger.info("테마 '%s' 뉴스 수집: %d건 저장", theme_name, saved)
     return saved
 

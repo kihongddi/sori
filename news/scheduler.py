@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import time, datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -334,12 +335,15 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # 2. 오늘 상승 테마 뉴스 수집 → news_db 저장 (AI 분석 시 search_news()에서 활용)
         try:
             from news.theme_news import collect_news_for_theme
-            tasks = []
+            counts = []
+            # 네이버 차단(403/429) 완화를 위해 동시 호출 대신 순차 수집
             for t in themes:
                 kw = t.get("keyword", "")
-                if kw:
-                    tasks.append(loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8)))
-            counts = await asyncio.gather(*tasks) if tasks else []
+                if not kw:
+                    continue
+                c = await loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8))
+                counts.append(c)
+                await asyncio.sleep(0.35)
             total_theme_news = sum(c for c in counts if isinstance(c, int))
             logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
         except Exception as _te:
@@ -373,15 +377,18 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # 테마 뉴스만으론 종목명 검색 시 결과가 안 나오므로, 종목명으로 직접 수집
         try:
             from news.theme_news import collect_news_for_stock
-            stock_tasks = []
+            stock_counts = []
+            # 종목명 뉴스도 순차 수집해 차단 가능성 감소
             for s in main_stocks + high_risk:
                 name = s.get("name", "")
                 theme = s.get("theme", "")
-                if name:
-                    stock_tasks.append(
-                        loop.run_in_executor(None, lambda n=name, t=theme: collect_news_for_stock(n, t, limit=5))
-                    )
-            stock_counts = await asyncio.gather(*stock_tasks) if stock_tasks else []
+                if not name:
+                    continue
+                c = await loop.run_in_executor(
+                    None, lambda n=name, t=theme: collect_news_for_stock(n, t, limit=5)
+                )
+                stock_counts.append(c)
+                await asyncio.sleep(0.25)
             logger.info("종목별 뉴스 수집 완료: %d건 → news_db", sum(c for c in stock_counts if isinstance(c, int)))
         except Exception as _e:
             logger.warning("종목별 뉴스 수집 실패 (계속 진행): %s", _e)
@@ -459,6 +466,57 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             stock_name = stock.get("name", "?")
             dispatch = dispatch or (lambda msg: _run_sync(send_message, msg))
 
+            def _compact_report(raw_report: str) -> str:
+                """
+                가독성 개선: 요약 우선 전송.
+                """
+                text = str(raw_report or "").strip()
+                if not text:
+                    return ""
+
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                if not lines:
+                    return text[:600]
+
+                verdict = re.sub(r"\s+", " ", lines[0])[:120]
+                points: list[str] = []
+                for ln in lines[1:]:
+                    if ln.startswith(("1.", "2.", "3.", "4.", "##", "---")):
+                        continue
+                    clean = ln.lstrip("-• ").strip()
+                    if not clean:
+                        continue
+                    clean = re.sub(r"\s+", " ", clean)
+                    points.append(clean[:90])
+                    if len(points) >= 3:
+                        break
+
+                body = "\n".join(f"• {p}" for p in points) if points else "• 핵심 근거 요약 생성 실패"
+                return f"{verdict}\n{body}"
+
+            def _compact_reject_reason(raw_reason: str) -> str:
+                """
+                보류 사유를 짧게 요약해 메시지 잘림 방지.
+                """
+                text = str(raw_reason or "").strip()
+                if not text:
+                    return "AI 보류 사유 요약 생성 실패"
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                if not lines:
+                    return text[:500]
+                head = re.sub(r"\s+", " ", lines[0])[:120]
+                points: list[str] = []
+                for ln in lines[1:]:
+                    clean = ln.lstrip("-• ").strip()
+                    if not clean:
+                        continue
+                    clean = re.sub(r"\s+", " ", clean)
+                    points.append(clean[:90])
+                    if len(points) >= 3:
+                        break
+                body = "\n".join(f"• {p}" for p in points) if points else "• 상세 사유 없음"
+                return f"{head}\n{body}"
+
             try:
                 # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
                 theme_name = stock.get("theme", "")
@@ -485,6 +543,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         f"⚠️ <b>{label_prefix} {stock_name}</b> — AI 분석 결과 없음 (API 오류 가능)"
                     )
                     return False
+                # analyze_swing이 실패 문자열(❌ ...)을 반환하는 경우, 성공 리포트로 처리하지 않는다.
+                if report.strip().startswith("❌"):
+                    await dispatch(f"{label_prefix}\n{report}")
+                    return False
 
                 # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크 (첫 300자 기준)
                 first_300 = report[:300]
@@ -493,9 +555,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 if is_rejected:
                     # 보류 이유를 정확하고 구체적으로 추출해서 전송
                     reason = _extract_reject_reason(report)
+                    compact_reason = _compact_reject_reason(reason)
                     await dispatch(
                         f"🚫 <b>{label_prefix} {stock_name}</b> — AI 판정 보류\n\n"
-                        f"<b>보류 근거:</b>\n{reason}"
+                        f"<b>보류 근거:</b>\n{compact_reason}"
                     )
                     return False
 
@@ -507,7 +570,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 if is_high_risk and stock.get("risk_warnings"):
                     warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
-                full = f"<b>{label_prefix}</b> {warning_tag}" + report
+                compact = _compact_report(report)
+                full = f"<b>{label_prefix}</b> {warning_tag}{compact}"
                 for chunk in _split_message(full):
                     await dispatch(chunk)
                 return True
@@ -702,27 +766,57 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
         return
 
     medium_kw = {"유상증자", "실적", "공시", "수주", "소송", "조사", "압수수색", "감사의견", "배임", "횡령", "신규계약", "정정"}
+    negative_kw = {"하향", "악재", "적자", "감소", "중단", "리콜", "제재", "불성실", "연체", "미수금", "환불", "취소", "급락"}
+    def _summarize_mentions(news_items: list[dict]) -> str:
+        if not news_items:
+            return ""
+        titles = [str(n.get("title", "")).strip() for n in news_items if n.get("title")]
+        if not titles:
+            return ""
+        top = titles[:2]
+        if len(top) == 1:
+            return f"요약: {top[0][:80]}"
+        return f"요약: {top[0][:46]} / {top[1][:46]}"
+
     lines = [f"🌃 <b>[20:00 장마감 재점검]</b> 15시 추천 {len(items)}종목", ""]
     issue_cnt = 0
-    for s in items:
+    neutral_cnt = 0
+    for idx, s in enumerate(items, 1):
+        if idx > 1:
+            lines.append("────────────────────")
         name = s.get("name", "")
         theme = s.get("theme", "")
         news_items = await _run_sync(_get_news_after_1530, name, theme)
         tagged = []
         for n in news_items[:8]:
             title = n.get("title", "")
-            if any(k in title for k in medium_kw):
+            body = n.get("body", "")
+            text = f"{title} {body}"
+            if any(k in text for k in medium_kw) or any(k in text for k in negative_kw):
                 tagged.append(title[:80])
         status = "이슈 없음"
         if tagged:
             issue_cnt += 1
             status = "이슈 감지"
+        elif news_items:
+            # 키워드 매칭은 없지만, 언급 증가 자체는 참고 신호로 분리 표기
+            status = "언급 증가(중립)"
+            neutral_cnt += 1
         lines.append(f"• <b>{name}</b>({s.get('stock_code','')}) — {status} / 15:30 이후 언급 {len(news_items)}건")
-        for t in tagged[:2]:
-            lines.append(f"   - {t}")
+        if tagged:
+            for t in tagged[:2]:
+                lines.append(f"   - {t}")
+        elif news_items:
+            for n in news_items[:2]:
+                lines.append(f"   - {(n.get('title','') or '')[:80]}")
+        mention_summary = _summarize_mentions(news_items)
+        if mention_summary:
+            lines.append(f"   - {mention_summary}")
 
     lines.append("")
-    lines.append(f"요약: 이슈 감지 {issue_cnt}종목 / 무이슈 {len(items)-issue_cnt}종목")
+    lines.append(
+        f"요약: 이슈 감지 {issue_cnt}종목 / 언급 증가(중립) {neutral_cnt}종목 / 무이슈 {len(items)-issue_cnt-neutral_cnt}종목"
+    )
     await _run_sync(send_message, "\n".join(lines))
 
 

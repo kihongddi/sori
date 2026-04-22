@@ -6,6 +6,7 @@
 
 import os
 import logging
+import time
 from datetime import date
 from openai import OpenAI
 from groq import Groq
@@ -36,6 +37,40 @@ GROQ_WARN_THRESHOLD = 70_000  # 70% 소진 시 경고
 
 _token_count = 0
 _token_date = date.today()
+_provider_health = {
+    "openai": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
+    "gemini": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
+    "groq": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
+    "cerebras": {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""},
+}
+
+
+def _now_str() -> str:
+    from datetime import datetime
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _short_err(e: Exception, max_len: int = 160) -> str:
+    msg = str(e).replace("\n", " ").strip()
+    return msg[:max_len] if len(msg) > max_len else msg
+
+
+def _mark_ok(provider: str):
+    row = _provider_health.get(provider)
+    if not row:
+        return
+    row["ok"] = True
+    row["last_error"] = ""
+    row["last_ok_at"] = _now_str()
+
+
+def _mark_fail(provider: str, e: Exception):
+    row = _provider_health.get(provider)
+    if not row:
+        return
+    row["ok"] = False
+    row["last_error"] = _short_err(e)
+    row["last_fail_at"] = _now_str()
 
 
 def _check_token_reset():
@@ -73,6 +108,7 @@ def get_token_usage() -> dict:
         "gemini_status": "활성 (Fallback)" if GEMINI_API_KEY else "미설정",
         "cerebras_status": "활성 (Fallback)" if _cerebras_client else "미설정",
         "groq_status": "활성 (Fallback)" if _groq_client else "미설정",
+        "health": _provider_health,
         "groq_used": _token_count,
         "groq_limit": GROQ_DAILY_LIMIT,
         "groq_remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
@@ -119,39 +155,64 @@ def _call_openai(system: str, user: str, max_tokens: int = 400) -> str:
 
 def _call_cerebras(system: str, user: str, max_tokens: int = 400) -> str:
     model = os.getenv("CEREBRAS_MODEL", "qwen-3-235b-a22b-instruct-2507")
-    resp = _cerebras_client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        max_tokens=max_tokens,
-        temperature=0.1,
-    )
-    msg = resp.choices[0].message
-    if msg.content:
-        logger.info("Cerebras fallback 성공")
-        return msg.content.strip()
+    last_err = None
+    for i in range(3):
+        try:
+            resp = _cerebras_client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                max_tokens=max_tokens,
+                temperature=0.1,
+            )
+            msg = resp.choices[0].message
+            if msg.content:
+                logger.info("Cerebras fallback 성공")
+                return msg.content.strip()
+            return ""
+        except Exception as e:
+            last_err = e
+            err = str(e).lower()
+            if ("429" in str(e) or "queue" in err or "traffic" in err) and i < 2:
+                time.sleep(1.0 * (i + 1))
+                continue
+            raise
+    if last_err:
+        raise last_err
     return ""
 
 
 def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
-    response = _groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user",   "content": user},
-        ],
-        max_tokens=max_tokens,
-        temperature=0.1,
-    )
-    # 실제 사용 토큰 추적 (fallback용)
-    usage = getattr(response, "usage", None)
-    if usage:
-        _add_tokens(usage.total_tokens)
-    else:
-        _add_tokens(max_tokens)  # 추정치
-    return response.choices[0].message.content.strip()
+    last_err = None
+    for i in range(3):
+        try:
+            response = _groq_client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user",   "content": user},
+                ],
+                max_tokens=max_tokens,
+                temperature=0.1,
+            )
+            usage = getattr(response, "usage", None)
+            if usage:
+                _add_tokens(usage.total_tokens)
+            else:
+                _add_tokens(max_tokens)
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            last_err = e
+            err = str(e).lower()
+            if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and i < 2:
+                time.sleep(0.8 * (i + 1))
+                continue
+            raise
+    if last_err:
+        raise last_err
+    return ""
 
 
 def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
@@ -172,7 +233,7 @@ def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
     return resp.text.strip()
 
 
-def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
+def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool = True) -> str:
     """
     Auto-Fallback 체인.
     1. OpenAI primary
@@ -187,8 +248,10 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
             result = _call_openai(system, user, max_tokens)
             if not result:
                 raise ValueError("OpenAI 반환값 비어있음")
+            _mark_ok("openai")
             return result
         except Exception as e:
+            _mark_fail("openai", e)
             logger.warning("OpenAI 오류 → Gemini fallback: %s", e)
     else:
         logger.info("OpenAI API 키 없음 → Gemini fallback")
@@ -199,9 +262,11 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
             out = _call_gemini(system, user, max_tokens)
             if out:
                 logger.info("Gemini fallback 성공")
+                _mark_ok("gemini")
                 return out
             logger.warning("Gemini fallback 빈응답")
         except Exception as e:
+            _mark_fail("gemini", e)
             logger.warning("Gemini fallback 실패 → Groq fallback: %s", e)
     else:
         logger.info("Gemini API 키 없음 → Groq fallback")
@@ -212,9 +277,11 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
             out = _call_groq(system, user, max_tokens)
             if out:
                 logger.info("Groq fallback 성공")
+                _mark_ok("groq")
                 return out
             logger.warning("Groq fallback 빈응답")
         except Exception as e:
+            _mark_fail("groq", e)
             err = str(e).lower()
             if "429" in str(e) or "rate" in err or "quota" in err or "402" in str(e):
                 logger.warning("Groq rate/quota limit → Cerebras fallback")
@@ -229,26 +296,29 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
         try:
             out = _call_cerebras(system, user, max_tokens)
             if out:
+                _mark_ok("cerebras")
                 return out
             logger.warning("Cerebras fallback 빈응답")
         except Exception as e:
+            _mark_fail("cerebras", e)
             logger.error("Cerebras fallback 실패: %s", e)
 
     # 4사 모두 실패
-    try:
-        from telegram_bot.sender import send_error_alert
-        send_error_alert(
-            "AI API 전체 실패 (OpenAI→Gemini→Groq→Cerebras)",
-            Exception("4개 AI 경로 모두 응답 실패 또는 반환값 없음"),
-        )
-    except Exception:
-        pass
+    if alert_on_fail:
+        try:
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(
+                "AI API 전체 실패 (OpenAI→Gemini→Groq→Cerebras)",
+                Exception("4개 AI 경로 모두 응답 실패 또는 반환값 없음"),
+            )
+        except Exception:
+            pass
     return None
 
 
-def call_ai(system: str, user: str, max_tokens: int = 1500) -> str:
+def call_ai(system: str, user: str, max_tokens: int = 1500, alert_on_fail: bool = True) -> str:
     """외부에서 AI 폭백 체인을 직접 호출할 때 사용 (analyzer.py 등)."""
-    return _call_ai(system, user, max_tokens)
+    return _call_ai(system, user, max_tokens, alert_on_fail=alert_on_fail)
 
 
 # ─────────────────────────────────────────
