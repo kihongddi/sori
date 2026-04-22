@@ -11,155 +11,124 @@
 #   3. 학습 보고서 → learning_reports 테이블에 누적
 #   4. 다음날 15:00 추천 시 → get_recent_learnings() → AI 프롬프트에 주입
 
-import sqlite3
 import json
 import logging
 from datetime import datetime, date, timedelta
-from pathlib import Path
-import threading
+
+from sqlalchemy import Column, Integer, Text, Float
+from sqlalchemy.orm import sessionmaker
+
+from news.news_db import Base, _get_engine
 
 logger = logging.getLogger("sori.stock.backtest")
 
-DB_PATH = Path(__file__).parent.parent / "data" / "backtest.db"
-_db_init_lock = threading.Lock()
-_db_initialized = False
+SessionLocal = sessionmaker(bind=_get_engine())
 
 
-def _init_db():
-    """테이블/인덱스/마이그레이션 초기화는 프로세스당 1회."""
-    global _db_initialized
-    if _db_initialized:
-        return
-    with _db_init_lock:
-        if _db_initialized:
-            return
-        DB_PATH.parent.mkdir(exist_ok=True)
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS recommendations (
-                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-                    rec_date       TEXT NOT NULL,
-                    stock_code     TEXT NOT NULL,
-                    stock_name     TEXT NOT NULL,
-                    theme          TEXT,
-                    bucket         TEXT,
-                    entry_price    REAL NOT NULL,
-                    target_pct_1   REAL DEFAULT 3.0,
-                    target_pct_2   REAL DEFAULT 5.0,
-                    stop_loss_pct  REAL DEFAULT -5.0,
-                    screen_score   REAL,
-                    catchup_gap    REAL,
-                    trading_value  INTEGER,
-                    rsi            REAL,
-                    volume_ratio   REAL,
-                    inv_foreign    INTEGER,
-                    inv_inst       INTEGER,
-                    inv_indiv      INTEGER,
-                    news_issues    TEXT,
-                    risk_warnings  TEXT,
-                    stock_diff     REAL,
-                    t1_open        REAL,
-                    t1_high        REAL,
-                    t1_low         REAL,
-                    t1_close       REAL,
-                    t1_return_pct  REAL,
-                    t1_max_pct     REAL,
-                    t1_hit_target1 INTEGER,
-                    t1_hit_target2 INTEGER,
-                    t1_hit_stop    INTEGER,
-                    evaluated      INTEGER DEFAULT 0,
-                    created_at     TEXT
-                )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS learning_reports (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    report_date TEXT NOT NULL UNIQUE,
-                    total       INTEGER,
-                    wins        INTEGER,
-                    losses      INTEGER,
-                    avg_return   REAL,
-                    win_rate     REAL,
-                    report_text TEXT NOT NULL,
-                    key_lessons TEXT,
-                    created_at  TEXT
-                )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_rec_date ON recommendations(rec_date DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_lr_date ON learning_reports(report_date DESC)")
-
-            # ── 마이그레이션: 기존 DB에 새 컬럼 추가 ──
-            existing = {row[1] for row in conn.execute("PRAGMA table_info(recommendations)").fetchall()}
-            new_cols = {
-                "rsi":            "REAL DEFAULT 0",
-                "volume_ratio":   "REAL DEFAULT 0",
-                "inv_foreign":    "INTEGER DEFAULT 0",
-                "inv_inst":       "INTEGER DEFAULT 0",
-                "inv_indiv":      "INTEGER DEFAULT 0",
-                "news_issues":    "TEXT DEFAULT '[]'",
-                "risk_warnings":  "TEXT DEFAULT '[]'",
-                "stock_diff":     "REAL DEFAULT 0",
-                "t1_low":         "REAL",
-                "t1_max_pct":     "REAL",
-            }
-            for col, typedef in new_cols.items():
-                if col not in existing:
-                    conn.execute(f"ALTER TABLE recommendations ADD COLUMN {col} {typedef}")
-            conn.commit()
-            _db_initialized = True
-        finally:
-            conn.close()
+def _ensure_tables():
+    """SQLAlchemy 메타데이터로 테이블을 생성/동기화한다."""
+    Base.metadata.create_all(_get_engine())
 
 
-def _get_conn() -> sqlite3.Connection:
-    _init_db()
-    return sqlite3.connect(DB_PATH)
+# ─────────────────────────────────────────
+# 모델
+# ─────────────────────────────────────────
 
+class Recommendation(Base):
+    __tablename__ = "recommendations"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True)
+    rec_date = Column(Text, nullable=False)
+    stock_code = Column(Text, nullable=False)
+    stock_name = Column(Text, nullable=False)
+    theme = Column(Text)
+    bucket = Column(Text)
+    entry_price = Column(Float, nullable=False)
+    target_pct_1 = Column(Float, default=3.0)
+    target_pct_2 = Column(Float, default=5.0)
+    stop_loss_pct = Column(Float, default=-5.0)
+    screen_score = Column(Float)
+    catchup_gap = Column(Float)
+    trading_value = Column(Integer)
+    rsi = Column(Float)
+    volume_ratio = Column(Float)
+    inv_foreign = Column(Integer)
+    inv_inst = Column(Integer)
+    inv_indiv = Column(Integer)
+    news_issues = Column(Text, default="[]")
+    risk_warnings = Column(Text, default="[]")
+    stock_diff = Column(Float)
+    t1_open = Column(Float)
+    t1_high = Column(Float)
+    t1_low = Column(Float)
+    t1_close = Column(Float)
+    t1_return_pct = Column(Float)
+    t1_max_pct = Column(Float)
+    t1_hit_target1 = Column(Integer)
+    t1_hit_target2 = Column(Integer)
+    t1_hit_stop = Column(Integer)
+    evaluated = Column(Integer, default=0)
+    created_at = Column(Text)
+
+
+class LearningReport(Base):
+    __tablename__ = "learning_reports"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True)
+    report_date = Column(Text, nullable=False, unique=True)
+    total = Column(Integer)
+    wins = Column(Integer)
+    losses = Column(Integer)
+    avg_return = Column(Float)
+    win_rate = Column(Float)
+    report_text = Column(Text, nullable=False)
+    key_lessons = Column(Text)
+    created_at = Column(Text)
+
+
+# ─────────────────────────────────────────
+# 공개 함수
+# ─────────────────────────────────────────
 
 def record_recommendation(stock: dict, rec_date: str = None):
     """
     추천 종목 기록. scheduler.py에서 추천 시 호출.
     stock: screener.py가 반환한 enriched dict — 스크리너 컨텍스트 전체 저장.
     """
-    conn = _get_conn()
+    _ensure_tables()
+    session = SessionLocal()
     try:
         if not rec_date:
             rec_date = date.today().isoformat()
-        conn.execute(
-            """INSERT INTO recommendations
-            (rec_date, stock_code, stock_name, theme, bucket,
-             entry_price, screen_score, catchup_gap, trading_value,
-             rsi, volume_ratio, inv_foreign, inv_inst, inv_indiv,
-             news_issues, risk_warnings, stock_diff,
-             created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                rec_date,
-                stock.get("stock_code", ""),
-                stock.get("name", ""),
-                stock.get("theme", ""),
-                stock.get("bucket", "main"),
-                stock.get("current_price") or stock.get("close_price", 0),
-                stock.get("screen_score", 0),
-                stock.get("catchup_gap", 0),
-                stock.get("trading_value", 0),
-                stock.get("rsi", 0),
-                stock.get("volume_ratio20", 0),
-                stock.get("inv_foreign", 0),
-                stock.get("inv_inst", 0),
-                stock.get("inv_indiv", 0),
-                json.dumps(stock.get("news_issues", []), ensure_ascii=False),
-                json.dumps(stock.get("risk_warnings", []), ensure_ascii=False),
-                stock.get("stock_diff", 0),
-                datetime.now().isoformat(),
-            )
+        rec = Recommendation(
+            rec_date=rec_date,
+            stock_code=stock.get("stock_code", ""),
+            stock_name=stock.get("name", ""),
+            theme=stock.get("theme", ""),
+            bucket=stock.get("bucket", "main"),
+            entry_price=stock.get("current_price") or stock.get("close_price", 0),
+            screen_score=stock.get("screen_score", 0),
+            catchup_gap=stock.get("catchup_gap", 0),
+            trading_value=stock.get("trading_value", 0),
+            rsi=stock.get("rsi", 0),
+            volume_ratio=stock.get("volume_ratio20", 0),
+            inv_foreign=stock.get("inv_foreign", 0),
+            inv_inst=stock.get("inv_inst", 0),
+            inv_indiv=stock.get("inv_indiv", 0),
+            news_issues=json.dumps(stock.get("news_issues", []), ensure_ascii=False),
+            risk_warnings=json.dumps(stock.get("risk_warnings", []), ensure_ascii=False),
+            stock_diff=stock.get("stock_diff", 0),
+            created_at=datetime.now().isoformat(),
         )
-        conn.commit()
+        session.add(rec)
+        session.commit()
     except Exception as e:
         logger.error("추천 기록 실패 (%s): %s", stock.get("stock_code"), e)
+        session.rollback()
     finally:
-        conn.close()
+        session.close()
 
 
 def evaluate_yesterday(days_back: int = 1) -> list[dict]:
@@ -168,86 +137,102 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     다음날 시가/고가/저가/종가를 가져와서 수익률 계산.
     스크리너 컨텍스트(RSI, 수급 등)도 함께 반환 → 학습 보고서용.
     """
-    conn = _get_conn()
+    _ensure_tables()
+    session = SessionLocal()
     try:
         target = (date.today() - timedelta(days=days_back)).isoformat()
-        rows = conn.execute(
-            """SELECT id, stock_code, stock_name, entry_price, bucket, theme,
-                      screen_score, catchup_gap, rsi, volume_ratio,
-                      inv_foreign, inv_inst, inv_indiv,
-                      news_issues, risk_warnings, stock_diff
-            FROM recommendations WHERE rec_date = ? AND evaluated = 0""",
-            (target,)
-        ).fetchall()
+        rows = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
+            .all()
+        )
 
         if not rows:
             return []
 
         from stock.data import get_ohlcv
+
         results = []
 
-        for row in rows:
-            (row_id, code, name, entry, bucket, theme,
-             score, gap, rsi, vr,
-             inv_f, inv_i, inv_d,
-             news_issues, risk_warn, stock_diff) = row
+        for rec in rows:
             try:
-                df = get_ohlcv(code, days=5)
+                df = get_ohlcv(rec.stock_code, days=5)
                 if df.empty or len(df) < 1:
                     continue
 
                 latest = df.iloc[-1]
-                t1_open  = float(latest["Open"])
-                t1_high  = float(latest["High"])
-                t1_low   = float(latest["Low"])
+                t1_open = float(latest["Open"])
+                t1_high = float(latest["High"])
+                t1_low = float(latest["Low"])
                 t1_close = float(latest["Close"])
 
+                entry = rec.entry_price
                 if entry <= 0:
                     continue
 
                 t1_return = round((t1_close - entry) / entry * 100, 2)
-                t1_max    = round((t1_high  - entry) / entry * 100, 2)
-                t1_min    = round((t1_low   - entry) / entry * 100, 2)
-                hit_t1    = 1 if t1_max >= 3.0 else 0
-                hit_t2    = 1 if t1_max >= 5.0 else 0
-                hit_stop  = 1 if t1_min <= -5.0 else 0
+                t1_max = round((t1_high - entry) / entry * 100, 2)
+                t1_min = round((t1_low - entry) / entry * 100, 2)
+                hit_t1 = 1 if t1_max >= 3.0 else 0
+                hit_t2 = 1 if t1_max >= 5.0 else 0
+                hit_stop = 1 if t1_min <= -5.0 else 0
 
-                conn.execute(
-                    """UPDATE recommendations SET
-                    t1_open=?, t1_high=?, t1_low=?, t1_close=?,
-                    t1_return_pct=?, t1_max_pct=?,
-                    t1_hit_target1=?, t1_hit_target2=?, t1_hit_stop=?, evaluated=1
-                    WHERE id=?""",
-                    (t1_open, t1_high, t1_low, t1_close,
-                     t1_return, t1_max, hit_t1, hit_t2, hit_stop, row_id)
+                rec.t1_open = t1_open
+                rec.t1_high = t1_high
+                rec.t1_low = t1_low
+                rec.t1_close = t1_close
+                rec.t1_return_pct = t1_return
+                rec.t1_max_pct = t1_max
+                rec.t1_hit_target1 = hit_t1
+                rec.t1_hit_target2 = hit_t2
+                rec.t1_hit_stop = hit_stop
+                rec.evaluated = 1
+
+                results.append(
+                    {
+                        "code": rec.stock_code,
+                        "name": rec.stock_name,
+                        "bucket": rec.bucket,
+                        "theme": rec.theme,
+                        "entry": entry,
+                        "t1_open": t1_open,
+                        "t1_high": t1_high,
+                        "t1_low": t1_low,
+                        "t1_close": t1_close,
+                        "return_pct": t1_return,
+                        "max_pct": t1_max,
+                        "min_pct": t1_min,
+                        "hit_target1": hit_t1,
+                        "hit_target2": hit_t2,
+                        "hit_stop": hit_stop,
+                        # 스크리너 컨텍스트 (학습용)
+                        "screen_score": rec.screen_score,
+                        "catchup_gap": rec.catchup_gap,
+                        "rsi": rec.rsi,
+                        "volume_ratio": rec.volume_ratio,
+                        "inv_foreign": rec.inv_foreign,
+                        "inv_inst": rec.inv_inst,
+                        "inv_indiv": rec.inv_indiv,
+                        "news_issues": json.loads(rec.news_issues)
+                        if rec.news_issues
+                        else [],
+                        "risk_warnings": rec.risk_warnings,
+                        "stock_diff": rec.stock_diff,
+                        "rec_date": target,
+                    }
                 )
 
-                results.append({
-                    "code": code, "name": name, "bucket": bucket, "theme": theme,
-                    "entry": entry, "t1_open": t1_open, "t1_high": t1_high,
-                    "t1_low": t1_low, "t1_close": t1_close,
-                    "return_pct": t1_return, "max_pct": t1_max, "min_pct": t1_min,
-                    "hit_target1": hit_t1, "hit_target2": hit_t2, "hit_stop": hit_stop,
-                    # 스크리너 컨텍스트 (학습용)
-                    "screen_score": score, "catchup_gap": gap,
-                    "rsi": rsi, "volume_ratio": vr,
-                    "inv_foreign": inv_f, "inv_inst": inv_i, "inv_indiv": inv_d,
-                    "news_issues": json.loads(news_issues) if news_issues else [],
-                    "risk_warnings": risk_warn, "stock_diff": stock_diff,
-                    "rec_date": target,
-                })
-
             except Exception as e:
-                logger.warning("T+1 평가 실패 (%s): %s", code, e)
+                logger.warning("T+1 평가 실패 (%s): %s", rec.stock_code, e)
 
-        conn.commit()
+        session.commit()
         return results
 
     except Exception as e:
         logger.error("백테스트 평가 실패: %s", e)
         return []
     finally:
-        conn.close()
+        session.close()
 
 
 def generate_learning_report(results: list[dict]) -> str | None:
@@ -267,8 +252,8 @@ def generate_learning_report(results: list[dict]) -> str | None:
     for r in results:
         icon = "O" if r["return_pct"] > 0 else "X"
         warnings = r.get("risk_warnings", "[]")
-        issues = r.get('news_issues', [])
-        issues_str = ', '.join(issues) if issues else '없음'
+        issues = r.get("news_issues", [])
+        issues_str = ", ".join(issues) if issues else "없음"
         stock_details.append(
             f"[{icon}] {r['name']} ({r['theme']}) [{r['bucket']}]\n"
             f"  진입가 {r['entry']:,.0f} -> T+1종가 {r['t1_close']:,.0f} ({r['return_pct']:+.2f}%)\n"
@@ -277,12 +262,12 @@ def generate_learning_report(results: list[dict]) -> str | None:
             f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
             f"  뉴스 이슈: {issues_str}\n"
-            f"  당일등락: {r.get('stock_diff',0):+.1f}% / 경고: {warnings}\n"
+            f"  당일등락: {r.get('stock_diff', 0):+.1f}% / 경고: {warnings}\n"
             f"  목표1(+3%) {'도달' if r['hit_target1'] else '미달'} / 손절(-5%) {'터치' if r['hit_stop'] else '안전'}"
         )
 
     total = len(results)
-    wins  = sum(1 for r in results if r["return_pct"] > 0)
+    wins = sum(1 for r in results if r["return_pct"] > 0)
     avg_ret = sum(r["return_pct"] for r in results) / total
 
     # 최근 학습 보고서 가져와서 AI에게 같이 줌 (연속 학습)
@@ -301,7 +286,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
 {prev_context}
 ## 분석 지침
 
-아래 항목을 반드시 포함해서 학습 보고서를 작성해라.
+아래 항목을 반드시 포함해서 학습 보고서를 작성핸라.
 
 1. **승패 원인 분석** — 각 종목이 왜 올랐거나 왜 빠졌는지. RSI/수급/뉴스/당일등락률 등 어떤 요인이 결정적이었는지.
 
@@ -343,28 +328,55 @@ def generate_learning_report(results: list[dict]) -> str | None:
                     capturing = False
 
     # DB 저장
-    conn = _get_conn()
+    _ensure_tables()
+    session = SessionLocal()
     try:
-        report_date = results[0].get("rec_date") if results else (date.today() - timedelta(days=1)).isoformat()
-        conn.execute(
-            """INSERT OR REPLACE INTO learning_reports
-            (report_date, total, wins, losses, avg_return, win_rate,
-             report_text, key_lessons, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                report_date, total, wins, total - wins,
-                round(avg_ret, 2), round(wins / total * 100, 1),
-                report, key_lessons,
-                datetime.now().isoformat(),
-            )
+        report_date = (
+            results[0].get("rec_date")
+            if results
+            else (date.today() - timedelta(days=1)).isoformat()
         )
-        conn.commit()
+        existing = (
+            session.query(LearningReport)
+            .filter_by(report_date=report_date)
+            .first()
+        )
+        if existing:
+            existing.total = total
+            existing.wins = wins
+            existing.losses = total - wins
+            existing.avg_return = round(avg_ret, 2)
+            existing.win_rate = round(wins / total * 100, 1)
+            existing.report_text = report
+            existing.key_lessons = key_lessons
+            existing.created_at = datetime.now().isoformat()
+        else:
+            lr = LearningReport(
+                report_date=report_date,
+                total=total,
+                wins=wins,
+                losses=total - wins,
+                avg_return=round(avg_ret, 2),
+                win_rate=round(wins / total * 100, 1),
+                report_text=report,
+                key_lessons=key_lessons,
+                created_at=datetime.now().isoformat(),
+            )
+            session.add(lr)
+        session.commit()
     except Exception as e:
         logger.error("학습 보고서 저장 실패: %s", e)
+        session.rollback()
     finally:
-        conn.close()
+        session.close()
 
-    logger.info("학습 보고서 생성 완료 (%s): %d건, 승률 %.0f%%", yesterday, total, wins/total*100)
+    yesterday = report_date
+    logger.info(
+        "학습 보고서 생성 완료 (%s): %d건, 승률 %.0f%%",
+        yesterday,
+        total,
+        wins / total * 100,
+    )
     return report
 
 
@@ -373,28 +385,28 @@ def get_recent_learnings(days: int = 7) -> str:
     최근 N일간 학습 보고서의 핵심 교훈 모음.
     스크리너/AI 프롬프트에 주입해서 과거 실수를 반복하지 않도록.
     """
-    conn = _get_conn()
+    _ensure_tables()
+    session = SessionLocal()
     try:
         since = (date.today() - timedelta(days=days)).isoformat()
-        rows = conn.execute(
-            """SELECT report_date, wins, losses, avg_return, win_rate, key_lessons
-            FROM learning_reports
-            WHERE report_date >= ?
-            ORDER BY report_date DESC
-            LIMIT 7""",
-            (since,)
-        ).fetchall()
+        rows = (
+            session.query(LearningReport)
+            .filter(LearningReport.report_date >= since)
+            .order_by(LearningReport.report_date.desc())
+            .limit(7)
+            .all()
+        )
 
         if not rows:
             return ""
 
         lines = []
-        for dt, wins, losses, avg_ret, wr, lessons in rows:
+        for lr in rows:
             lines.append(
-                f"[{dt}] {wins}승 {losses}패 (승률{wr:.0f}%, 평균{avg_ret:+.1f}%)"
+                f"[{lr.report_date}] {lr.wins}승 {lr.losses}패 (승률{lr.win_rate:.0f}%, 평균{lr.avg_return:+.1f}%)"
             )
-            if lessons:
-                for line in lessons.strip().split("\n"):
+            if lr.key_lessons:
+                for line in lr.key_lessons.strip().split("\n"):
                     if line.strip():
                         lines.append(f"  {line.strip()}")
         return "\n".join(lines)
@@ -403,32 +415,35 @@ def get_recent_learnings(days: int = 7) -> str:
         logger.error("학습 교훈 조회 실패: %s", e)
         return ""
     finally:
-        conn.close()
+        session.close()
 
 
 def get_report(days: int = 7) -> str:
     """최근 N일 성적표 생성."""
-    conn = _get_conn()
+    _ensure_tables()
+    session = SessionLocal()
     try:
         since = (date.today() - timedelta(days=days)).isoformat()
-        rows = conn.execute(
-            """SELECT stock_name, bucket, entry_price, t1_close, t1_return_pct,
-                      t1_hit_target1, t1_hit_stop, theme, rec_date
-            FROM recommendations
-            WHERE rec_date >= ? AND evaluated = 1
-            ORDER BY rec_date DESC""",
-            (since,)
-        ).fetchall()
+        rows = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date >= since, Recommendation.evaluated == 1)
+            .order_by(Recommendation.rec_date.desc())
+            .all()
+        )
 
         if not rows:
             return f"최근 {days}일 이내에 평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
 
         total = len(rows)
-        wins  = sum(1 for r in rows if r[4] and r[4] > 0)
+        wins = sum(1 for r in rows if r.t1_return_pct and r.t1_return_pct > 0)
         losses = total - wins
-        avg_return = sum(r[4] for r in rows if r[4]) / total if total else 0
-        hit_t1 = sum(1 for r in rows if r[5])
-        hit_stop = sum(1 for r in rows if r[6])
+        avg_return = (
+            sum(r.t1_return_pct for r in rows if r.t1_return_pct) / total
+            if total
+            else 0
+        )
+        hit_t1 = sum(1 for r in rows if r.t1_hit_target1)
+        hit_stop = sum(1 for r in rows if r.t1_hit_stop)
 
         lines = [
             f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
@@ -440,10 +455,13 @@ def get_report(days: int = 7) -> str:
             "<b>종목별 상세:</b>",
         ]
 
-        for name, bucket, entry, close, ret, t1, stop, theme, dt in rows:
+        for r in rows:
+            ret = r.t1_return_pct
             icon = "✅" if ret and ret > 0 else "❌"
-            tag  = f"[{bucket}]" if bucket else ""
-            lines.append(f"  {icon} {dt} {tag} {name} | {entry:,.0f}→{close:,.0f} ({ret:+.1f}%)")
+            tag = f"[{r.bucket}]" if r.bucket else ""
+            lines.append(
+                f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{r.t1_close:,.0f} ({ret:+.1f}%)"
+            )
 
         return "\n".join(lines)
 
@@ -451,19 +469,21 @@ def get_report(days: int = 7) -> str:
         logger.error("성적표 생성 실패: %s", e)
         return "성적표 생성 중 오류 발생"
     finally:
-        conn.close()
+        session.close()
 
 
 def get_recommendations_by_date(dt: date) -> list[dict]:
     """특정 날짜의 추천 종목 목록 조회."""
-    conn = sqlite3.connect(DB_PATH)
+    _ensure_tables()
+    session = SessionLocal()
     try:
-        rows = conn.execute(
-            "SELECT stock_name, theme FROM recommendations WHERE rec_date = ?",
-            (dt.isoformat(),)
-        ).fetchall()
-        return [{"name": r[0], "theme": r[1] or ""} for r in rows]
+        rows = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == dt.isoformat())
+            .all()
+        )
+        return [{"name": r.stock_name, "theme": r.theme or ""} for r in rows]
     except Exception:
         return []
     finally:
-        conn.close()
+        session.close()

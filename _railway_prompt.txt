@@ -1,0 +1,17 @@
+내 Railway 서비스(sori)는 한국 키움증권 REST API(openapi.kiwoom.com)를 호출해야 합니다.
+
+핵심 제약:
+- 키움 API는 호출자의 공인 IP를 화이트리스트에 등록해야만 사용 가능합니다.
+- Railway는 서버리스 플랫폼이라 고정 IP(Egress IP)가 없고, 배포할 때마다 아웃바운드 IP가 바뀝니다.
+- 이 때문에 키움 API에 IP를 등록하도, 다음 배포 때 IP가 바뀌면 API가 막힙니다.
+
+질문:
+1. Railway에서 고정 IP(Egress IP / Static IP)를 제공하는 기능이 있나요? (팀 플랜/엔터프라이즈 등 유료 플랜에서라도)
+2. 없다면, Railway 환경에서 외부 API의 IP 화이트리스트 제한을 우회할 수 있는 공식/비공식 방법이 있나요?
+3. Private Networking, VPC, NAT Gateway 등으로 해결할 수 있나요?
+4. Railway 플랫폼 내에서 해결할 수 있는 다른 대안이 있나요?
+
+별도의 프록시 서버(AWS, Oracle Cloud 등)를 두는 것은 마지막 대안으로 하고,
+Railway 플랫폼 자체의 기능이나 네트워킹 설정으로 해결할 수 있는 방법을 우선으로 알려주세요.
+
+참고: 현재 sori 서비스는 난ㅂ 네트워킹만 설정되어 있습니다.

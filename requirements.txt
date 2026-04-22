@@ -38,3 +38,10 @@ websocket-client==1.9.0
 # 데이터 분석 (Z-Score ATR 계산)
 pandas
 numpy
+
+# PostgreSQL (Railway 공용 DB)
+psycopg2-binary==2.9.10
+
+
+sqlalchemy==2.0.40
+

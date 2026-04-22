@@ -1,293 +1,313 @@
 # news/news_db.py
-# 뉴스 RAG 저장소 — SQLite FTS5 전문 검색
+# 뉴스 RAG 저장소 — SQLite / PostgreSQL 겸용
 #
-# FTS5: LIKE '%keyword%' 대비 10~100배 빠름 (인덱스 기반 토큰 매칭)
-# 뉴스 1만건 이상에서도 ms 단위 검색 가능
-#
-# 동작 방식:
-#   1. save_news() → news 테이블 + news_fts 가상 테이블 동시 저장
-#   2. search_news() → FTS5 MATCH 쿼리로 관련 뉴스 검색
-#   3. analyzer.py / scheduler.py에서 결과를 AI 프롬프트에 주입
+# SQLite: FTS5 전문 검색
+# PostgreSQL: ILIKE 검색 (Railway 공용 DB)
 
-import sqlite3
 import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
-import threading
+from typing import List
+
+from sqlalchemy import (
+    create_engine, Column, Integer, Text, String, DateTime,
+    text, inspect, event,
+)
+from sqlalchemy.orm import declarative_base, Session
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from config import DATABASE_URL
 
 logger = logging.getLogger("sori.news.news_db")
 
-DB_PATH = Path(__file__).parent.parent / "data" / "news.db"
-_db_init_lock = threading.Lock()
-_db_initialized = False
+Base = declarative_base()
 
+# ─────────────────────────────────────────
+# 모델
+# ─────────────────────────────────────────
+
+class News(Base):
+    __tablename__ = "news"
+    id = Column(Integer, primary_key=True)
+    title = Column(Text, nullable=False)
+    body = Column(Text)
+    source = Column(Text)
+    url = Column(Text, unique=True)
+    keywords = Column(Text)
+    collected_at = Column(DateTime, default=datetime.utcnow)
+
+# ─────────────────────────────────────────
+# 엔진 생성
+# ─────────────────────────────────────────
+
+_engine = None
+
+def _get_engine():
+    global _engine
+    if _engine is not None:
+        return _engine
+
+    if DATABASE_URL:
+        # PostgreSQL (Railway)
+        _engine = create_engine(DATABASE_URL, pool_pre_ping=True, echo=False)
+        logger.info("PostgreSQL 연결: %s...", DATABASE_URL[:30])
+    else:
+        # SQLite (로컬 fallback)
+        db_path = Path(__file__).parent.parent / "data" / "news.db"
+        db_path.parent.mkdir(exist_ok=True)
+        _engine = create_engine(f"sqlite:///{db_path}", echo=False)
+        logger.info("SQLite 연결: %s", db_path)
+
+    return _engine
+
+
+def _is_postgres() -> bool:
+    return DATABASE_URL is not None and DATABASE_URL.startswith("postgresql")
+
+
+# ─────────────────────────────────────────
+# 초기화
+# ─────────────────────────────────────────
 
 def _init_db():
-    """테이블/인덱스 초기화는 프로세스당 1회만 수행."""
-    global _db_initialized
-    if _db_initialized:
-        return
-    with _db_init_lock:
-        if _db_initialized:
-            return
-        DB_PATH.parent.mkdir(exist_ok=True)
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS news (
-                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title        TEXT NOT NULL,
-                    body         TEXT,
-                    source       TEXT,
-                    url          TEXT UNIQUE,
-                    keywords     TEXT,
-                    collected_at TEXT
-                )
-            """)
-            conn.execute("""
+    """테이블 생성 (프로세스당 1회)."""
+    engine = _get_engine()
+    Base.metadata.create_all(engine)
+
+    # SQLite 전용: FTS5 가상 테이블
+    if not _is_postgres():
+        with engine.connect() as conn:
+            conn.execute(text("""
                 CREATE VIRTUAL TABLE IF NOT EXISTS news_fts USING fts5(
                     title, body, keywords,
                     content='news',
                     content_rowid='id',
                     tokenize='unicode61'
                 )
-            """)
-            conn.execute("""
+            """))
+            conn.execute(text("""
                 CREATE INDEX IF NOT EXISTS idx_news_collected_at
                 ON news(collected_at DESC)
-            """)
+            """))
             conn.commit()
-            _db_initialized = True
-        finally:
-            conn.close()
+
+    # PostgreSQL 전용: collected_at 인덱스
+    if _is_postgres():
+        with engine.connect() as conn:
+            conn.execute(text("""
+                CREATE INDEX IF NOT EXISTS idx_news_collected_at
+                ON news(collected_at DESC)
+            """))
+            conn.commit()
 
 
-def _get_conn() -> sqlite3.Connection:
-    _init_db()
-    return sqlite3.connect(DB_PATH, timeout=10.0)
-
+# ─────────────────────────────────────────
+# 공개 함수
+# ─────────────────────────────────────────
 
 def save_news(title: str, body: str = "", source: str = "", url: str = "", keywords: list[str] = None) -> int:
-    """
-    뉴스 저장. 중복 URL은 무시.
-    news 테이블 + news_fts 동시 업데이트.
-    database is locked 발생 시 최대 3회 재시도.
-    """
+    """뉴스 저장. 중복 URL은 무시."""
+    _init_db()
+    engine = _get_engine()
     kw_str = json.dumps(keywords or [], ensure_ascii=False)
-    for attempt in range(3):
-        conn = _get_conn()
+    now = datetime.utcnow()
+
+    with Session(engine) as session:
         try:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO news (title, body, source, url, keywords, collected_at) VALUES (?,?,?,?,?,?)",
-                (title, body, source, url, kw_str, datetime.now().isoformat())
-            )
-            if cur.lastrowid and cur.lastrowid > 0:
-                # FTS5 인덱스에도 추가
-                conn.execute(
-                    "INSERT INTO news_fts (rowid, title, body, keywords) VALUES (?,?,?,?)",
-                    (cur.lastrowid, title, body, kw_str)
+            if _is_postgres():
+                # PostgreSQL: ON CONFLICT DO NOTHING + RETURNING id
+                result = session.execute(
+                    text("""
+                        INSERT INTO news (title, body, source, url, keywords, collected_at)
+                        VALUES (:title, :body, :source, :url, :keywords, :collected_at)
+                        ON CONFLICT (url) DO NOTHING
+                        RETURNING id
+                    """),
+                    {
+                        "title": title, "body": body, "source": source,
+                        "url": url, "keywords": kw_str, "collected_at": now,
+                    },
                 )
-            conn.commit()
-            return cur.lastrowid
-        except sqlite3.OperationalError as e:
-            if "locked" in str(e).lower() and attempt < 2:
-                logger.warning("news_db locked (attempt %d), retrying...", attempt + 1)
-                import time
-                time.sleep(0.2)
-                continue
-            logger.error("뉴스 저장 실패: %s", e)
-            return -1
+                row = result.fetchone()
+                session.commit()
+                return row[0] if row else -1
+            else:
+                # SQLite: INSERT OR IGNORE
+                result = session.execute(
+                    text("""
+                        INSERT OR IGNORE INTO news (title, body, source, url, keywords, collected_at)
+                        VALUES (:title, :body, :source, :url, :keywords, :collected_at)
+                    """),
+                    {
+                        "title": title, "body": body, "source": source,
+                        "url": url, "keywords": kw_str, "collected_at": now.isoformat(),
+                    },
+                )
+                last_id = result.lastrowid
+                if last_id and last_id > 0:
+                    # FTS5 인덱스에도 추가
+                    session.execute(
+                        text("INSERT INTO news_fts (rowid, title, body, keywords) VALUES (:rowid, :title, :body, :keywords)"),
+                        {"rowid": last_id, "title": title, "body": body, "keywords": kw_str},
+                    )
+                session.commit()
+                return last_id or -1
         except Exception as e:
             logger.error("뉴스 저장 실패: %s", e)
             try:
                 import traceback
                 from telegram_bot.sender import send_error_alert
-                send_error_alert("news_db.save_news 최종 실패", e, traceback.format_exc())
+                send_error_alert("news_db.save_news 실패", e, traceback.format_exc())
             except Exception:
                 pass
             return -1
-        finally:
-            conn.close()
 
 
 def search_news(query: str, limit: int = 5) -> list[str]:
-    """
-    FTS5 전문 검색. LIKE 대비 10~100배 빠름.
-    종목명/테마명으로 관련 뉴스 제목+본문 스니펫 반환.
-    """
+    """뉴스 검색. PostgreSQL: ILIKE, SQLite: FTS5."""
     if not query or not query.strip():
         return []
-    conn = _get_conn()
-    try:
-        # FTS5 MATCH 쿼리 — 단어 단위 OR 검색 (phrase보다 커버리지 높음)
-        words = [w.replace('"', '""') for w in query.strip().split() if w]
-        if not words:
-            return []
-        fts_match = " OR ".join(words)
-        rows = conn.execute(
-            """
-            SELECT n.title, n.body, n.collected_at
-            FROM news_fts f
-            JOIN news n ON f.rowid = n.id
-            WHERE news_fts MATCH ?
-            ORDER BY n.collected_at DESC
-            LIMIT ?
-            """,
-            (fts_match, limit)
-        ).fetchall()
+    _init_db()
+    engine = _get_engine()
 
-        # FTS5 결과 없으면 기존 LIKE 폴백 (기존 데이터 호환)
-        if not rows:
-            rows = conn.execute(
-                """
-                SELECT title, body, collected_at
-                FROM news
-                WHERE title LIKE ? OR body LIKE ? OR keywords LIKE ?
-                ORDER BY collected_at DESC
-                LIMIT ?
-                """,
-                (f"%{query}%", f"%{query}%", f"%{query}%", limit)
-            ).fetchall()
-
-        results = []
-        for title, body, ts in rows:
-            snippet = body[:100] if body else ""
-            results.append(f"[{ts[:10]}] {title} — {snippet}")
-        return results
-    except Exception as e:
-        logger.error("뉴스 검색 실패: %s", e)
+    with Session(engine) as session:
         try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert("news_db.search_news 실패", e, traceback.format_exc())
-        except Exception:
-            pass
-        return []
-    finally:
-        conn.close()
+            if _is_postgres():
+                # PostgreSQL: ILIKE + OR
+                words = query.strip().split()
+                conditions = []
+                params = {"limit": limit}
+                for i, word in enumerate(words):
+                    key = f"w{i}"
+                    params[key] = f"%{word}%"
+                    conditions.append(
+                        f"(title ILIKE :{key} OR body ILIKE :{key} OR keywords ILIKE :{key})"
+                    )
+                where_clause = " AND ".join(conditions)
+                sql = text(f"""
+                    SELECT title, body, collected_at::text
+                    FROM news
+                    WHERE {where_clause}
+                    ORDER BY collected_at DESC
+                    LIMIT :limit
+                """)
+                rows = session.execute(sql, params).fetchall()
+            else:
+                # SQLite: FTS5 MATCH
+                # 특수문자 제거 (/, -, . 등 FTS5 문법 오류 방지)
+                clean = re.sub(r"[^\w\s가-힣]", "", query.strip())
+                words = [w.replace('"', '""') for w in clean.split() if w]
+                if not words:
+                    return []
+                fts_match = " OR ".join(words)
+                rows = session.execute(
+                    text("""
+                        SELECT n.title, n.body, n.collected_at
+                        FROM news_fts f
+                        JOIN news n ON f.rowid = n.id
+                        WHERE news_fts MATCH :match
+                        ORDER BY n.collected_at DESC
+                        LIMIT :limit
+                    """),
+                    {"match": fts_match, "limit": limit},
+                ).fetchall()
+
+                # FTS5 결과 없으면 LIKE 폰백
+                if not rows:
+                    like_q = f"%{query}%"
+                    rows = session.execute(
+                        text("""
+                            SELECT title, body, collected_at
+                            FROM news
+                            WHERE title LIKE :q OR body LIKE :q OR keywords LIKE :q
+                            ORDER BY collected_at DESC
+                            LIMIT :limit
+                        """),
+                        {"q": like_q, "limit": limit},
+                    ).fetchall()
+
+            results = []
+            for title, body, ts in rows:
+                snippet = body[:100] if body else ""
+                results.append(f"[{str(ts)[:10]}] {title} — {snippet}")
+            return results
+        except Exception as e:
+            logger.error("뉴스 검색 실패: %s", e)
+            return []
 
 
 def get_recent_news(limit: int = 20) -> list[dict]:
-    """최근 뉴스 목록 반환 (스케줄러/브리핑용)."""
-    conn = _get_conn()
-    try:
-        rows = conn.execute(
-            "SELECT title, source, url, collected_at FROM news ORDER BY collected_at DESC LIMIT ?",
-            (limit,)
+    """최근 뉴스 목록."""
+    _init_db()
+    engine = _get_engine()
+    with Session(engine) as session:
+        rows = session.execute(
+            text("SELECT title, source, url, collected_at::text FROM news ORDER BY collected_at DESC LIMIT :limit"),
+            {"limit": limit},
         ).fetchall()
         return [{"title": r[0], "source": r[1], "url": r[2], "at": r[3]} for r in rows]
-    except Exception as e:
-        logger.error("최근 뉴스 조회 실패: %s", e)
-        try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert("news_db.get_latest_news 실패", e, traceback.format_exc())
-        except Exception:
-            pass
-        return []
-    finally:
-        conn.close()
 
 
 def get_today_news(limit: int = 100) -> list[dict]:
-    """오늘 수집된 뉴스 전체 (오후 3시 추천용)."""
-    conn = _get_conn()
-    try:
-        today = datetime.now().strftime("%Y-%m-%d")
-        rows = conn.execute(
-            "SELECT title, body, source, keywords, collected_at FROM news WHERE collected_at >= ? ORDER BY collected_at DESC LIMIT ?",
-            (today, limit)
+    """오늘 수집된 뉴스."""
+    _init_db()
+    engine = _get_engine()
+    today = datetime.now().strftime("%Y-%m-%d")
+    with Session(engine) as session:
+        rows = session.execute(
+            text("""
+                SELECT title, body, source, keywords, collected_at::text
+                FROM news WHERE collected_at >= :today
+                ORDER BY collected_at DESC LIMIT :limit
+            """),
+            {"today": today, "limit": limit},
         ).fetchall()
         return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
-    except Exception as e:
-        logger.error("오늘 뉴스 조회 실패: %s", e)
-        try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert("news_db.get_today_news 실패", e, traceback.format_exc())
-        except Exception:
-            pass
-        return []
-    finally:
-        conn.close()
 
 
 def get_news_since(days_back: int = 1, limit: int = 200, since_hour: int = 0) -> list[dict]:
-    """
-    N일 전부터 현재까지 수집된 뉴스.
-    since_hour: 시작 시각 (0=00:00, 15=15:00 등). 기본 0.
-    """
-    conn = _get_conn()
-    try:
-        base = datetime.now() - timedelta(days=days_back)
-        since = base.replace(hour=since_hour, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
-        rows = conn.execute(
-            "SELECT title, body, source, keywords, collected_at FROM news WHERE collected_at >= ? ORDER BY collected_at DESC LIMIT ?",
-            (since, limit)
+    """N일 전부터 현재까지 수집된 뉴스."""
+    _init_db()
+    engine = _get_engine()
+    base = datetime.now() - timedelta(days=days_back)
+    since = base.replace(hour=since_hour, minute=0, second=0, microsecond=0)
+    with Session(engine) as session:
+        rows = session.execute(
+            text("""
+                SELECT title, body, source, keywords, collected_at::text
+                FROM news WHERE collected_at >= :since
+                ORDER BY collected_at DESC LIMIT :limit
+            """),
+            {"since": since, "limit": limit},
         ).fetchall()
         return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
-    except Exception as e:
-        logger.error("뉴스 조회 실패 (since %d days, hour %d): %s", days_back, since_hour, e)
-        try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert("news_db.get_news_since 실패", e, traceback.format_exc())
-        except Exception:
-            pass
-        return []
-    finally:
-        conn.close()
-
-
-def get_news_today(limit: int = 200) -> list[dict]:
-    """오늘 00:00부터 현재까지 수집된 뉴스."""
-    conn = _get_conn()
-    try:
-        today = datetime.now().strftime("%Y-%m-%d")
-        rows = conn.execute(
-            "SELECT title, body, source, keywords, collected_at FROM news WHERE collected_at >= ? ORDER BY collected_at DESC LIMIT ?",
-            (today, limit)
-        ).fetchall()
-        return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
-    except Exception as e:
-        logger.error("뉴스 조회 실패 (today): %s", e)
-        return []
-    finally:
-        conn.close()
 
 
 def get_news_count() -> int:
-    """전체 뉴스 수 (모니터링용)."""
-    conn = _get_conn()
-    try:
-        return conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-    except Exception:
-        return 0
-    finally:
-        conn.close()
+    """전체 뉴스 수."""
+    _init_db()
+    engine = _get_engine()
+    with Session(engine) as session:
+        result = session.execute(text("SELECT COUNT(*) FROM news")).scalar()
+        return result or 0
 
 
-def rebuild_fts():
-    """기존 news 데이터로 FTS5 인덱스 재구축 (마이그레이션용, 1회 실행)."""
-    conn = _get_conn()
-    try:
-        conn.execute("DELETE FROM news_fts")
-        conn.execute("INSERT INTO news_fts (rowid, title, body, keywords) SELECT id, title, body, keywords FROM news")
-        conn.commit()
-        count = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+def rebuild_fts() -> int:
+    """FTS5 재구축 (SQLite only). PostgreSQL에서는 no-op."""
+    if _is_postgres():
+        logger.info("PostgreSQL에서는 FTS5 재구축이 필요 없습니다.")
+        return get_news_count()
+
+    _init_db()
+    engine = _get_engine()
+    with Session(engine) as session:
+        session.execute(text("DELETE FROM news_fts"))
+        session.execute(text("""
+            INSERT INTO news_fts (rowid, title, body, keywords)
+            SELECT id, title, body, keywords FROM news
+        """))
+        session.commit()
+        count = session.execute(text("SELECT COUNT(*) FROM news")).scalar()
         logger.info("FTS5 재구축 완료: %d건", count)
-        return count
-    except Exception as e:
-        logger.error("FTS5 재구축 실패: %s", e)
-        try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert("news_db.rebuild_fts 실패", e, traceback.format_exc())
-        except Exception:
-            pass
-        return -1
-    finally:
-        conn.close()
+        return count or -1

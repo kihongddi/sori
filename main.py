@@ -6,11 +6,12 @@
 #   py main.py         → 봇 정상 실행
 #   py main.py --test  → 뉴스 수집 테스트만 실행 (봇 안 켜짐)
 
+import os
 import sys
 import logging
 import threading
 from logging.handlers import RotatingFileHandler
-from config import check_config
+from config import check_config, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_ALERT_BOT_TOKEN, IS_RAILWAY
 from telegram_bot.bot import run_bot
 from telegram_bot.sender import send_message
 
@@ -71,8 +72,16 @@ def main():
     _configure_console_encoding()
     _setup_logging()
 
+    # 환경별 토큰 선택
+    if IS_RAILWAY:
+        active_token = TELEGRAM_NEWS_BOT_TOKEN
+        bot_label = "뉴스봇"
+    else:
+        active_token = TELEGRAM_ALERT_BOT_TOKEN
+        bot_label = "알림봇"
+
     _safe_print("=" * 40)
-    _safe_print("  소리(SORI) - 주식 자동매매 알림봇")
+    _safe_print(f"  소리(SORI) - 주식 자동매매 {bot_label}")
     _safe_print("=" * 40)
 
     # ── 1. 설정값 확인 ──────────────────────
@@ -91,7 +100,7 @@ def main():
 
     # ── 2. 시작 알림 전송 ───────────────────
     try:
-        send_message("🟢")
+        send_message(f"🟢 {bot_label} 시작")
     except Exception as e:
         _safe_print(f"⚠️ 시작 알림 전송 실패: {e}")
 
@@ -102,9 +111,9 @@ def main():
 
     # ── 4. 봇 실행 ──────────────────────────
     try:
-        run_bot()
+        run_bot(token=active_token)
     finally:
-        send_message("🔴")
+        send_message(f"🔴 {bot_label} 종료")
 
 
 def run_news_test():

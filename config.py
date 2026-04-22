@@ -12,6 +12,13 @@ load_dotenv()
 # 텔레그램 봇 토큰 (BotFather에서 받은 것)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
+# Railway / 로컬 환경별 봇 토큰 (없으면 기존 토큰 fallback)
+TELEGRAM_NEWS_BOT_TOKEN = os.getenv("TELEGRAM_NEWS_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
+TELEGRAM_ALERT_BOT_TOKEN = os.getenv("TELEGRAM_ALERT_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
+
+# Railway 환경 감지
+IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+
 # 내 텔레그램 채팅 ID (메시지를 받을 곳)
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -46,6 +53,9 @@ TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 # 키움증권 REST API (openapi.kiwoom.com에서 발급)
 KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")
 KIWOOM_SECRET_KEY = os.getenv("KIWOOM_SECRET_KEY")
+
+# PostgreSQL (Railway 제공, 없으면 SQLite fallback)
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 
 def _safe_print(text: str):

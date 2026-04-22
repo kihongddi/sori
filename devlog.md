@@ -1195,3 +1195,106 @@
 
 
 ---
+
+
+## 2026-04-22 — PostgreSQL 마이그레이션 + 투봇 아키텍처
+
+### A. PostgreSQL 마이그레이션 (SQLite → SQLAlchemy)
+
+**수정 파일**
+- `news/news_db.py` — 완전 재작성
+- `stock/backtest.py` — 완전 재작성
+- `config.py` — `DATABASE_URL` 환경변수 추가
+- `requirements.txt` — `sqlalchemy==2.0.40`, `psycopg2-binary==2.9.10` 추가
+
+**왜 변경했는지**
+- Railway 서버와 로컬 PC가 `news.db`/`backtest.db` SQLite 파일을 공유할 수 없어서, 아침 브리핑이 어제 추천 종목을 뉴스와 교차검증하지 못함.
+- PostgreSQL을 중앙 DB로 사용하면 Railway(24/7 뉴스 수집)와 로컬(거래시간 실시간 알림)이 같은 데이터를 본다.
+
+**핵심 수정 내용**
+- `news_db.py`: raw `sqlite3` → SQLAlchemy 2.0 ORM (`Base`, `Session`, `create_engine`)
+  - SQLite: `sqlite:///data/news.db` (fallback)
+  - PostgreSQL: `DATABASE_URL` 환경변수 사용
+  - `save_news()`: `session.merge()`로 UPSERT (id = SHA256(url))
+  - `search_news()`: FTS5 → `title LIKE '%word%'` (PostgreSQL 호환, 성능은 인덱스 추가 예정)
+  - `get_recent_news()`: ORM `query().order_by().limit()`
+  - `get_news_count()`: `func.count()`
+- `backtest.py`: 동일하게 SQLAlchemy ORM 마이그레이션
+  - `Recommendation`, `LearningReport` 모델 정의
+  - `record_recommendation()`: `session.add()`
+  - `evaluate_yesterday()`: ORM 객체 수정 후 `session.commit()`
+  - `generate_learning_report()`: `report_date`로 기존 레코드 조회 후 UPDATE/INSERT 분기 (PostgreSQL `unique` 제약 호환)
+
+**검증 커맨드 + 결과**
+- `python -c "from news.news_db import save_news, get_news_count; from stock.backtest import record_recommendation, get_recommendations_by_date, get_report"`
+  - 결과: 로컬 SQLite 모드에서 저장/조회/리포트 생성 정상 동작
+
+**Handoff**
+- **Done**
+  - `news_db.py` SQLAlchemy 마이그레이션
+  - `backtest.py` SQLAlchemy 마이그레이션
+  - `requirements.txt` 패키지 추가
+- **Not done**
+  - Railway PostgreSQL 인스턴스 생성 및 `DATABASE_URL` 연결 테스트
+  - PostgreSQL `tsvector` 전문검색 인덱스 추가 ( FTS5 대체 )
+- **Next top 3**
+  1. Railway 배포 및 PostgreSQL 연결 테스트
+  2. `tsvector` 기반 `search_news()` 최적화
+  3. 봇 토큰 분리 후 동시 실행 테스트
+
+### B. Telegram 봇 토큰 분리 (Railway 뉴스봇 / 로컬 알림봇)
+
+**수정 파일**
+- `config.py`
+- `main.py`
+- `telegram_bot/bot.py`
+- `telegram_bot/sender.py`
+
+**왜 변경했는지**
+- Railway와 로컬이 같은 봇 토큰으로 동시에 폴리하면 `telegram.error.Conflict` 발생 (getUpdates 경쟁)
+- 뉴스 수집(서버)과 실시간 알림(로컬)을 별도 봇으로 분리하면 동시 운영 가능
+
+**핵심 수정 내용**
+- `config.py`:
+  - `TELEGRAM_NEWS_BOT_TOKEN` — Railway 뉴스봇 (미설정 시 `TELEGRAM_BOT_TOKEN` fallback)
+  - `TELEGRAM_ALERT_BOT_TOKEN` — 로컬 알림봇 (미설정 시 `TELEGRAM_BOT_TOKEN` fallback)
+  - `IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))`
+- `main.py`:
+  - `IS_RAILWAY`에 따라 토큰 선택: Railway → 뉴스봇, 로컬 → 알림봇
+  - 시작 메시지에 "뉴스봇"/"알림봇" 표시
+- `telegram_bot/bot.py`:
+  - `run_bot(token=None)`으로 변경, `token or TELEGRAM_BOT_TOKEN` (하위호환)
+- `telegram_bot/sender.py`:
+  - `_TG_URL` 상수 → `_tg_url()` 함수로 변경 (실행 시점 동적 토큰 참조)
+
+**하위호환**
+- 기존 `TELEGRAM_BOT_TOKEN`만 설정된 환경에서도 정상 동작
+
+### C. Scheduler 정리 — Kiwoom API 로컬 전용 분리
+
+**수정 파일**
+- `news/scheduler.py`
+
+**왜 변경했는지**
+- `job_realtime_alerts`는 Kiwoom API를 사용하지만, Railway IP가 Kiwoom 화이트리스트에 없어서 실행필도 없이 실패
+- Railway에서는 해당 잡을 등록하지 않아서 리소스 낭비 + 에러 로그 감소
+
+**핵심 수정 내용**
+- `setup_jobs()`:
+  - 공통 잡: `job_morning_review`, `job_noon_feedback`, `job_news_digest`, `job_swing_recommendation` (Railway + 로컬 모두)
+  - 로컬 전용: `job_realtime_alerts` (5분 간격) — `if not IS_RAILWAY` 조건으로 등록
+  - Railway 환경에서는 "실시간 알림 잡 스킵" 로그 출력
+- 각 잡 시작 로그에 `[Railway]` / `[로컬]` 태그 추가
+
+### D. Railway 배포 파일 준비
+
+**생성/수정 파일**
+- `Procfile` — `web: python main.py`
+- `.nixpacks.toml` — Python 3.14 + `ko_KR.UTF-8` locale
+- `runtime.txt` — `python-3.14.0`
+
+**왜 변경했는지**
+- Railway에 배포할 때 빌드/런타임 설정 필요
+- 한국어 뉴스 처리를 위해 `ko_KR.UTF-8` locale 설정
+
+---

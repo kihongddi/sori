@@ -341,7 +341,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 봇 실행 함수
 # ─────────────────────────────────────────
 
-def run_bot():
+def run_bot(token=None):
     """
     텔레그램 봇을 시작하는 함수예요.
     main.py에서 이 함수를 호출해서 봇을 켭니다.
@@ -353,7 +353,7 @@ def run_bot():
         asyncio.set_event_loop(asyncio.new_event_loop())
 
         # 봇 애플리케이션 만들기
-        app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+        app = Application.builder().token(token or TELEGRAM_BOT_TOKEN).build()
 
         # 명령어 핸들러 등록
         app.add_handler(CommandHandler("help", help_command))

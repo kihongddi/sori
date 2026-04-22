@@ -36,7 +36,8 @@ def _split_message(text: str) -> list[str]:
     return chunks
 
 
-_TG_URL = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+def _tg_url():
+    return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 
 def send_error_alert(context: str, error: Exception, tb_str: str = ""):
@@ -66,7 +67,7 @@ def send_message(text: str):
         for attempt in range(3):
             try:
                 resp = requests.post(
-                    f"{_TG_URL}/sendMessage",
+                    f"{_tg_url()}/sendMessage",
                     json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"},
                     timeout=10,
                 )
@@ -136,7 +137,7 @@ async def close_session():
 
 async def _tg_post(endpoint: str, **kwargs):
     """텔레그램 API POST — 세션 재사용 + rate limit 자동 재시도"""
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{endpoint}"
+    url = f"{_tg_url()}/{endpoint}"
     session = await _get_session()
     for attempt in range(3):
         try:

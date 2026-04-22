@@ -11,7 +11,8 @@
 
 import asyncio
 import logging
-from datetime import time, datetime
+import os
+from datetime import time, datetime, timedelta
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message
@@ -21,6 +22,8 @@ logger = logging.getLogger("sori.scheduler")
 
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
+
+IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
 
 
 def _run_sync(func, *args):
@@ -36,7 +39,12 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     raw 뉴스 전송 없음 — 요약본만.
     ※ 백테스트/피드백은 12:00 job으로 분리됨.
     """
+    env_name = "Railway" if IS_RAILWAY else "로컬"
+    logger.info("[%s] job_morning_review 시작", env_name)
     try:
+        env_label = "Railway 서버" if IS_RAILWAY else "로컬"
+        await _run_sync(send_message, f"🌅 아침 브리핑 ({env_label})")
+
         from news.news_db import get_news_since
 
         now = datetime.now(tz=_KST)
@@ -101,6 +109,8 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
     어제 15:00에 추천한 종목이 오늘 장에서 어떻게 됐는지 분석.
     ※ 월요일은 금요일 추천 기준 (주말 이틀 건너뜀)
     """
+    env_name = "Railway" if IS_RAILWAY else "로컬"
+    logger.info("[%s] job_noon_feedback 시작", env_name)
     try:
         from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
 
@@ -178,6 +188,8 @@ async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
     매일 14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음).
     15:00 스크리너의 뉴스 감성 분석(호재/악재)에 활용됨.
     """
+    env_name = "Railway" if IS_RAILWAY else "로컬"
+    logger.info("[%s] job_news_digest 시작", env_name)
     try:
         from news.digest import build_daily_digest
         await _run_sync(build_daily_digest)
@@ -200,6 +212,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
       5. AI 분석 → 종목별 단기 매매 리포트
       6. 텔레그램 전송
     """
+    env_name = "Railway" if IS_RAILWAY else "로컬"
+    logger.info("[%s] job_swing_recommendation 시작", env_name)
     loop = asyncio.get_event_loop()
 
     await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
@@ -460,6 +474,8 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
     2) 공포지수 >= 75 (공매도 세력 급증)
     3) 쇼트 스퀴즈 후보 등장
     """
+    env_name = "Railway" if IS_RAILWAY else "로컬"
+    logger.info("[%s] job_realtime_alerts 시작", env_name)
     now = datetime.now(tz=_KST)
     if now.weekday() not in _WEEKDAYS:
         return
@@ -524,16 +540,27 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
 
 def setup_jobs(application):
     job_queue = application.job_queue
+    env_label = "Railway" if IS_RAILWAY else "로컬"
 
+    # 공통 잡 (Railway + 로컬)
     job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
 
-    print("✅ 자동 스케줄 등록 완료! (평일만 실행)")
+    # 로컬 전용 잡 (Kiwoom API 의존 — Railway IP 화이트리스트 불가)
+    if not IS_RAILWAY:
+        job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
+        logger.info("실시간 알림 잡 등록 완료 (로컬 전용)")
+    else:
+        logger.info("실시간 알림 잡 스킵 (Railway — Kiwoom API 불가)")
+
+    print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 평일만 실행)")
     print("   - 07:00 아침 뉴스 요약 (밤새 채널 뉴스 AI 요약 전송)")
     print("   -        ※ 월요일은 금~일 주말 뉴스 포함")
     print("   - 12:00 정오 피드백 (어제 추천 T+1 백테스트 + 학습 보고서)")
     print("   -        ※ 월요일은 금요일 추천 기준")
-    print("   - 14:50 뉴스 다이제스트 내부 빌드 (메시지 전송 없음)")
+    print("   - 14:50 뉴스 다이제스트 낸부 빌드 (메시지 전송 없음)")
     print("   - 15:00 오버나이트 스윙 종목 추천 (테마뉴스 수집 → 스크리닝 → AI 분석)")
+    if not IS_RAILWAY:
+        print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
