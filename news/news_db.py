@@ -49,8 +49,9 @@ def _get_engine():
         return _engine
 
     if DATABASE_URL:
-        # PostgreSQL (Railway)
-        _engine = create_engine(DATABASE_URL, pool_pre_ping=True, echo=False)
+        # PostgreSQL (Railway) — pg8000 사용
+        url = DATABASE_URL.replace("postgresql://", "postgresql+pg8000://")
+        _engine = create_engine(url, pool_pre_ping=True, echo=False)
         logger.info("PostgreSQL 연결: %s...", DATABASE_URL[:30])
     else:
         # SQLite (로컬 fallback)

@@ -18,7 +18,18 @@ from datetime import datetime, date, timedelta
 from sqlalchemy import Column, Integer, Text, Float
 from sqlalchemy.orm import sessionmaker
 
-from news.news_db import Base, _get_engine
+from sqlalchemy import create_engine
+from sqlalchemy.orm import declarative_base
+from pathlib import Path
+
+Base = declarative_base()
+
+
+def _get_engine():
+    """backtest 전용 SQLite 엔진"""
+    db_path = Path(__file__).parent.parent / "data" / "backtest.db"
+    db_path.parent.mkdir(exist_ok=True)
+    return create_engine(f"sqlite:///{db_path}")
 
 logger = logging.getLogger("sori.stock.backtest")
 

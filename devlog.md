@@ -1296,5 +1296,13 @@
 **왜 변경했는지**
 - Railway에 배포할 때 빌드/런타임 설정 필요
 - 한국어 뉴스 처리를 위해 `ko_KR.UTF-8` locale 설정
-
 ---
+
+## 2026-04-22 PostgreSQL 마이그레이션 + 아키텍처 결정
+
+### PostgreSQL 마이그레이션
+- `news/news_db.py`: raw SQLite → SQLAlchemy ORM 완전 재작성
+- `stock/backtest.py`: raw SQLite → SQLAlchemy ORM 완전 재작성
+- SQLite 로컬 모드 + PostgreSQL Railway 모드 모두 지원 (`sqlite:///` vs `postgresql://...`)
+- `requirements.txt`: `sqlalchemy==2.0.40`, `psycopg2-binary==2.9.10` 추가
+- `config.py`: `DATABASE_URL` 환경변수 추가 (미설정 시 SQLite fallback)

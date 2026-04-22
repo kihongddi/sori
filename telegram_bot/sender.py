@@ -10,7 +10,7 @@ import asyncio
 import html
 import logging
 import requests
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_CHAT_ID, IS_RAILWAY
 
 logger = logging.getLogger("sori.sender")
 
@@ -37,7 +37,8 @@ def _split_message(text: str) -> list[str]:
 
 
 def _tg_url():
-    return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+    token = TELEGRAM_NEWS_BOT_TOKEN if IS_RAILWAY else TELEGRAM_BOT_TOKEN
+    return f"https://api.telegram.org/bot{token}"
 
 
 _ERROR_COOLDOWN_SECONDS = 60

@@ -542,25 +542,23 @@ def setup_jobs(application):
     job_queue = application.job_queue
     env_label = "Railway" if IS_RAILWAY else "로컬"
 
-    # 공통 잡 (Railway + 로컬)
-    job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
-    job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-    job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
-    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-
-    # 로컬 전용 잡 (Kiwoom API 의존 — Railway IP 화이트리스트 불가)
-    if not IS_RAILWAY:
-        job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
-        logger.info("실시간 알림 잡 등록 완료 (로컬 전용)")
+    if IS_RAILWAY:
+        # Railway 전용: 뉴스 수집, 브리핑, 추천, 피드백
+        job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+        job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
+        job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+        job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
+        logger.info("Railway 뉴스봇 잡 등록 완료 (브리핑/추천/피드백)")
     else:
-        logger.info("실시간 알림 잡 스킵 (Railway — Kiwoom API 불가)")
+        # 로컬 전용: 실시간 알림만 (Kiwoom API)
+        job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
+        logger.info("로컬 알림봇 잡 등록 완료 (실시간 알림 전용)")
 
     print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 평일만 실행)")
-    print("   - 07:00 아침 뉴스 요약 (밤새 채널 뉴스 AI 요약 전송)")
-    print("   -        ※ 월요일은 금~일 주말 뉴스 포함")
-    print("   - 12:00 정오 피드백 (어제 추천 T+1 백테스트 + 학습 보고서)")
-    print("   -        ※ 월요일은 금요일 추천 기준")
-    print("   - 14:50 뉴스 다이제스트 낸부 빌드 (메시지 전송 없음)")
-    print("   - 15:00 오버나이트 스윙 종목 추천 (테마뉴스 수집 → 스크리닝 → AI 분석)")
-    if not IS_RAILWAY:
+    if IS_RAILWAY:
+        print("   - 07:00 아침 뉴스 요약")
+        print("   - 12:00 정오 피드백")
+        print("   - 14:50 뉴스 다이제스트")
+        print("   - 15:00 오버나이트 스윙 추천")
+    else:
         print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
