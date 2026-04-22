@@ -6,9 +6,10 @@
 import os
 import logging
 import time
+import hashlib
 from datetime import date
 from openai import OpenAI
-from config import OPENROUTER_API_KEY
+from config import OPENROUTER_API_KEY, GROQ_API_KEY
 
 logger = logging.getLogger("sori.llm")
 
@@ -21,6 +22,11 @@ _openrouter_client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
 ) if OPENROUTER_API_KEY else None
 
+_groq_client = OpenAI(
+    api_key=GROQ_API_KEY,
+    base_url="https://api.groq.com/openai/v1",
+) if GROQ_API_KEY else None
+
 # ─────────────────────────────────────────
 # Token Bucket — OpenRouter 일일 추적
 # ─────────────────────────────────────────
@@ -31,6 +37,14 @@ OPENROUTER_WARN_THRESHOLD = int(OPENROUTER_DAILY_LIMIT * 0.8)
 _token_count = 0
 _token_date = date.today()
 _provider_health: dict[str, dict[str, str | bool | None]] = {}
+_critical_alert_sent = False
+_last_success_provider = ""
+_last_success_model = ""
+_ai_cache: dict[str, dict[str, float | str]] = {}
+_AI_CACHE_TTL_SEC = int(os.getenv("AI_CACHE_TTL_SEC", "600"))
+_PERM_ERROR_HINTS = ("401", "403", "invalid_api_key", "authentication", "unauthorized", "forbidden")
+_cache_hits = 0
+_cache_misses = 0
 
 
 def _now_str() -> str:
@@ -52,6 +66,12 @@ def _mark_ok(provider: str):
     row["last_ok_at"] = _now_str()
 
 
+def _set_last_success(provider: str, model: str):
+    global _last_success_provider, _last_success_model
+    _last_success_provider = provider
+    _last_success_model = model
+
+
 def _mark_fail(provider: str, e: Exception):
     row = _provider_health.setdefault(
         provider, {"ok": None, "last_error": "", "last_ok_at": "", "last_fail_at": ""}
@@ -63,11 +83,14 @@ def _mark_fail(provider: str, e: Exception):
 
 def _check_token_reset():
     """자정 지나면 카운터 리셋."""
-    global _token_count, _token_date
+    global _token_count, _token_date, _cache_hits, _cache_misses
     if date.today() != _token_date:
         logger.info("OpenRouter Token Bucket 리셋 (어제 사용: %d토큰)", _token_count)
         _token_count = 0
         _token_date = date.today()
+        _ai_cache.clear()
+        _cache_hits = 0
+        _cache_misses = 0
 
 
 def _add_tokens(n: int):
@@ -104,6 +127,37 @@ def _model_chain() -> list[str]:
     return deduped
 
 
+def _cache_key(system: str, user: str, max_tokens: int) -> str:
+    raw = f"{system}\n---\n{user}\n---\n{max_tokens}\n---\n{','.join(_model_chain())}\n---\n{os.getenv('GROQ_MODEL', 'llama-3.3-70b-versatile')}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key: str) -> str | None:
+    global _cache_hits, _cache_misses
+    row = _ai_cache.get(key)
+    if not row:
+        _cache_misses += 1
+        return None
+    expires_at = float(row.get("expires_at", 0))
+    if time.time() > expires_at:
+        _ai_cache.pop(key, None)
+        _cache_misses += 1
+        return None
+    _cache_hits += 1
+    return str(row.get("value", ""))
+
+
+def _cache_set(key: str, value: str):
+    if not value:
+        return
+    _ai_cache[key] = {"value": value, "expires_at": time.time() + _AI_CACHE_TTL_SEC}
+
+
+def _is_permanent_error(e: Exception) -> bool:
+    msg = str(e).lower()
+    return any(hint in msg for hint in _PERM_ERROR_HINTS)
+
+
 def get_token_usage() -> dict:
     """현재 토큰 사용량 조회 (외부용)."""
     _check_token_reset()
@@ -120,16 +174,27 @@ def get_token_usage() -> dict:
                 "status": "활성" if _openrouter_client else "미설정",
             }
         )
+    total_cache = _cache_hits + _cache_misses
     return {
         "primary_provider": "openrouter",
         "primary_status": "OpenRouter 활성 (Primary)" if _openrouter_client else "미설정",
         "primary_model": primary_model,
+        "secondary_provider": "groq",
+        "secondary_status": "Groq 활성 (External Fallback)" if _groq_client else "미설정",
+        "secondary_model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
         "fallback_models": fallback_models,
         "health": _provider_health,
+        "last_success_provider": _last_success_provider,
+        "last_success_model": _last_success_model,
         "openrouter_used": _token_count,
         "openrouter_limit": OPENROUTER_DAILY_LIMIT,
         "openrouter_remaining": max(0, OPENROUTER_DAILY_LIMIT - _token_count),
         "openrouter_pct": round(_token_count / OPENROUTER_DAILY_LIMIT * 100, 1),
+        "ai_cache_ttl_sec": _AI_CACHE_TTL_SEC,
+        "ai_cache_size": len(_ai_cache),
+        "ai_cache_hits": _cache_hits,
+        "ai_cache_misses": _cache_misses,
+        "ai_cache_hit_rate": round((_cache_hits / total_cache) * 100, 1) if total_cache else 0.0,
     }
 
 
@@ -174,6 +239,24 @@ def _call_openrouter_model(model: str, system: str, user: str, max_tokens: int =
     return ""
 
 
+def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
+    if not _groq_client:
+        raise RuntimeError("GROQ_API_KEY 미설정")
+    resp = _groq_client.chat.completions.create(
+        model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        max_tokens=max_tokens,
+        temperature=0.1,
+    )
+    msg = resp.choices[0].message
+    if msg.content:
+        return msg.content.strip()
+    return ""
+
+
 def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool = True) -> str:
     """
     OpenRouter 모델 체인 fallback.
@@ -181,41 +264,70 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
     2. OPENROUTER_FALLBACK_1~
     3. 모두 실패 시 None
     """
-    if not _openrouter_client:
-        logger.error("OPENROUTER_API_KEY 미설정")
-        return None
+    cache_key = _cache_key(system, user, max_tokens)
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached
 
-    if not _has_budget(max_tokens):
-        logger.warning("OpenRouter 예산 한도 도달 (%d/%d)", _token_count, OPENROUTER_DAILY_LIMIT)
-        return None
+    if _openrouter_client and _has_budget(max_tokens):
+        models = _model_chain()
+        for idx, model in enumerate(models):
+            key = "openrouter_primary" if idx == 0 else f"openrouter_fb_{idx}"
+            for attempt in range(3):
+                try:
+                    out = _call_openrouter_model(model, system, user, max_tokens)
+                    if out:
+                        _mark_ok(key)
+                        _set_last_success("openrouter", model)
+                        _cache_set(cache_key, out)
+                        logger.info("OpenRouter 성공: %s", model)
+                        return out
+                    raise ValueError("반환값 비어있음")
+                except Exception as e:
+                    _mark_fail(key, e)
+                    if _is_permanent_error(e):
+                        logger.warning("OpenRouter 영구 오류 감지 (%s): %s", model, e)
+                        break
+                    err = str(e).lower()
+                    if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and attempt < 2:
+                        time.sleep(0.8 * (attempt + 1))
+                        continue
+                    logger.warning("OpenRouter 모델 실패 (%s) → 다음 fallback: %s", model, e)
+                    break
+    elif _openrouter_client:
+        logger.warning("OpenRouter 예산 한도 도달 (%d/%d) → Groq fallback 시도", _token_count, OPENROUTER_DAILY_LIMIT)
+    else:
+        logger.warning("OPENROUTER_API_KEY 미설정 → Groq fallback 시도")
 
-    models = _model_chain()
-    for idx, model in enumerate(models):
-        key = "openrouter_primary" if idx == 0 else f"openrouter_fb_{idx}"
-        for attempt in range(3):
-            try:
-                out = _call_openrouter_model(model, system, user, max_tokens)
-                if out:
-                    _mark_ok(key)
-                    logger.info("OpenRouter 성공: %s", model)
-                    return out
-                raise ValueError("반환값 비어있음")
-            except Exception as e:
-                _mark_fail(key, e)
-                err = str(e).lower()
-                if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and attempt < 2:
-                    time.sleep(0.8 * (attempt + 1))
-                    continue
-                logger.warning("OpenRouter 모델 실패 (%s) → 다음 fallback: %s", model, e)
+    for attempt in range(3):
+        try:
+            out = _call_groq(system, user, max_tokens)
+            if out:
+                _mark_ok("groq_external")
+                _set_last_success("groq", os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"))
+                _cache_set(cache_key, out)
+                logger.info("Groq fallback 성공")
+                return out
+            raise ValueError("반환값 비어있음")
+        except Exception as e:
+            _mark_fail("groq_external", e)
+            if _is_permanent_error(e):
+                logger.warning("Groq 영구 오류 감지: %s", e)
                 break
+            err = str(e).lower()
+            if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            logger.warning("Groq fallback 실패: %s", e)
+            break
 
     if alert_on_fail:
         try:
-            from telegram_bot.sender import send_error_alert
-            send_error_alert(
-                "AI API 전체 실패 (OpenRouter 모델 체인)",
-                Exception("OpenRouter primary/fallback 모델 전체 응답 실패 또는 반환값 없음"),
-            )
+            global _critical_alert_sent
+            if not _critical_alert_sent:
+                from telegram_bot.sender import send_message
+                send_message("🚨 AI 긴급: OpenRouter/Groq 모두 실패. 즉시 확인 필요.")
+                _critical_alert_sent = True
         except Exception:
             pass
     return None

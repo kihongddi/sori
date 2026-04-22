@@ -45,12 +45,13 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "🤖 <b>소리(SORI) 명령어 안내</b>\n\n"
         "<b>📌 사용 명령어</b>\n"
-        "/restart — 봇 재시작(관리자)\n"
         "/ping — 봇 상태 확인\n"
+        "/restart — 봇 재시작(관리자)\n"
         "/test — 텔레그램/AI 연결 테스트\n"
-        "/token — AI 토큰 사용량\n"
         "/report — 백테스트 성적표(최근 7일)\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
+        "/token — AI 토큰 사용량\n"
+        "/help — 전체 명령어 안내\n\n"
         "<b>💬 일반 입력</b>\n"
         "뉴스 / news — 실시간 뉴스 요약\n"
         "종목명 또는 종목코드 — AI 종목 분석(매수/매도/관망)\n\n"
@@ -196,6 +197,15 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ),
     ]
 
+    last_provider = usage.get("last_success_provider", "")
+    last_model = usage.get("last_success_model", "")
+    if last_provider and last_model:
+        provider_name = provider_labels.get(last_provider, last_provider.upper())
+        sections.append(
+            "🎯 <b>현재 사용 중(최근 성공 기준)</b>\n"
+            f"└ {provider_name} / {last_model}\n"
+        )
+
     fallback_models = usage.get("fallback_models", [])
     if isinstance(fallback_models, list) and fallback_models:
         for fb in fallback_models:
@@ -215,6 +225,17 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"└ 상태: {_status_line(provider, status)}\n"
             )
 
+    secondary_provider = usage.get("secondary_provider", "")
+    if secondary_provider:
+        secondary_name = provider_labels.get(secondary_provider, secondary_provider.upper())
+        secondary_model = usage.get("secondary_model", "-")
+        secondary_status = usage.get("secondary_status", "미설정")
+        sections.append(
+            f"• <b>External Fallback: {secondary_name}</b>\n"
+            f"├ 모델: {secondary_model}\n"
+            f"└ 상태: {_status_line('groq_external', secondary_status)}\n"
+        )
+
     if "openrouter_used" in usage:
         sections.append(
             f"🔑 <b>OpenRouter 예산</b>\n"
@@ -226,6 +247,17 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🔑 <b>Groq 예산</b>\n"
             f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
             f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)"
+        )
+
+    if "ai_cache_hits" in usage:
+        net_calls = int(usage.get("ai_cache_misses", 0))
+        sections.append(
+            f"🧠 <b>AI 캐시</b>\n"
+            f"├ TTL: {usage.get('ai_cache_ttl_sec', 0)}초\n"
+            f"├ 엔트리: {usage.get('ai_cache_size', 0)}개\n"
+            f"├ Hit/Miss: {usage.get('ai_cache_hits', 0)} / {usage.get('ai_cache_misses', 0)}\n"
+            f"├ 히트율: {usage.get('ai_cache_hit_rate', 0.0):.1f}%\n"
+            f"└ 오늘 실제 AI 호출: {net_calls}회"
         )
 
     await update.message.reply_text("\n".join(sections), parse_mode="HTML")
@@ -420,13 +452,13 @@ def run_bot(token=None):
         app = Application.builder().token(token or TELEGRAM_BOT_TOKEN).build()
 
         # 명령어 핸들러 등록
-        app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CommandHandler("ping", ping_command))
-        app.add_handler(CommandHandler("test", test_command))
         app.add_handler(CommandHandler("restart", restart_command))
-        app.add_handler(CommandHandler("token", token_command))
+        app.add_handler(CommandHandler("test", test_command))
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("theme", theme_command))
+        app.add_handler(CommandHandler("token", token_command))
+        app.add_handler(CommandHandler("help", help_command))
 
         # 일반 텍스트 메시지 핸들러 등록
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
@@ -443,13 +475,13 @@ def run_bot(token=None):
         from telegram import BotCommand
         async def _setup_commands():
             await app.bot.set_my_commands([
-                BotCommand("help", "전체 명령어 안내"),
                 BotCommand("ping", "봇 상태 확인"),
                 BotCommand("test", "텔레그램/AI 연결 테스트"),
                 BotCommand("restart", "봇 재시작(관리자)"),
-                BotCommand("token", "AI 토큰 사용량"),
                 BotCommand("report", "백테스트 성적표(최근 7일)"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
+                BotCommand("token", "AI 토큰 사용량"),
+                BotCommand("help", "전체 명령어 안내"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())
 

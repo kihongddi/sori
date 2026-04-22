@@ -81,6 +81,22 @@ def _run_sync(func, *args):
     return loop.run_in_executor(None, func, *args)
 
 
+def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
+    """같은 종목이 중복 포함된 경우 첫 항목만 유지."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row in items or []:
+        code = str(row.get("stock_code") or row.get("code") or "").strip()
+        if not code:
+            out.append(row)
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        out.append(row)
+    return out
+
+
 async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     """
     매일 07:00 — 아침 뉴스 요약
@@ -360,6 +376,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         ultra_high_risk = buckets.get("ultra_high_risk", [])
         filtered_out   = buckets.get("filtered_out", [])
 
+        # 버킷 내부 중복 종목 제거 (동일 코드 중복 분석 방지)
+        main_stocks = _dedupe_stocks_by_code(main_stocks)
+        high_risk = _dedupe_stocks_by_code(high_risk)
+        ultra_high_risk = _dedupe_stocks_by_code(ultra_high_risk)
+
         if not main_stocks and not high_risk and not ultra_high_risk:
             filter_summary = ""
             if filtered_out:
@@ -419,6 +440,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         from stock.analyzer import analyze_swing
         from news.news_db import search_news
         from stock.backtest import record_recommendation
+        _analysis_cache: dict[str, str] = {}
 
         def _extract_reject_reason(report: str) -> str:
             """
@@ -536,7 +558,12 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         news_snippets.append(s)
                 news_snippets = news_snippets[:6]
 
-                report = await analyze_swing(stock, news_snippets)
+                snapshot = str(stock.get("snapshot_ts", ""))
+                dedupe_key = f"{stock.get('stock_code','')}|{snapshot}|{'||'.join(news_snippets)}"
+                report = _analysis_cache.get(dedupe_key)
+                if report is None:
+                    report = await analyze_swing(stock, news_snippets)
+                    _analysis_cache[dedupe_key] = report or ""
 
                 if not report:
                     await dispatch(
