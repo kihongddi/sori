@@ -186,7 +186,11 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                 if entry <= 0:
                     continue
 
-                t1_return = round((t1_close - entry) / entry * 100, 2)
+                # 운영 기준 변경:
+                # 기존: 추천 시각 가격 -> 다음날 종가(t1_close)
+                # 변경: 추천 시각 가격 -> 다음날 시가(t1_open)
+                # (장 시작 직후 매도 전략에 맞춘 평가)
+                t1_return = round((t1_open - entry) / entry * 100, 2)
                 t1_max = round((t1_high - entry) / entry * 100, 2)
                 t1_min = round((t1_low - entry) / entry * 100, 2)
                 hit_t1 = 1 if t1_max >= 3.0 else 0
@@ -435,7 +439,7 @@ def build_feedback_detail_report(results: list[dict]) -> str:
             f"저가 {r.get('t1_low',0):,.0f} / 종가 {r.get('t1_close',0):,.0f}"
         )
         lines.append(
-            f"- 성과: 종가수익률 {pnl:+.2f}% | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
+            f"- 성과: 시가수익률 {pnl:+.2f}% | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
         )
         lines.append(
             f"- 조건체크: +3% {'도달' if r.get('hit_target1') else '미달'} / "
@@ -527,6 +531,7 @@ def get_report(days: int = 7) -> str:
 
         lines = [
             f"📊 <b>백테스트 성적표 (최근 {days}일)</b>\n",
+            "기준: 추천 시각 진입가 → 다음날 시가(T+1 open)\n",
             f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
@@ -545,7 +550,7 @@ def get_report(days: int = 7) -> str:
             }.get(r.bucket or "", r.bucket or "")
             tag = f"[{bucket_label}]" if bucket_label else ""
             lines.append(
-                f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{r.t1_close:,.0f} ({ret:+.1f}%)"
+                f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{r.t1_open:,.0f} ({ret:+.1f}%)"
             )
 
         return "\n".join(lines)

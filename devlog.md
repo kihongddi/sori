@@ -6,6 +6,46 @@
 
 ## 2026-04-23
 
+### 백테스트 수익률 기준 변경 (T+1 종가 → T+1 시가)
+
+**변경 파일**
+- `stock/backtest.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 운영 전략이 "다음날 장 시작 후 빠른 매도"에 가깝기 때문에, 성과 측정도 종가가 아닌 시가 기준이 더 현실적이라고 판단.
+
+**핵심 수정 내용**
+- `evaluate_yesterday()`
+  - 수익률 계산식을 `entry → t1_close`에서 `entry → t1_open`으로 변경.
+- `build_feedback_detail_report()`
+  - 성과 문구를 `종가수익률`에서 `시가수익률`로 변경.
+- `get_report()`
+  - 상단에 기준 문구 추가: `추천 시각 진입가 → 다음날 시가(T+1 open)`.
+  - 종목별 상세 라인도 `entry → t1_open`으로 표시.
+
+**계약 유지 확인**
+- 저장 필드/키(`bucket`, `news_issues`, `risk_warnings`, `screen_score`, `catchup_gap`) 변경 없음.
+- 버킷 문자열(`main`, `high_risk`, `ultra_high_risk`) 변경 없음.
+- 스케줄러 연동 계약 유지.
+
+**검증 커맨드 + 결과**
+```powershell
+py -m py_compile stock/backtest.py
+# -> 통과
+```
+
+**Handoff**
+- **Done**
+  - 백테스트 성과 측정 기준을 T+1 시가 기준으로 전환 완료.
+  - 피드백/리포트 문구를 새 기준에 맞게 정렬 완료.
+- **Not done**
+  - 과거 누적 성과(종가 기준)와 신규 성과(시가 기준) 비교 안내 문구 추가.
+- **Next top 3**
+  1. `/report`에 기간별(기준 변경 전/후) 주석 표시
+  2. 12:00 피드백 실전 로그 1회 확인
+  3. 필요 시 `시가/종가` 동시 비교 리포트 옵션 추가
+
 ### /report + 12:00 피드백 메시지 가독성 개선
 
 **변경 파일**
