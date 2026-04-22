@@ -391,6 +391,49 @@ def generate_learning_report(results: list[dict]) -> str | None:
     return report
 
 
+def build_feedback_detail_report(results: list[dict]) -> str:
+    """12:00 피드백용 종목별 상세 리포트(복사/재학습용)."""
+    if not results:
+        return ""
+
+    lines = ["🧾 <b>[12:00 종목별 상세 피드백]</b>"]
+    for i, r in enumerate(results, 1):
+        pnl = r.get("return_pct", 0.0)
+        bucket = r.get("bucket", "main")
+        theme = r.get("theme", "")
+        issues = r.get("news_issues", []) or []
+        issues_str = ", ".join(issues[:4]) if issues else "없음"
+
+        lines.append(
+            f"\n<b>{i}. {r.get('name','?')} ({r.get('code','')})</b> [{bucket}]"
+            + (f" | 테마: {theme}" if theme else "")
+        )
+        lines.append(
+            f"- 가격: {r.get('entry',0):,.0f} → 시가 {r.get('t1_open',0):,.0f} / 고가 {r.get('t1_high',0):,.0f} / "
+            f"저가 {r.get('t1_low',0):,.0f} / 종가 {r.get('t1_close',0):,.0f}"
+        )
+        lines.append(
+            f"- 성과: 종가수익률 {pnl:+.2f}% | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
+        )
+        lines.append(
+            f"- 조건체크: +3% {'도달' if r.get('hit_target1') else '미달'} / "
+            f"+5% {'도달' if r.get('hit_target2') else '미달'} / "
+            f"-5% {'터치' if r.get('hit_stop') else '미터치'}"
+        )
+        lines.append(
+            f"- 스크리너 입력값: score={r.get('screen_score',0)}, RSI={r.get('rsi',0)}, "
+            f"거래량배율={r.get('volume_ratio',0)}x, catch-up gap={r.get('catchup_gap',0)}"
+        )
+        lines.append(
+            f"- 수급: 외국인 {r.get('inv_foreign',0):+,} / 기관 {r.get('inv_inst',0):+,} / 개인 {r.get('inv_indiv',0):+,}"
+        )
+        lines.append(
+            f"- 당일등락: {r.get('stock_diff',0):+.1f}% | 뉴스 이슈: {issues_str}"
+        )
+
+    return "\n".join(lines)
+
+
 def get_recent_learnings(days: int = 7) -> str:
     """
     최근 N일간 학습 보고서의 핵심 교훈 모음.
@@ -496,5 +539,87 @@ def get_recommendations_by_date(dt: date) -> list[dict]:
         return [{"name": r.stock_name, "theme": r.theme or ""} for r in rows]
     except Exception:
         return []
+    finally:
+        session.close()
+
+
+def get_adaptive_weight_adjustments(lookback: int = 40) -> dict:
+    """
+    최근 성과를 바탕으로 점수표 가중치를 미세 보정한다.
+    반환값 예:
+      {
+        "news": 1.05, "flow": 1.10, "quant": 0.95, "theme": 1.00,
+        "sample": 37
+      }
+    """
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        rows = (
+            session.query(Recommendation)
+            .filter(Recommendation.evaluated == 1, Recommendation.t1_return_pct.isnot(None))
+            .order_by(Recommendation.id.desc())
+            .limit(max(10, lookback))
+            .all()
+        )
+        return _calc_adaptive_from_rows(rows)
+    except Exception as e:
+        logger.warning("adaptive weight 계산 실패: %s", e)
+        return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": 0}
+    finally:
+        session.close()
+
+
+def _calc_adaptive_from_rows(rows: list) -> dict:
+    if len(rows) < 10:
+        return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}
+
+    wins = [r for r in rows if (r.t1_return_pct or 0) > 0]
+    losses = [r for r in rows if (r.t1_return_pct or 0) <= 0]
+    if not wins or not losses:
+        return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}
+
+    def _avg(items, getter):
+        vals = [getter(x) for x in items]
+        return (sum(vals) / len(vals)) if vals else 0.0
+
+    news_delta = _avg(wins, lambda x: len(json.loads(x.news_issues or "[]"))) - _avg(losses, lambda x: len(json.loads(x.news_issues or "[]")))
+    flow_delta = _avg(wins, lambda x: (x.volume_ratio or 0) + ((x.inv_foreign or 0) > 0) + ((x.inv_inst or 0) > 0)) - _avg(losses, lambda x: (x.volume_ratio or 0) + ((x.inv_foreign or 0) > 0) + ((x.inv_inst or 0) > 0))
+    quant_delta = _avg(wins, lambda x: abs((x.rsi or 50) - 55)) - _avg(losses, lambda x: abs((x.rsi or 50) - 55))
+    theme_delta = _avg(wins, lambda x: x.catchup_gap or 0) - _avg(losses, lambda x: x.catchup_gap or 0)
+
+    def _to_factor(delta, scale):
+        raw = 1.0 + (delta / scale if scale else 0.0)
+        return max(0.85, min(1.15, raw))
+
+    return {
+        "news": _to_factor(news_delta, 10.0),
+        "flow": _to_factor(flow_delta, 12.0),
+        "quant": _to_factor(-quant_delta, 25.0),
+        "theme": _to_factor(theme_delta, 10.0),
+        "sample": len(rows),
+    }
+
+
+def get_adaptive_weight_adjustments_by_days(days: int = 7) -> dict:
+    """최근 N일 평가 데이터만으로 가중치 계산."""
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        since = (date.today() - timedelta(days=max(1, days))).isoformat()
+        rows = (
+            session.query(Recommendation)
+            .filter(
+                Recommendation.evaluated == 1,
+                Recommendation.t1_return_pct.isnot(None),
+                Recommendation.rec_date >= since,
+            )
+            .order_by(Recommendation.id.desc())
+            .all()
+        )
+        return _calc_adaptive_from_rows(rows)
+    except Exception as e:
+        logger.warning("adaptive weight(days) 계산 실패: %s", e)
+        return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": 0}
     finally:
         session.close()

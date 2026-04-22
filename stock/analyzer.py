@@ -193,6 +193,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
     is_sanghan = stock.get("is_sanghan", False)
     catchup_gap = stock.get("catchup_gap", 0)
     bucket = stock.get("bucket", "main")
+    sb = stock.get("score_breakdown", {}) or {}
 
     rsi_context = (
         f"※ 상한가 종목 특성: RSI 과매수({rsi})는 매도 신호가 아님. 상한가는 구조적으로 RSI가 높게 나타남. "
@@ -215,9 +216,9 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 분석 관점: 추천 시각 현재가에 매수 → 내일 프리마켓(08:00) 또는 본장(09:00) 시작 후 급등 시 매도.
 
 ⚠️ 작성 규칙 (반드시 준수):
-- 각 항목에서 같은 근거를 반복 서술 금지. 한 번 언급한 내용은 다시 쓰지 말 것.
-- "~가능성이 높습니다"를 연속으로 쓰지 말 것. 구체적 수치와 근거로 대체할 것.
-- 각 항목은 해당 지표만 집중 분석할 것.
+- 전체 분량은 기존 상세 리포트의 절반 수준으로, 700~900자 내외로 작성.
+- 각 섹션은 2~3문장 이내로 제한하고, 중복 근거 반복 금지.
+- 결론/매매전략/리스크는 숫자 중심으로 짧게 제시.
 
 ## 종목: {name} ({code})
 {bucket_context}
@@ -234,6 +235,8 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 ## 복합 신호
 - 종합 판단: {comp.get('action','N/A')} | 신뢰도 {comp.get('confidence','N/A')} | 스코어 {comp.get('score','N/A')}점
 - 스코어 구성: {comp.get('breakdown','N/A')}
+- 전략 점수표: 총점 {stock.get('screen_score', 0)}점
+  (뉴스 {sb.get('news','N/A')} / 수급 {sb.get('flow','N/A')} / 퀀트 {sb.get('quant','N/A')} / 테마 {sb.get('theme','N/A')} / 리스크 {sb.get('risk','N/A')})
 
 ## 단기 지표 원문
 
@@ -280,7 +283,7 @@ def build_swing_prompt(stock: dict, ind: dict, fund: dict, investor: dict, news:
 "오버나이트 진입 판단: [매수 적합 / 보류 / 위험]"
 이 판단은 아래 지표를 종합한 결론이어야 합니다. 근거 없이 낙관하지 마세요.
 
-아래 항목을 전부 상세히 서술하세요. 절대 요약하지 마세요.
+아래 항목을 짧고 핵심만 서술하세요.
 
 1. **오버나이트 진입 판단** (매수 적합 / 보류 / 위험) + 판단 근거
 2. **테마 모멘텀** — 이 테마가 내일도 이어질 가능성, 테마 내 선도/후행 종목 여부
@@ -336,7 +339,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             lambda: call_ai(
                 "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어로 답변해. 한자(漢자)는 절대 사용하지 마세요.",
                 prompt,
-                max_tokens=2500,
+                max_tokens=1200,
             )
         )
         if not result:

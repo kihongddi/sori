@@ -27,37 +27,37 @@ logger = logging.getLogger("sori.scheduler")
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 _REALTIME_INTERVAL_SECONDS = 120  # 로컬 운영 기준: 2분 간격
-_EVENING_QUEUE_PATH = Path("data/evening_recommendations.json")
+_DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
 
 
-def _load_evening_queue() -> dict:
+def _load_daily_recommendations() -> dict:
     try:
-        if _EVENING_QUEUE_PATH.exists():
-            return json.loads(_EVENING_QUEUE_PATH.read_text(encoding="utf-8"))
+        if _DAILY_RECOMM_PATH.exists():
+            return json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
     except Exception as e:
-        logger.warning("evening queue 로드 실패: %s", e)
+        logger.warning("daily recommendations 로드 실패: %s", e)
     return {}
 
 
-def _save_evening_queue(payload: dict):
+def _save_daily_recommendations(payload: dict):
     try:
-        _EVENING_QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _EVENING_QUEUE_PATH.write_text(
+        _DAILY_RECOMM_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _DAILY_RECOMM_PATH.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as e:
-        logger.warning("evening queue 저장 실패: %s", e)
+        logger.warning("daily recommendations 저장 실패: %s", e)
 
 
-def _is_extended_tradable(stock: dict) -> bool:
-    """
-    19:30 이월 기준:
-    - trading_hours.last_buy에 20:00이 포함되면 "시외(애프터) 연장 가능"으로 간주.
-    """
-    th = stock.get("trading_hours", {}) or {}
-    last_buy = str(th.get("last_buy", ""))
-    return "20:00" in last_buy
+def _save_today_recommendations(items: list[dict]):
+    key = datetime.now(tz=_KST).strftime("%Y-%m-%d")
+    store = _load_daily_recommendations()
+    store[key] = {
+        "created_at": datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S"),
+        "items": items,
+    }
+    _save_daily_recommendations(store)
 
 def _record_job_run(job_name: str):
     """정상 스케줄 실행 후 job_state.json에 기록 (boot catch-up 중복 방지)."""
@@ -203,6 +203,40 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             full = header + learning
             for chunk in _split_message(full):
                 await _run_sync(send_message, chunk)
+
+        # 적응형 가중치 리포트 (공통 점수엔진 학습 상태)
+        try:
+            from stock.backtest import (
+                get_adaptive_weight_adjustments,
+                get_adaptive_weight_adjustments_by_days,
+            )
+            from stock.strategy_score import normalize_weights
+            w = await _run_sync(get_adaptive_weight_adjustments)
+            w7 = await _run_sync(get_adaptive_weight_adjustments_by_days, 7)
+
+            def _fmt_factor(v: float) -> str:
+                pct = (float(v) - 1.0) * 100.0
+                return f"{float(v):.3f} ({pct:+.1f}%)"
+
+            def _fmt_delta(now_v: float, past_v: float) -> str:
+                return f"{(float(now_v) - float(past_v)) * 100:+.1f}%p"
+
+            nw = normalize_weights(w)
+            await _run_sync(
+                send_message,
+                "🧠 <b>[점수표 적응 가중치]</b>\n"
+                f"- 뉴스: {_fmt_factor(w.get('news', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('news', 1.0), w7.get('news', 1.0))}\n"
+                f"- 수급: {_fmt_factor(w.get('flow', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('flow', 1.0), w7.get('flow', 1.0))}\n"
+                f"- 퀀트: {_fmt_factor(w.get('quant', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('quant', 1.0), w7.get('quant', 1.0))}\n"
+                f"- 테마: {_fmt_factor(w.get('theme', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('theme', 1.0), w7.get('theme', 1.0))}\n"
+                f"- 학습 표본: 전체 {int(w.get('sample', 0))}건 / 최근7일 {int(w7.get('sample', 0))}건\n\n"
+                "<b>[오늘 반영 정규화 가중치]</b>\n"
+                f"- 뉴스 {nw.get('news', 0):.1f} / 수급 {nw.get('flow', 0):.1f} / "
+                f"퀀트 {nw.get('quant', 0):.1f} / 테마 {nw.get('theme', 0):.1f}\n\n"
+                "※ 1.000이 기준값, +는 비중 강화 / -는 비중 축소",
+            )
+        except Exception as _we:
+            logger.warning("적응 가중치 리포트 전송 실패 (계속 진행): %s", _we)
 
         # 오늘 상승 테마 + 캐치업 후보 (top 3 테마, 각 top 3 종목)
         try:
@@ -482,99 +516,42 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 await _run_sync(send_error_alert, f"AI 분석 실패 — {stock_name}", e, tb[-600:])
                 return False
 
-        # 15:00 즉시 전송군 / 19:30 이월군 분리
-        now_send_main = [s for s in main_stocks if not _is_extended_tradable(s)]
-        now_send_risk = [s for s in high_risk if not _is_extended_tradable(s)]
-        evening_main = [s for s in main_stocks if _is_extended_tradable(s)]
-        evening_risk = [s for s in high_risk if _is_extended_tradable(s)]
+        approved_items: list[dict] = []
 
-        # ── 메인 추천 (15:00 즉시) ──
+        # ── 메인 추천 (15:00 일괄) ──
         approved_main = 0
-        if now_send_main:
+        if main_stocks:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📈 <b>메인 추천 — 안전 필터 통과</b>\n"
                 f"(수급 양호 + RSI 정상 + 급등 미해당)"
             )
-            for i, stock in enumerate(now_send_main, 1):
-                ok = await _analyze_and_dispatch(stock, f"[메인 {i}/{len(now_send_main)}]")
+            for i, stock in enumerate(main_stocks, 1):
+                ok = await _analyze_and_dispatch(stock, f"[메인 {i}/{len(main_stocks)}]")
                 if ok:
                     approved_main += 1
+                    approved_items.append(stock)
 
-        # ── 고위험 종목 (15:00 즉시) ──
+        # ── 고위험 종목 (15:00 일괄) ──
         approved_risk = 0
-        if now_send_risk:
+        if high_risk:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ <b>고위험 — 되돌림 주의</b>\n"
                 f"(RSI 과매수 또는 당일 +15%↑ 급등)\n"
                 f"<b>소액만 접근, 프장 즉시 매도 권장</b>"
             )
-            for i, stock in enumerate(now_send_risk, 1):
+            for i, stock in enumerate(high_risk, 1):
                 ok = await _analyze_and_dispatch(
-                    stock, f"[고위험 {i}/{len(now_send_risk)}]", is_high_risk=True
+                    stock, f"[고위험 {i}/{len(high_risk)}]", is_high_risk=True
                 )
                 if ok:
                     approved_risk += 1
+                    approved_items.append(stock)
 
-        # ── 19:30 이월군 분석 및 큐 저장 ──
-        evening_messages: list[str] = []
-
-        async def _collect_message(msg: str):
-            evening_messages.append(msg)
-
-        approved_evening_main = 0
-        approved_evening_risk = 0
-
-        if evening_main:
-            evening_messages.append(
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "🌙 <b>19:30 예약 메인 추천</b>\n"
-                "(20:00까지 매수 가능한 종목만 이 시간에 발송)"
-            )
-            for i, stock in enumerate(evening_main, 1):
-                ok = await _analyze_and_dispatch(
-                    stock,
-                    f"[메인(야간) {i}/{len(evening_main)}]",
-                    dispatch=_collect_message,
-                )
-                if ok:
-                    approved_evening_main += 1
-
-        if evening_risk:
-            evening_messages.append(
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "🌙⚠️ <b>19:30 예약 고위험 추천</b>\n"
-                "(20:00까지 매수 가능한 고위험 종목)"
-            )
-            for i, stock in enumerate(evening_risk, 1):
-                ok = await _analyze_and_dispatch(
-                    stock,
-                    f"[고위험(야간) {i}/{len(evening_risk)}]",
-                    is_high_risk=True,
-                    dispatch=_collect_message,
-                )
-                if ok:
-                    approved_evening_risk += 1
-
-        # 오늘 날짜 큐 저장
-        if evening_messages:
-            key = datetime.now(tz=_KST).strftime("%Y-%m-%d")
-            queue = _load_evening_queue()
-            queue[key] = {
-                "created_at": datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S"),
-                "messages": evening_messages,
-                "meta": {
-                    "approved_main": approved_evening_main,
-                    "approved_risk": approved_evening_risk,
-                },
-            }
-            _save_evening_queue(queue)
-            await _run_sync(
-                send_message,
-                f"🌙 <b>[19:30 예약 완료]</b> 야간 전송 대기 "
-                f"(메인 {approved_evening_main} + 고위험 {approved_evening_risk})",
-            )
+        # 20:00 재점검용으로 15시 승인 종목 저장
+        if approved_items:
+            _save_today_recommendations(approved_items)
 
         total_approved = approved_main + approved_risk
         if total_approved == 0:
@@ -600,34 +577,132 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         _record_job_run("job_swing_recommendation")
 
 
-async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
-    """매일 19:30 — 15:00에 예약된 '20:00까지 매수 가능' 종목 전송."""
+def _parse_at_to_kst(at: str) -> datetime | None:
+    if not at:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(str(at), fmt)
+            return _KST.localize(dt)
+        except Exception:
+            continue
+    return None
+
+
+def _get_news_after_1530(name: str, theme: str = "", limit: int = 300) -> list[dict]:
+    """당일 15:30 이후 뉴스 중 종목/테마 관련 기사만 필터."""
+    from news.news_db import get_news_since
     now = datetime.now(tz=_KST)
-    if now.weekday() not in _WEEKDAYS:
-        return
-    if not is_market_day(now):
-        return
+    start = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    rows = get_news_since(1, limit, 15)
+    out = []
+    for n in rows:
+        at_dt = _parse_at_to_kst(str(n.get("at", "")))
+        if at_dt and at_dt < start:
+            continue
+        title = n.get("title", "") or ""
+        body = n.get("body", "") or ""
+        text = f"{title} {body}"
+        if name and name in text:
+            out.append(n)
+            continue
+        if theme and theme in text:
+            out.append(n)
+    return out
 
+
+def _score_unusual_stock(stock: dict, news_items: list[dict], weight_adj: dict) -> dict:
+    from stock.strategy_score import score_stock
+    texts = [f"{n.get('title','')} {n.get('body','')}" for n in news_items]
+    return score_stock(stock, texts, adaptive=weight_adj)
+
+
+async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
+    """19:30 — 심상치 않은(갭상 가능성) 종목 탐지 알림."""
+    now = datetime.now(tz=_KST)
+    if now.weekday() not in _WEEKDAYS or not is_market_day(now):
+        return
+    logger.info("[로컬] job_swing_recommendation_evening 시작")
+    loop = asyncio.get_event_loop()
+    try:
+        from stock.theme_mapper import get_top_theme_stocks, get_rising_themes
+        from stock.screener import screen_stocks
+        from stock.backtest import get_adaptive_weight_adjustments
+
+        themes = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=2.0, limit=8))
+        candidates = await loop.run_in_executor(None, lambda: get_top_theme_stocks(top_themes=8, min_theme_diff=2.0, themes=themes))
+        buckets = await loop.run_in_executor(None, lambda: screen_stocks(candidates, main_top_n=20, high_risk_top_n=10))
+        universe = buckets.get("main", []) + buckets.get("high_risk", [])
+        if not universe:
+            return
+
+        weight_adj = await loop.run_in_executor(None, get_adaptive_weight_adjustments)
+        scored = []
+        for s in universe:
+            news_items = await loop.run_in_executor(None, lambda n=s.get("name", ""), t=s.get("theme", ""): _get_news_after_1530(n, t))
+            score = _score_unusual_stock(s, news_items, weight_adj)
+            if score["total"] >= 70.0:
+                scored.append((s, score))
+        scored.sort(key=lambda x: x[1]["total"], reverse=True)
+        top = scored[:3]
+        if not top:
+            await _run_sync(send_message, "🌙 <b>[19:30 심상치않음 탐지]</b> 기준(70점) 이상 종목 없음")
+            return
+
+        lines = [
+            "🌙 <b>[19:30 심상치않음 탐지]</b>",
+            "아래 종목은 내일 시초 갭상 가능성 후보입니다. (참고용)",
+            f"점수표: 뉴스25·수급30·퀀트20·테마15·리스크(-15) / 적응샘플 {weight_adj.get('sample',0)}건",
+            "",
+        ]
+        for i, (s, sc) in enumerate(top, 1):
+            lines.append(
+                f"{i}) <b>{s.get('name','?')}({s.get('stock_code','')})</b> — {sc['total']}점\n"
+                f"   뉴스 {sc['news']} / 수급 {sc['flow']} / 퀀트 {sc['quant']} / 테마 {sc['theme']} / 리스크 {sc['risk']}\n"
+                f"   거래량 {s.get('volume_ratio20',0)}배 | RSI {s.get('rsi',0)} | 테마 {s.get('theme','')}({s.get('theme_diff',0):+.1f}%)"
+            )
+        await _run_sync(send_message, "\n".join(lines))
+    except Exception as e:
+        logger.warning("19:30 심상치않음 탐지 실패: %s", e, exc_info=True)
+    finally:
+        _record_job_run("job_swing_recommendation_evening")
+
+
+async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
+    """20:00 — 15시 추천 종목 재점검(이슈/언급 체크)"""
+    now = datetime.now(tz=_KST)
+    if now.weekday() not in _WEEKDAYS or not is_market_day(now):
+        return
     key = now.strftime("%Y-%m-%d")
-    queue = _load_evening_queue()
-    payload = queue.get(key)
-    if not payload:
-        logger.info("19:30 예약 전송 없음 (%s)", key)
+    store = _load_daily_recommendations()
+    payload = store.get(key, {})
+    items = payload.get("items", [])
+    if not items:
         return
 
-    messages = payload.get("messages", [])
-    if not messages:
-        return
+    medium_kw = {"유상증자", "실적", "공시", "수주", "소송", "조사", "압수수색", "감사의견", "배임", "횡령", "신규계약", "정정"}
+    lines = [f"🌃 <b>[20:00 장마감 재점검]</b> 15시 추천 {len(items)}종목", ""]
+    issue_cnt = 0
+    for s in items:
+        name = s.get("name", "")
+        theme = s.get("theme", "")
+        news_items = await _run_sync(_get_news_after_1530, name, theme)
+        tagged = []
+        for n in news_items[:8]:
+            title = n.get("title", "")
+            if any(k in title for k in medium_kw):
+                tagged.append(title[:80])
+        status = "이슈 없음"
+        if tagged:
+            issue_cnt += 1
+            status = "이슈 감지"
+        lines.append(f"• <b>{name}</b>({s.get('stock_code','')}) — {status} / 15:30 이후 언급 {len(news_items)}건")
+        for t in tagged[:2]:
+            lines.append(f"   - {t}")
 
-    await _run_sync(send_message, f"🌙 <b>[19:30 야간 추천]</b> 시간외 가능 종목 전송")
-    for msg in messages:
-        for chunk in _split_message(msg):
-            await _run_sync(send_message, chunk)
-
-    # 전송 후 큐 정리
-    queue.pop(key, None)
-    _save_evening_queue(queue)
-    _record_job_run("job_swing_recommendation_evening")
+    lines.append("")
+    lines.append(f"요약: 이슈 감지 {issue_cnt}종목 / 무이슈 {len(items)-issue_cnt}종목")
+    await _run_sync(send_message, "\n".join(lines))
 
 
 def _get_today_str() -> str:
@@ -825,7 +900,8 @@ def setup_jobs(application):
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-    job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천_야간")
+    job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="심상치않음탐지")
+    job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="장마감재점검")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
     job_queue.run_daily(job_holiday_notice,       time=time(20, 0, tzinfo=_KST), days=tuple(range(7)), name="휴장일안내")
@@ -835,8 +911,9 @@ def setup_jobs(application):
     logger.info(" - 07:00 아침 뉴스 요약")
     logger.info(" - 12:00 정오 피드백")
     logger.info(" - 14:50 뉴스 다이제스트")
-    logger.info(" - 15:00 오버나이트 스윙 추천")
-    logger.info(" - 19:30 오버나이트 야간 추천 (20:00까지 매수 가능 종목)")
+    logger.info(" - 15:00 오버나이트 스윙 추천 (모든 승인 종목)")
+    logger.info(" - 19:30 심상치않음 탐지 (뉴스/지표/수급 종합 점수)")
+    logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
     logger.info(" - 08:00~20:00 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 2분간격)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")
     logger.info(" - 매일 20:00 휴장일 안내")

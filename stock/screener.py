@@ -23,6 +23,7 @@ import logging
 from datetime import datetime
 from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw, get_realtime_price
 from news.digest import lookup_stock as lookup_news_digest
+from stock.strategy_score import score_stock, issues_to_news_texts
 
 logger = logging.getLogger("sori.stock.screener")
 
@@ -538,26 +539,10 @@ def screen_stocks(
                     news_risks.append(issue)
                     break
 
-        # ════════════════════════════════════
-        # 점수 계산 (하드 통과한 종목만)
-        # 뉴스 sentiment 가감점 제거 — 순수 기술/수급 지표만 반영
-        # ════════════════════════════════════
-        supply_score = 0
-        if inv_f > 0:
-            supply_score += 10
-        if inv_i > 0:
-            supply_score += 10
-        if e.get("program_net", 0) > 0:
-            supply_score += 10
-
-        score = (
-            supply_score * 0.30 +
-            max(0, gap) * 0.20 +
-            min(100, tv / 1_000_000_000) * 0.25 +
-            min(100, vr * 20) * 0.15 +
-            es * 0.10
-        )
-        e["screen_score"] = round(score, 1)
+        # 공통 전략 점수표 적용 (소리 전체 공통 기준)
+        score = score_stock(e, issues_to_news_texts(issues))
+        e["score_breakdown"] = score
+        e["screen_score"] = score["total"]
 
         # ════════════════════════════════════
         # 소프트 경고 → 고위험 버킷
