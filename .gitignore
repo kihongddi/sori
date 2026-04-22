@@ -18,6 +18,7 @@ __pycache__/
 # 런타임 데이터 (DB, 세션 상태)
 data/
 last_seen.json
+.sori.pid
 
 # Claude 내부 메모리
 .claude/

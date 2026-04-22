@@ -15,7 +15,7 @@ from config import TELEGRAM_BOT_TOKEN, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_CHAT_ID
 logger = logging.getLogger("sori.sender")
 
 
-MAX_LEN = 4096
+MAX_LEN = 4000
 
 
 def _split_message(text: str) -> list[str]:

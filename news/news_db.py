@@ -265,7 +265,7 @@ def search_news(query: str, limit: int = 5) -> list[str]:
                     )
                 where_clause = " AND ".join(conditions)
                 sql = text(f"""
-                    SELECT title, body, collected_at::text
+                    SELECT title, body, collected_at
                     FROM news
                     WHERE {where_clause}
                     ORDER BY collected_at DESC

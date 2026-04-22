@@ -15,7 +15,7 @@ import os
 from datetime import time, datetime, timedelta
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
-from telegram_bot.sender import send_message
+from telegram_bot.sender import send_message, _split_message
 import pytz
 
 logger = logging.getLogger("sori.scheduler")
@@ -142,8 +142,7 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         if learning:
             header = f"🎓 <b>[학습 보고서]</b> {day_label} 추천 분석\n\n"
             full = header + learning
-            chunks = [full[i:i+4096] for i in range(0, len(full), 4096)]
-            for chunk in chunks:
+            for chunk in _split_message(full):
                 await _run_sync(send_message, chunk)
 
         # 오늘 상승 테마 + 캐치업 후보 (top 3 테마, 각 top 3 종목)
@@ -402,8 +401,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
                 full = f"<b>{label_prefix}</b> {warning_tag}" + report
-                chunks = [full[j:j+4096] for j in range(0, len(full), 4096)]
-                for chunk in chunks:
+                for chunk in _split_message(full):
                     await _run_sync(send_message, chunk)
                 return True
 

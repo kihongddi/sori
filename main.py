@@ -9,12 +9,35 @@
 import os
 import sys
 import logging
+import subprocess
 import threading
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
 import config
 from config import check_config, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_ALERT_BOT_TOKEN, IS_RAILWAY
 from telegram_bot.bot import run_bot
 from telegram_bot.sender import send_message
+
+_PID_FILE = Path(".sori.pid")
+
+
+def _kill_previous_sori():
+    """이전 SORI 프로세스가 있으면 종료 (중복 실행 방지)."""
+    if _PID_FILE.exists():
+        try:
+            old_pid = int(_PID_FILE.read_text().strip())
+            current_pid = os.getpid()
+            if old_pid != current_pid:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(old_pid)],
+                    capture_output=True,
+                    check=False,
+                )
+                _safe_print(f"🔴 이전 SORI 프로세스(PID {old_pid}) 종료")
+        except (ValueError, OSError):
+            pass
+    _PID_FILE.write_text(str(os.getpid()))
 
 
 def _configure_console_encoding():
@@ -70,6 +93,7 @@ def _setup_logging():
 
 
 def main():
+    _kill_previous_sori()
     _configure_console_encoding()
     _setup_logging()
 
