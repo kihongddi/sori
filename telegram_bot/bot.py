@@ -96,8 +96,8 @@ async def _run_analysis(update: Update, query: str):
             result = await analyze_stock(query, news_snippets)
 
         # Telegram editMessage 한도: 4096자 → 초과 시 줄 단위 분할 전송
-        from telegram_bot.sender import _split_message
-        chunks = _split_message(result)
+        from telegram_bot.sender import split_and_balance_html
+        chunks = split_and_balance_html(result)
         if len(chunks) == 1:
             await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
@@ -188,8 +188,8 @@ async def condition_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"  • {name} ({code}){risk_tag}")
 
         text = "\n".join(lines)
-        from telegram_bot.sender import _split_message
-        chunks = _split_message(text)
+        from telegram_bot.sender import split_and_balance_html
+        chunks = split_and_balance_html(text)
         if len(chunks) == 1:
             await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
@@ -218,8 +218,8 @@ async def surge_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ 거래량 급증 종목 스캔 중...")
     try:
         text = scan_and_report(top_n=10)
-        from telegram_bot.sender import _split_message
-        chunks = _split_message(text)
+        from telegram_bot.sender import split_and_balance_html
+        chunks = split_and_balance_html(text)
         if len(chunks) == 1:
             await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
@@ -255,8 +255,8 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"  대표종목: {t['main_stock']} | 상승/하락: {t['rising_count']}/{t['falling_count']}"
             )
         lines.append("\n(테마 종목 분석은 낮 12시 백테스트/추천 보고서에서 자동 제공됩니다)")
-        from telegram_bot.sender import _split_message
-        chunks = _split_message("\n".join(lines))
+        from telegram_bot.sender import split_and_balance_html
+        chunks = split_and_balance_html("\n".join(lines))
         if len(chunks) == 1:
             await msg.edit_text(chunks[0], parse_mode="HTML")
         else:
@@ -273,8 +273,8 @@ async def etf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ ETF NAV 차익 스캔 중...")
     try:
         text = get_etf_report(top_n=10)
-        from telegram_bot.sender import _split_message
-        chunks = _split_message(text)
+        from telegram_bot.sender import split_and_balance_html
+        chunks = split_and_balance_html(text)
         if len(chunks) == 1:
             await msg.edit_text(chunks[0], parse_mode="HTML")
         else:

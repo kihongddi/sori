@@ -6,6 +6,24 @@
 
 ## 2026-04-22
 
+### HTML 태그 균형화 + chunk 분할 로직 개선 (2차)
+
+**변경 파일**
+- `telegram_bot/sender.py`
+- `telegram_bot/bot.py`
+- `config.py`
+
+**문제: `_split_message` 줄 단위 분할만으로는 부족**
+- 원인: `<pre>`, `<b>` 등 블록 태그가 chunk 경계에서 열린 채로 끝나면 텔레그램이 "Can't find end tag" 400 오류를 냄.
+- 수정: `split_and_balance_html()` 신규 함수 추가. chunk 경계에서 열린 태그는 `</tag>`로 닫고, 다음 chunk 시작에 `<tag>`를 다시 열어 HTML 균형을 맞춤.
+- `sender.py`의 `send_message`, `send_message_async` 낮춤, `bot.py`의 모든 명령어 분할 로직을 `split_and_balance_html()`로 교체.
+
+**config.py 인코딩 깨짐 수정**
+- 마지막 줄 주석이 Non-UTF-8 바이트로 깨져 있어 `SyntaxError` 발생. 정상 한글 주석으로 복원.
+
+**테스트 결과**
+- 4666자 `<pre>` 포함 HTML 메시지 전송 → 2개 chunk로 안전 분할, 텔레그램 400 오류 없이 전달 확인.
+
 ### 텔레그램 메시지 분할 로직 개선 + 설정 검증 강화
 
 **변경 파일**

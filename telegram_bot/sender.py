@@ -9,6 +9,7 @@
 import asyncio
 import html
 import logging
+import re
 import requests
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_CHAT_ID, IS_RAILWAY
 
@@ -16,6 +17,25 @@ logger = logging.getLogger("sori.sender")
 
 
 MAX_LEN = 4000
+
+# 텔레그램 HTML 태그 중 chunk 경계에서 균형을 맞춰야 하는 태그
+_BALANCE_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "tg-spoiler", "code", "pre"}
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)(?:\s[^>]*)?>")
+
+
+def _get_open_tags(text: str) -> list[str]:
+    """text 끝에 열린 상태로 남아있는 HTML 태그 목록을 반환한다."""
+    open_tags: list[str] = []
+    for match in _TAG_RE.finditer(text):
+        is_close, tag = match.group(1), match.group(2).lower()
+        if tag not in _BALANCE_TAGS:
+            continue
+        if is_close:
+            if open_tags and open_tags[-1] == tag:
+                open_tags.pop()
+        else:
+            open_tags.append(tag)
+    return open_tags
 
 
 def _split_message(text: str) -> list[str]:
@@ -34,6 +54,31 @@ def _split_message(text: str) -> list[str]:
     if current.strip():
         chunks.append(current.rstrip())
     return chunks
+
+
+def split_and_balance_html(text: str) -> list[str]:
+    """
+    텍스트를 줄 단위로 분할하고, 각 chunk의 HTML 태그를 균형 맞춘다.
+    chunk 경계에서 열린 태그는 닫았다가 다음 chunk에서 다시 연다.
+    """
+    raw_chunks = _split_message(text)
+    if not raw_chunks:
+        return raw_chunks
+
+    carry_over: list[str] = []
+    balanced: list[str] = []
+    for chunk in raw_chunks:
+        if carry_over:
+            chunk = "".join(f"<{t}>" for t in carry_over) + chunk
+
+        open_at_end = _get_open_tags(chunk)
+        if open_at_end:
+            chunk = chunk + "".join(f"</{t}>" for t in reversed(open_at_end))
+
+        balanced.append(chunk)
+        carry_over = open_at_end
+
+    return balanced
 
 
 def _tg_url():
@@ -94,7 +139,7 @@ def send_message(text: str):
     사용법:
         send_message("공시 알림: 삼성전자 대규모 수주 발표")
     """
-    for chunk in _split_message(text):
+    for chunk in split_and_balance_html(text):
         for attempt in range(3):
             try:
                 resp = requests.post(
@@ -128,7 +173,7 @@ def send_message(text: str):
 
 async def send_message_async(text: str):
     """channel_reader 전용 — aiohttp로 순수 async 전송"""
-    for chunk in _split_message(text):
+    for chunk in split_and_balance_html(text):
         await _tg_post("sendMessage", json={
             "chat_id": TELEGRAM_CHAT_ID,
             "text": chunk,
