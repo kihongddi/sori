@@ -72,13 +72,21 @@ def main():
     _configure_console_encoding()
     _setup_logging()
 
-    # 환경별 토큰 선택
+    # 환경별 토큰 선택 및 검증
     if IS_RAILWAY:
         active_token = TELEGRAM_NEWS_BOT_TOKEN
         bot_label = "뉴스봇"
+        if not active_token:
+            _safe_print("❌ Railway 환경에서 TELEGRAM_NEWS_BOT_TOKEN이 설정되지 않았습니다.")
+            _safe_print("💡 Railway 대시보드 → Variables에서 TELEGRAM_NEWS_BOT_TOKEN을 추가해주세요.")
+            return
     else:
         active_token = TELEGRAM_ALERT_BOT_TOKEN
         bot_label = "알림봇"
+        if not active_token:
+            _safe_print("❌ 로컬 환경에서 TELEGRAM_ALERT_BOT_TOKEN이 설정되지 않았습니다.")
+            _safe_print("💡 .env 파일에 TELEGRAM_ALERT_BOT_TOKEN을 추가해주세요.")
+            return
 
     _safe_print("=" * 40)
     _safe_print(f"  소리(SORI) - 주식 자동매매 {bot_label}")
