@@ -6,6 +6,63 @@
 
 ## 2026-04-22
 
+### Windows 자동시작/재시작 안정화 + AI Primary OpenRouter 전환
+
+**변경 파일**
+- `main.py`
+- `start_sori.vbs`
+- `setup_windows_task.ps1`
+- `telegram_bot/bot.py`
+- `news/summarizer.py`
+- `AGENTS.md`
+
+**변경 이유 (왜)**
+- 재부팅 후 봇 자동 시작이 간헐적으로 실패하던 원인을 제거하고, 로그인 직후 시작 DM + boot catch-up 신뢰도를 높이기 위함.
+- Anthropic 키 미보유 환경에서도 Kimi 고정이 아닌 모델 선택형으로 안정 운용하기 위함.
+- 운영 규칙으로 `devlog` 최신글 상단 정렬을 모든 에이전트 공통 메모리에 강제하기 위함.
+
+**핵심 수정 내용**
+- `main.py`: 콘솔 UTF-8 재설정을 다시 활성화해 cp949 환경에서 시작 직후 인코딩 크래시를 방지.
+- `start_sori.vbs`: `PYTHONUTF8` 환경값 방식 제거, `py -3 -X utf8 main.py`로 실행 고정 + `stdout.txt`/`stderr.txt` 로깅 유지.
+- `setup_windows_task.ps1`: UAC 자동 승격 로직 추가, `SORI_Logon` 권한 실패 시 Startup 바로가기 fallback 생성 경로 유지.
+- `telegram_bot/bot.py`: `/restart` 관리자 전용 명령 추가, `/help` 및 슬래시 메뉴 반영, `/token` 문구를 OpenRouter 기준으로 정리.
+- `news/summarizer.py`: Primary 체인을 Anthropic에서 OpenRouter 기반으로 조정 (`OPENROUTER_MODEL` 환경변수 지원, 기본 `openai/gpt-4.1-mini`).
+- `AGENTS.md`: 절대규칙 추가 — `devlog.md`는 항상 최신 글이 최상단 유지.
+
+**리스크 / 롤백 포인트**
+- `/restart`는 봇 프로세스가 살아 있을 때만 동작하므로, 완전 다운 시 스케줄러 복구 경로에 의존.
+- OpenRouter 모델명 오타 시 Primary 실패 후 Groq/Gemini fallback으로 동작하므로, `OPENROUTER_MODEL` 값 검증 필요.
+- 작업 스케줄러 정책이 강한 PC에서는 `SORI_Logon` 등록 실패 가능성이 있어 fallback 경로(Startup) 유지 필요.
+
+**검증 커맨드 + 결과**
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows_task.ps1
+# -> SORI_Daily/SORI_Logon 등록 확인, LastTaskResult 0 확인
+
+Start-ScheduledTask -TaskName "SORI_Logon"
+# -> 재기동 성공, stderr.txt 비어있음
+
+py -3 -m py_compile telegram_bot\bot.py
+# -> 문법 오류 없음
+
+py -3 -c "from news.summarizer import get_token_usage; print(get_token_usage())"
+# -> OpenRouter Primary 상태/모델 출력 확인
+```
+
+**Handoff**
+- **Done**
+  - 부팅/로그온 자동 시작 경로 안정화 및 인코딩 크래시 제거.
+  - 텔레그램 `/restart` 명령 추가 및 관리자 제한 적용.
+  - AI Primary를 OpenRouter 선택형으로 전환.
+  - `devlog 최신글 최상단` 절대규칙을 AGENTS 메모리에 반영.
+- **Not done**
+  - 내일 07:00 실전 시나리오(07:30 부팅 catch-up) 현장 검증 1회.
+  - `OPENROUTER_MODEL` 비용/품질 최적값 최종 확정.
+- **Next top 3**
+  - 1) 아침 부팅 실전 로그(`stdout.txt`/`sori.log`) 확인
+  - 2) `/token` 명령으로 모델/상태 최종 검증
+  - 3) 필요 시 `SORI_Logon` 정책 의존성 제거(AtStartup+서비스 계정) 검토
+
 ### HTML 태그 균형화 + chunk 분할 로직 개선 (2차)
 
 **변경 파일**

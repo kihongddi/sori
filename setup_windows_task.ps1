@@ -1,57 +1,103 @@
-# SORI Windows 작업 스케줄러 등록 스크립트
+# SORI Windows Task Scheduler Setup
 #
-# 이 스크립트는 SORI 봇이
-#   ① 매일 아침 06:50
-#   ② 사용자 로그온 시(부팅 후)
-# 자동으로 실행되도록 등록합니다.
-#
-# 사용법:
-#   1. PowerShell을 관리자 권한으로 연다
-#   2. cd C:\Users\k1203\OneDrive\Desktop\sori
-#   3. .\setup_windows_task.ps1
+# Usage: Run PowerShell as Administrator
+#   cd C:\Users\k1203\OneDrive\Desktop\sori
+#   .\setup_windows_task.ps1
+
+$ErrorActionPreference = "Stop"
 
 $TaskNameDaily = "SORI_Daily"
 $TaskNameLogon = "SORI_Logon"
 $ScriptPath = "C:\Users\k1203\OneDrive\Desktop\sori\start_sori.vbs"
-$RunCommand = "wscript.exe `"$ScriptPath`""
+$CurrentUser = "$env:USERDOMAIN\$env:USERNAME"
+$LogonTaskRegistered = $false
+$StartupShortcutCreated = $false
 
-# 1. 매일 06:50 등록 (이미 있으면 덮어쓰기)
-schtasks /Create `
-    /TN $TaskNameDaily `
-    /TR "$RunCommand" `
-    /SC DAILY `
-    /ST 06:50 `
-    /F `
-    /RL HIGHEST `
-    /NP 2>$null
+# Elevate automatically when not running as administrator.
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).
+    IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host "관리자 권한이 필요합니다. UAC 승인 창이 뜨면 '예'를 눌러주세요." -ForegroundColor Yellow
+    Start-Process -FilePath "powershell.exe" `
+        -Verb RunAs `
+        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    exit 0
+}
 
-# 2. 로그온 시 등록 (이미 있으면 덮어쓰기)
-schtasks /Create `
-    /TN $TaskNameLogon `
-    /TR "$RunCommand" `
-    /SC ONLOGON `
-    /F `
-    /RL HIGHEST `
-    /NP 2>$null
+# Settings: run on battery, don't stop on battery, max 72h runtime
+$Settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 72) `
+    -RestartCount 3 `
+    -RestartInterval (New-TimeSpan -Minutes 1)
+
+# 1. Daily at 06:50
+$TriggerDaily = New-ScheduledTaskTrigger -Daily -At "06:50"
+$Action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument `"$ScriptPath`"
+$Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Limited
+try {
+    Register-ScheduledTask -TaskName $TaskNameDaily `
+        -Trigger $TriggerDaily `
+        -Action $Action `
+        -Principal $Principal `
+        -Settings $Settings `
+        -Force | Out-Null
+} catch {
+    Write-Host "Failed to register $TaskNameDaily : $($_.Exception.Message)" -ForegroundColor Red
+    throw
+}
+
+# 2. At logon (1 min delay)
+$TriggerLogon = New-ScheduledTaskTrigger -AtLogon -RandomDelay (New-TimeSpan -Minutes 1)
+try {
+    Register-ScheduledTask -TaskName $TaskNameLogon `
+        -Trigger $TriggerLogon `
+        -Action $Action `
+        -Principal $Principal `
+        -Settings $Settings `
+        -Force | Out-Null
+    $LogonTaskRegistered = $true
+} catch {
+    Write-Host "Failed to register $TaskNameLogon : $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host "Trying Startup-folder fallback..." -ForegroundColor Yellow
+
+    $startupDir = [Environment]::GetFolderPath("Startup")
+    $shortcutPath = Join-Path $startupDir "SORI.lnk"
+    $wshell = New-Object -ComObject WScript.Shell
+    $shortcut = $wshell.CreateShortcut($shortcutPath)
+    $shortcut.TargetPath = "wscript.exe"
+    $shortcut.Arguments = "`"$ScriptPath`""
+    $shortcut.WorkingDirectory = "C:\Users\k1203\OneDrive\Desktop\sori"
+    $shortcut.WindowStyle = 7
+    $shortcut.Save()
+    $StartupShortcutCreated = $true
+}
 
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Green
-Write-Host "  ✅ SORI 작업 스케줄러 등록 완료" -ForegroundColor Green
+Write-Host "  SORI Task Scheduler Registered" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green
 Write-Host ""
-Write-Host "작업 ① : $TaskNameDaily"
-Write-Host "  - 매일 오전 06:50 실행"
+Write-Host "Task 1: $TaskNameDaily (Daily 06:50)"
+if ($LogonTaskRegistered) {
+    Write-Host "Task 2: $TaskNameLogon (At logon + 1min delay)"
+} else {
+    Write-Host "Task 2: not created (permission denied)"
+    if ($StartupShortcutCreated) {
+        Write-Host "Fallback: Startup shortcut created (SORI.lnk)"
+    }
+}
+Write-Host "Task user: $CurrentUser"
 Write-Host ""
-Write-Host "작업 ② : $TaskNameLogon"
-Write-Host "  - 사용자 로그온 시(부팅 후) 실행"
+Write-Host "Settings:"
+Write-Host "  - Run on battery / stay alive on battery"
+Write-Host "  - 1 min delay after logon"
+Write-Host "  - Retry up to 3 times on failure"
 Write-Host ""
-Write-Host "실행 파일 : $ScriptPath"
-Write-Host ""
-Write-Host "삭제하려면:"
-Write-Host "  schtasks /Delete /TN $TaskNameDaily /F"
-Write-Host "  schtasks /Delete /TN $TaskNameLogon /F"
-Write-Host ""
-Write-Host "확인하려면:"
-Write-Host "  schtasks /Query /TN $TaskNameDaily"
-Write-Host "  schtasks /Query /TN $TaskNameLogon"
-Write-Host ""
+
+# Final verification (throws if missing)
+Get-ScheduledTask -TaskName $TaskNameDaily | Out-Null
+if ($LogonTaskRegistered) {
+    Get-ScheduledTask -TaskName $TaskNameLogon | Out-Null
+}

@@ -1,7 +1,7 @@
 # summarizer.py
-# AI LLM 관리 — OpenRouter(Kimi K2) primary + Groq fallback + Gemini fallback
+# AI LLM 관리 — OpenRouter(primary) + Groq fallback + Gemini fallback
 #
-# 우선순위: Kimi via OpenRouter → Groq fallback → Gemini fallback
+# 우선순위: OpenRouter → Groq fallback → Gemini fallback
 # Groq Token Bucket: 일일 90k 토큰 한도 (fallback용 보수적 관리)
 
 import os
@@ -64,8 +64,10 @@ def _has_groq_budget(max_tokens: int) -> bool:
 def get_token_usage() -> dict:
     """현재 토큰 사용량 조회 (외부용)."""
     _check_token_reset()
+    primary_model = os.getenv("OPENROUTER_MODEL", "openai/gpt-4.1-mini")
     return {
-        "kimi_status": "활성 (Primary)" if _openrouter_client else "미설정",
+        "primary_status": "OpenRouter 활성 (Primary)" if _openrouter_client else "미설정",
+        "primary_model": primary_model,
         "groq_used": _token_count,
         "groq_limit": GROQ_DAILY_LIMIT,
         "groq_remaining": max(0, GROQ_DAILY_LIMIT - _token_count),
@@ -74,7 +76,7 @@ def get_token_usage() -> dict:
 
 
 # ─────────────────────────────────────────
-# AI 호출 — OpenRouter(Kimi) / Groq / Gemini
+# AI 호출 — OpenRouter / Groq / Gemini
 # ─────────────────────────────────────────
 
 _SYSTEM_TERM = """
@@ -94,8 +96,9 @@ _SYSTEM_TERM = """
 
 
 def _call_openrouter(system: str, user: str, max_tokens: int = 400) -> str:
+    model = os.getenv("OPENROUTER_MODEL", "openai/gpt-4.1-mini")
     resp = _openrouter_client.chat.completions.create(
-        model="moonshotai/kimi-k2.5",
+        model=model,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -104,7 +107,6 @@ def _call_openrouter(system: str, user: str, max_tokens: int = 400) -> str:
         temperature=0.1,
     )
     msg = resp.choices[0].message
-    # reasoning 필드는 AI의 사고 과정이므로 절대 사용하지 않음
     if msg.content:
         return msg.content.strip()
     return ""
@@ -150,20 +152,20 @@ def _call_gemini(system: str, user: str, max_tokens: int = 400) -> str:
 def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
     """
     Auto-Fallback 체인.
-    1. Kimi via OpenRouter primary
+    1. OpenRouter primary
     2. OpenRouter 실패 → Groq fallback (토큰 한도 내)
     3. Groq 실패 or 한도 소진 → Gemini fallback
     4. 모두 실패 → None
     """
-    # ── OpenRouter (Kimi) primary ────────────
+    # ── OpenRouter primary ───────────────────
     if _openrouter_client:
         try:
             result = _call_openrouter(system, user, max_tokens)
             if not result:
-                raise ValueError("OpenRouter 반환값 비어있음 (reasoning-only 응답)")
+                raise ValueError("OpenRouter 반환값 비어있음")
             return result
         except Exception as e:
-            logger.warning("OpenRouter(Kimi) 오류 → Groq fallback: %s", e)
+            logger.warning("OpenRouter 오류 → Groq fallback: %s", e)
     else:
         logger.info("OpenRouter API 키 없음 → Groq fallback")
 

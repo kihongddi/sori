@@ -11,7 +11,7 @@ For Each process in processes
 Next
 
 If Not alreadyRunning Then
-    WshShell.Run "cmd /c cd /d C:\Users\k1203\OneDrive\Desktop\sori && python main.py", 0, False
+    WshShell.Run "cmd /c cd /d C:\Users\k1203\OneDrive\Desktop\sori && py -3 -X utf8 main.py >> stdout.txt 2>> stderr.txt", 0, False
 End If
 
 Set WshShell = Nothing

@@ -4,9 +4,11 @@
 
 import asyncio
 import re
+import os
+import sys
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
-from config import TELEGRAM_BOT_TOKEN
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from telegram_bot.sender import send_message
 
 # 한국 종목코드 패턴 (6자리 숫자)
@@ -27,9 +29,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>📊 기존 기능</b>\n"
         "/start — 인사 메시지\n"
         "/ping — 봇 상태 확인\n"
+        "/restart — 봇 재시작(관리자)\n"
         "/analyze [종목명] — 종목 상세 분석\n"
         "/report [일수] — 백테스트 성적표\n"
-        "/token — AI 토큰 사용량 (Kimi + Groq fallback)\n\n"
+        "/token — AI 토큰 사용량 (OpenRouter + Groq fallback)\n\n"
         "<b>🔥 신규 기능 (1~9번)</b>\n\n"
         "<b>1. 조건검색 자동화</b>\n"
         "/condition — HTS 조건식 목록 조회\n"
@@ -73,6 +76,20 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     봇이 정상 작동 중인지 확인할 때 씁니다.
     """
     await update.message.reply_text("🟢 소리가 잘 듣고 있어요! 정상 작동 중입니다.")
+
+
+async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /restart — 봇 프로세스 재시작 (관리자 채팅만 허용)
+    """
+    chat_id = str(update.effective_chat.id) if update.effective_chat else ""
+    if chat_id != str(TELEGRAM_CHAT_ID):
+        await update.message.reply_text("⛔ 이 명령어는 관리자만 사용할 수 있어요.")
+        return
+
+    await update.message.reply_text("♻️ 소리 봇 재시작 중... (약 3~10초)")
+    await asyncio.sleep(1)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 async def _run_analysis(update: Update, query: str):
@@ -140,8 +157,8 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     usage = get_token_usage()
     await update.message.reply_text(
         f"🤖 <b>AI 사용 현황</b>\n\n"
-        f"{usage['kimi_status']} (Primary)\n"
-        f"├ 모델: kimi-k2.6 (via OpenRouter)\n"
+        f"{usage['primary_status']}\n"
+        f"├ 모델: {usage['primary_model']}\n"
         f"└ 상태: 정상 작동\n\n"
         f"🔑 <b>Groq Fallback</b>\n"
         f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
@@ -374,6 +391,7 @@ def run_bot(token=None):
         app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CommandHandler("start", start_command))
         app.add_handler(CommandHandler("ping", ping_command))
+        app.add_handler(CommandHandler("restart", restart_command))
         app.add_handler(CommandHandler("analyze", analyze_command))
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("token", token_command))
@@ -402,6 +420,7 @@ def run_bot(token=None):
                 BotCommand("help", "전체 명령어 안내"),
                 BotCommand("start", "인사 메시지"),
                 BotCommand("ping", "봇 상태 확인"),
+                BotCommand("restart", "봇 재시작(관리자)"),
                 BotCommand("analyze", "종목 상세 분석"),
                 BotCommand("report", "백테스트 성적표"),
                 BotCommand("token", "AI 토큰 사용량"),

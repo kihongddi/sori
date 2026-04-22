@@ -24,20 +24,59 @@ _PID_FILE = Path(".sori.pid")
 
 def _kill_previous_sori():
     """이전 SORI 프로세스가 있으면 종료 (중복 실행 방지)."""
+    current_pid = os.getpid()
+    killed = set()
+
+    # 1) PID 파일 기반
     if _PID_FILE.exists():
         try:
             old_pid = int(_PID_FILE.read_text().strip())
-            current_pid = os.getpid()
-            if old_pid != current_pid:
+            if old_pid != current_pid and old_pid not in killed:
                 subprocess.run(
                     ["taskkill", "/F", "/PID", str(old_pid)],
                     capture_output=True,
                     check=False,
                 )
+                killed.add(old_pid)
                 _safe_print(f"🔴 이전 SORI 프로세스(PID {old_pid}) 종료")
         except (ValueError, OSError):
             pass
-    _PID_FILE.write_text(str(os.getpid()))
+
+    # 2) 프로세스 목록 기반 — PID 파일 유실 / 다른 python 경로 대응
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-WmiObject Win32_Process -Filter \"Name='python.exe'\" "
+                "| Where-Object { $_.CommandLine -like '*main.py*' } "
+                "| Select-Object -ExpandProperty ProcessId",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in result.stdout.strip().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                pid = int(line)
+                if pid != current_pid and pid not in killed:
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    killed.add(pid)
+                    _safe_print(f"🔴 중복 SORI 프로세스(PID {pid}) 종료")
+            except (ValueError, OSError):
+                pass
+    except Exception:
+        pass
+
+    _PID_FILE.write_text(str(current_pid))
 
 
 def _configure_console_encoding():
@@ -94,6 +133,10 @@ def _setup_logging():
 
 def main():
     _kill_previous_sori()
+    with open('debug.txt', 'w', encoding='utf-8') as f:
+        f.write(f'after kill, pid={os.getpid()}\n')
+        f.write(f'stdout is None: {sys.stdout is None}\n')
+        f.write(f'stderr is None: {sys.stderr is None}\n')
     _configure_console_encoding()
     _setup_logging()
 
