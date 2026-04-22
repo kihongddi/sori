@@ -40,11 +40,23 @@ def _tg_url():
     return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 
+_ERROR_COOLDOWN_SECONDS = 60
+_error_last_sent: dict[str, float] = {}
+
+
 def send_error_alert(context: str, error: Exception, tb_str: str = ""):
     """
-    오류 발생 즉시 텔레그램으로 전송.
-    context: 어디서 발생했는지 (예: "스크리너 enrich", "AI 분석")
+    오류 발생 시 텔레그램으로 전송.
+    동일 context는 1분에 1번만 전송 (쿨다운)
     """
+    import time
+    now = time.time()
+    last = _error_last_sent.get(context, 0)
+    if now - last < _ERROR_COOLDOWN_SECONDS:
+        logger.warning("오류 알림 쿨다운 (%s): %s", context, str(error)[:100])
+        return
+    _error_last_sent[context] = now
+
     detail = html.escape(str(error)[:300])
     tb_part = f"\n<pre>{html.escape(tb_str[:400])}</pre>" if tb_str else ""
     text = (
