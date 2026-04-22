@@ -11,6 +11,7 @@ import sys
 import logging
 import threading
 from logging.handlers import RotatingFileHandler
+import config
 from config import check_config, TELEGRAM_NEWS_BOT_TOKEN, TELEGRAM_ALERT_BOT_TOKEN, IS_RAILWAY
 from telegram_bot.bot import run_bot
 from telegram_bot.sender import send_message
@@ -80,8 +81,11 @@ def main():
         active_token = TELEGRAM_ALERT_BOT_TOKEN
         bot_label = "알림봇"
 
+    role = config.BOT_ROLE
+    display_label = f"{bot_label} [{role}]"
+
     _safe_print("=" * 40)
-    _safe_print(f"  소리(SORI) - 주식 자동매매 {bot_label}")
+    _safe_print(f"  소리(SORI) - 주식 자동매매 {display_label}")
     _safe_print("=" * 40)
 
     # ── 1. 설정값 확인 ──────────────────────

@@ -358,4 +358,10 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
 
     except Exception as e:
         logger.error("swing 분석 실패 (%s): %s", code, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"스윙 분석 실패 — {name}", e, traceback.format_exc())
+        except Exception:
+            pass
         return f"❌ <b>{name}</b> 분석 중 오류 발생"

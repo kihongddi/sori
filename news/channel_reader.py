@@ -46,6 +46,55 @@ _LAST_SEEN_PATH = Path(__file__).parent.parent / "data" / "last_seen.json"
 _LAST_SEEN_FLUSH_INTERVAL_SEC = 5
 _last_seen_flush_ts = 0.0
 
+# ── 배치 저장 버퍼 ──────────────────────────
+_BUFFER_MAX_SIZE = 50
+_FLUSH_INTERVAL_SEC = 1.0
+
+_news_buffer: list[dict] = []
+_buffer_lock = asyncio.Lock()
+_flush_task = None
+
+# ── 채널별 하루 수집 상한 ───────────────────
+# 오늘 하루 이 이상 쌓이면 나머지는 버림 (AI 토큰/DB 용량 보호)
+_DAILY_CAP: dict[str, int] = {
+    "텔레그램:프리마켓 뉴스": 50,    # @insidertracking — 미국 뉴스가 너무 많음
+    "텔레그램:퀀트알고": 20,        # @quantum_ALGO — 매매 신호, 뉴스 아님
+    "텔레그램:미국 속보": 80,       # @FastStockNewsUSA
+    "텔레그램:속보": 50,            # @bornlupin
+    "텔레그램:테마주": 80,          # @moneythemestock
+    "텔레그램:가치분석": 30,        # @corevalue — 보고서는 길어서 제목만 잘림
+    "텔레그램:국내 속보": 100,      # @FastStockNews
+}
+
+_daily_counts: dict[str, int] = {}
+_daily_cap_date: str = ""
+
+
+def _check_daily_cap(topic: str) -> bool:
+    """해당 토픽이 오늘 상한에 도달했는지 확인. 도달 안 했으면 카운터 +1."""
+    global _daily_counts, _daily_cap_date
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if today != _daily_cap_date:
+        _daily_cap_date = today
+        _daily_counts = {}
+    cap = _DAILY_CAP.get(topic)
+    if cap is None:
+        return True
+    current = _daily_counts.get(topic, 0)
+    if current >= cap:
+        if current == cap:
+            msg = f"📛 <b>[채널 수집 상한]</b> {topic}\n하루 {cap}건 도달 — 이후 메시지는 저장하지 않습니다."
+            try:
+                from telegram_bot.sender import send_status_alert
+                send_status_alert(f"cap:{topic}", msg)
+            except Exception:
+                pass
+            logger.warning("[%s] 하루 수집 상한(%d건) 도달 — 이후 메시지 버림", topic, cap)
+            _daily_counts[topic] = current + 1  # 로그 중복 방지
+        return False
+    _daily_counts[topic] = current + 1
+    return True
+
 
 def _load_last_seen() -> datetime | None:
     """마지막으로 읽은 메시지 시각 로드."""
@@ -75,45 +124,62 @@ def _save_last_seen(dt: datetime):
             pass
 
 
-def _save_to_news_db(text: str, topic: str):
-    """메시지를 news_db에 저장 — 오후 3시 추천 분석에 활용."""
+def _build_news_item(text: str, topic: str) -> dict | None:
+    """텍스트 → news_db 저장용 dict 변환 (순수 함수)."""
     if not text or len(text.strip()) < 5:
+        return None
+    import re
+    from news.ner import extract_companies
+    # 종목코드 패턴 추출 (6자리 숫자)
+    codes = re.findall(r'\b\d{6}\b', text)
+    # NER로 상장법인명 추출 (Aho-Corasick 기반)
+    companies = extract_companies(text)
+    company_codes = [c["code"] for c in companies]
+    company_names = [c["name"] for c in companies]
+    # 키워드 추출: 한글 2글자 이상 / 영어 2글자 이상 / 숫자 3글자 이상
+    keywords = re.findall(r'[가-힣]{2,}|[A-Za-z]{2,}|\d{3,}', text)[:15]
+    # 종목코드 + 기업명 + 키워드 병합, 중복 제거, 최대 20개
+    seen: set[str] = set()
+    merged: list[str] = []
+    for item in company_codes + company_names + codes + keywords:
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+    keywords = merged[:20]
+    return {
+        "title": text[:200],
+        "body": text,
+        "source": f"텔레그램:{topic}",
+        "url": f"tg:{topic}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}",
+        "keywords": keywords,
+    }
+
+
+async def _flush_buffer():
+    """버퍼를 비워 news_db에 배치 저장."""
+    global _news_buffer
+    async with _buffer_lock:
+        batch = _news_buffer
+        _news_buffer = []
+    if not batch:
         return
+    loop = asyncio.get_event_loop()
     try:
-        from news.news_db import save_news
-        import re
-        # 종목코드 패턴 추출 (6자리 숫자)
-        codes = re.findall(r'\b\d{6}\b', text)
-        # NER로 상장법인명 추출 (Aho-Corasick 기반)
-        from news.ner import extract_companies
-        companies = extract_companies(text)
-        company_codes = [c["code"] for c in companies]
-        company_names = [c["name"] for c in companies]
-        # 키워드 추출: 한글 2글자 이상 / 영어 2글자 이상 / 숫자 3글자 이상
-        keywords = re.findall(r'[가-힣]{2,}|[A-Za-z]{2,}|\d{3,}', text)[:15]
-        # 종목코드 + 기업명 + 키워드 병합, 중복 제거, 최대 20개
-        seen: set[str] = set()
-        merged: list[str] = []
-        for item in company_codes + company_names + codes + keywords:
-            if item not in seen:
-                seen.add(item)
-                merged.append(item)
-        keywords = merged[:20]
-        save_news(
-            title=text[:200],
-            body=text,
-            source=f"텔레그램:{topic}",
-            url=f"tg:{topic}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}",
-            keywords=keywords,
-        )
+        from news.news_db import save_news_batch
+        saved = await loop.run_in_executor(None, save_news_batch, batch)
+        logger.debug("뉴스 배치 저장: %d건 중 %d건 성공", len(batch), saved)
     except Exception as e:
-        logger.debug("news_db 저장 실패: %s", e)
+        logger.warning("뉴스 배치 저장 실패: %s", e)
+
+
+async def _periodic_flush():
+    """주기적으로 버퍼를 flush하는 백그라운드 태스크."""
+    while True:
+        await asyncio.sleep(_FLUSH_INTERVAL_SEC)
         try:
-            import traceback
-            from telegram_bot.sender import send_error_alert
-            send_error_alert(f"channel_reader 뉴스 저장 실패 ({topic})", e, traceback.format_exc())
-        except Exception:
-            pass
+            await _flush_buffer()
+        except Exception as e:
+            logger.warning("주기적 flush 오류: %s", e)
 
 
 async def start_channel_reader():
@@ -192,7 +258,7 @@ async def start_channel_reader():
     async def on_new_message(event):
         try:
             topic = id_to_topic.get(event.chat_id)
-            if topic:
+            if topic and _check_daily_cap(topic):
                 await _handle_channel_message(event, topic)
         except Exception as e:
             logger.error("이벤트 처리 오류: %s", e)
@@ -207,12 +273,18 @@ async def start_channel_reader():
 
 
 async def _handle_channel_message(event, topic: str):
-    """채널 메시지 → news_db에 저장만. 유저에게 직접 전송 안 함."""
+    """채널 메시지 → 버퍼에 추가 (배치 저장). 유저에게 직접 전송 안 함."""
     global _last_seen_flush_ts
     try:
         message_text = event.message.text or ""
         if message_text:
-            _save_to_news_db(message_text, topic)
+            item = _build_news_item(message_text, topic)
+            if item:
+                async with _buffer_lock:
+                    _news_buffer.append(item)
+                    should_flush = len(_news_buffer) >= _BUFFER_MAX_SIZE
+                if should_flush:
+                    await _flush_buffer()
             now = datetime.now(timezone.utc)
             now_ts = now.timestamp()
             # 메시지 폭주 시 디스크 쓰기 과부하 방지 (최대 5초에 1회 flush)
@@ -237,4 +309,11 @@ def run_channel_reader():
     except KeyboardInterrupt:
         pass
     finally:
+        # 종료 시 남은 버퍼 강제 저장
+        if _news_buffer:
+            try:
+                from news.news_db import save_news_batch
+                save_news_batch(_news_buffer)
+            except Exception as e:
+                logger.warning("종료 시 버퍼 저장 실패: %s", e)
         loop.close()

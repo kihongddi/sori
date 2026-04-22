@@ -188,6 +188,15 @@ def _call_ai(system: str, user: str, max_tokens: int = 400) -> str:
         except Exception as e:
             logger.error("Gemini 실패: %s", e)
 
+    # 3사 모두 실패
+    try:
+        from telegram_bot.sender import send_error_alert
+        send_error_alert(
+            "AI API 전체 실패 (OpenRouter→Groq→Gemini)",
+            Exception("3개 AI 모두 응답 실패 또는 반환값 없음"),
+        )
+    except Exception:
+        pass
     return None
 
 

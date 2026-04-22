@@ -33,6 +33,13 @@ from config import KIWOOM_APP_KEY, KIWOOM_SECRET_KEY
 _CALL_INTERVAL = 0.3   # 초
 _last_call_ts: float = 0.0
 
+# Circuit Breaker — 연쇄 실패 방지
+_CIRCUIT_FAILURE_THRESHOLD = 3
+_CIRCUIT_RECOVERY_TIMEOUT = 300  # 5분
+_circuit_failure_count = 0
+_circuit_last_failure = 0.0
+_circuit_open = False
+
 logger = logging.getLogger("sori.stock.kiwoom_api")
 
 _HOST = "https://api.kiwoom.com"
@@ -123,8 +130,26 @@ def _parse_float(val) -> float:
 
 def _call(api_id: str, endpoint: str, data: dict,
           cont_yn: str = "N", next_key: str = "") -> dict:
-    """키움 REST API 공통 호출 (호출 간격 보장으로 429 방지)."""
-    global _last_call_ts
+    """
+    키움 REST API 공통 호출.
+    - 호출 간격 보장 (429 방지)
+    - Circuit Breaker: 3회 연속 실패 시 5분간 차단 → fallback 유도
+    """
+    global _last_call_ts, _circuit_failure_count, _circuit_last_failure, _circuit_open
+
+    # ── Circuit Breaker 체크 ──────────────────────
+    if _circuit_open:
+        if _time.time() - _circuit_last_failure > _CIRCUIT_RECOVERY_TIMEOUT:
+            _circuit_open = False
+            _circuit_failure_count = 0
+            logger.info("키움 API Circuit Breaker 복구 — 재시도")
+        else:
+            remaining = int(_CIRCUIT_RECOVERY_TIMEOUT - (_time.time() - _circuit_last_failure))
+            raise RuntimeError(
+                f"키움 API Circuit Breaker OPEN ({api_id}) — {remaining}초 후 복구"
+            )
+
+    # ── Rate Limit 간격 보장 ──────────────────────
     elapsed = _time.time() - _last_call_ts
     if elapsed < _CALL_INTERVAL:
         _time.sleep(_CALL_INTERVAL - elapsed)
@@ -138,27 +163,49 @@ def _call(api_id: str, endpoint: str, data: dict,
         "next-key": next_key,
         "api-id": api_id,
     }
-    for _attempt in range(3):
-        res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
-        if res.status_code == 429:
-            wait = int(res.headers.get("Retry-After", "3"))
-            logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/3]", api_id, wait, _attempt + 1)
-            _time.sleep(min(wait, 10))
-            continue
-        res.raise_for_status()
-        break
-    body = res.json()
+    try:
+        for _attempt in range(3):
+            res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
+            if res.status_code == 429:
+                wait = int(res.headers.get("Retry-After", "3"))
+                logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/3]", api_id, wait, _attempt + 1)
+                _time.sleep(min(wait, 10))
+                continue
+            res.raise_for_status()
+            break
+        body = res.json()
 
-    rc = body.get("return_code")
-    if str(rc) not in ("0", "None"):
-        logger.warning("키움 API %s 오류: [%s] %s", api_id, rc, body.get("return_msg", ""))
+        rc = body.get("return_code")
+        if str(rc) not in ("0", "None"):
+            logger.warning("키움 API %s 오류: [%s] %s", api_id, rc, body.get("return_msg", ""))
 
-    # 연속조회 키를 헤더에서 body로 병합 (편의)
-    for hk in ("cont-yn", "next-key"):
-        if hk in res.headers:
-            body[hk] = res.headers[hk]
+        # 연속조회 키를 헤더에서 body로 병합 (편의)
+        for hk in ("cont-yn", "next-key"):
+            if hk in res.headers:
+                body[hk] = res.headers[hk]
 
-    return body
+        # 성공 → Circuit Breaker 리셋
+        _circuit_failure_count = 0
+        return body
+
+    except Exception as e:
+        _circuit_failure_count += 1
+        if _circuit_failure_count >= _CIRCUIT_FAILURE_THRESHOLD:
+            _circuit_open = True
+            _circuit_last_failure = _time.time()
+            logger.error(
+                "키움 API Circuit Breaker OPEN (%s) — %d회 연속 실패",
+                api_id, _circuit_failure_count,
+            )
+            try:
+                from telegram_bot.sender import send_error_alert
+                send_error_alert(
+                    f"키움 API Circuit Breaker OPEN ({api_id})",
+                    Exception(f"{_circuit_failure_count}회 연속 실패: {e}"),
+                )
+            except Exception:
+                pass
+        raise
 
 
 def _call_all(api_id: str, endpoint: str, data: dict, list_key: str = "list") -> list:

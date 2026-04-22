@@ -44,6 +44,9 @@ def _tg_url():
 _ERROR_COOLDOWN_SECONDS = 60
 _error_last_sent: dict[str, float] = {}
 
+_STATUS_COOLDOWN_SECONDS = 60
+_status_last_sent: dict[str, float] = {}
+
 
 def send_error_alert(context: str, error: Exception, tb_str: str = ""):
     """
@@ -65,6 +68,21 @@ def send_error_alert(context: str, error: Exception, tb_str: str = ""):
         f"<code>{detail}</code>"
         f"{tb_part}"
     )
+    send_message(text)
+
+
+def send_status_alert(context: str, text: str):
+    """
+    상태 알림 (오류 아님) — 상한 도달, 0건 결과 등.
+    동일 context는 1분에 1번만 전송 (쿨다운)
+    """
+    import time
+    now = time.time()
+    last = _status_last_sent.get(context, 0)
+    if now - last < _STATUS_COOLDOWN_SECONDS:
+        logger.info("상태 알림 쿨다운 (%s)", context)
+        return
+    _status_last_sent[context] = now
     send_message(text)
 
 

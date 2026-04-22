@@ -24,6 +24,7 @@ _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 
 IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+BOT_ROLE = os.getenv("BOT_ROLE", "full")  # full | news | alert
 
 
 def _run_sync(func, *args):
@@ -268,6 +269,23 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 f"{filter_summary}"
             )
             return
+
+        # 3-1. 추천 종목별 뉴스 수집 → search_news(stock_name)로 찾을 수 있게
+        # 테마 뉴스만으론 종목명 검색 시 결과가 안 나오므로, 종목명으로 직접 수집
+        try:
+            from news.theme_news import collect_news_for_stock
+            stock_tasks = []
+            for s in main_stocks + high_risk:
+                name = s.get("name", "")
+                theme = s.get("theme", "")
+                if name:
+                    stock_tasks.append(
+                        loop.run_in_executor(None, lambda n=name, t=theme: collect_news_for_stock(n, t, limit=5))
+                    )
+            stock_counts = await asyncio.gather(*stock_tasks) if stock_tasks else []
+            logger.info("종목별 뉴스 수집 완료: %d건 → news_db", sum(c for c in stock_counts if isinstance(c, int)))
+        except Exception as _e:
+            logger.warning("종목별 뉴스 수집 실패 (계속 진행): %s", _e)
 
         # 4. 오늘 상승 테마 요약 헤더
         theme_summary = "\n".join(
@@ -542,23 +560,45 @@ def setup_jobs(application):
     job_queue = application.job_queue
     env_label = "Railway" if IS_RAILWAY else "로컬"
 
-    if IS_RAILWAY:
-        # Railway 전용: 뉴스 수집, 브리핑, 추천, 피드백
-        job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
-        job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-        job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
-        job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-        logger.info("Railway 뉴스봇 잡 등록 완료 (브리핑/추천/피드백)")
-    else:
-        # 로컬 전용: 실시간 알림만 (Kiwoom API)
+    if BOT_ROLE == "alert":
+        # 실시간 알림 전용 (로컬 PC 권장)
         job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
-        logger.info("로컬 알림봇 잡 등록 완료 (실시간 알림 전용)")
+        logger.info("알림봇 잡 등록 완료 (실시간 알림 전용)")
+        print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 역할=alert, 평일만 실행)")
+        print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
 
-    print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 평일만 실행)")
-    if IS_RAILWAY:
+    elif BOT_ROLE == "news":
+        # 뉴스/브리핑/피드백 전용 (추천 제외)
+        job_queue.run_daily(job_morning_review, time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+        job_queue.run_daily(job_noon_feedback,  time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
+        job_queue.run_daily(job_news_digest,    time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+        logger.info("뉴스봇 잡 등록 완료 (브리핑/피드백, 추천 제외)")
+        print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 역할=news, 평일만 실행)")
+        print("   - 07:00 아침 뉴스 요약")
+        print("   - 12:00 정오 피드백")
+        print("   - 14:50 뉴스 다이제스트")
+
+    else:
+        # full: 전체 기능
+        if IS_RAILWAY:
+            job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+            job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
+            job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+            job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
+            logger.info("Railway full 봇 잡 등록 완료 (브리핑/추천/피드백)")
+        else:
+            # 로컬 full도 실시간 알림 + 추천을 같이 등록할 수 있음
+            job_queue.run_repeating(job_realtime_alerts, interval=300, first=10, name="실시간알림")
+            job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+            job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
+            job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
+            job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
+            logger.info("로컬 full 봇 잡 등록 완료 (실시간알림 + 브리핑/추천/피드백)")
+
+        print(f"✅ 자동 스케줄 등록 완료! ({env_label}, 역할=full, 평일만 실행)")
         print("   - 07:00 아침 뉴스 요약")
         print("   - 12:00 정오 피드백")
         print("   - 14:50 뉴스 다이제스트")
         print("   - 15:00 오버나이트 스윙 추천")
-    else:
-        print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")
+        if not IS_RAILWAY:
+            print("   - 09:00~15:30 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 5분간격)")

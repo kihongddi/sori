@@ -7,6 +7,7 @@
 #
 # 주의: 네이버 뉴스 검색은 인증 불필요 (공개 검색)
 
+import html
 import logging
 import requests
 from bs4 import BeautifulSoup
@@ -40,7 +41,21 @@ def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
         soup = BeautifulSoup(res.text, "html.parser")
         items = []
 
-        for item in soup.select("div.news_area")[:limit]:
+        news_areas = soup.select("div.news_area")
+        if not news_areas:
+            logger.warning("네이버 뉴스 검색 결과 없음 (%s) — HTML 구조 변경 가능성", query)
+            try:
+                from telegram_bot.sender import send_status_alert
+                send_status_alert(
+                    f"naver_news_empty:{query}",
+                    f"📭 <b>[뉴스 검색 0건]</b> 네이버 검색: <code>{html.escape(query)}</code>\n"
+                    f"결과가 0건입니다. HTML 구조 변경 또는 검색어 문제 가능성."
+                )
+            except Exception:
+                pass
+            return []
+
+        for item in news_areas[:limit]:
             title_tag = item.select_one("a.news_tit")
             desc_tag  = item.select_one("div.dsc_wrap")
             if not title_tag:
@@ -51,9 +66,16 @@ def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
             if title:
                 items.append({"title": title, "body": body, "url": href})
 
+        logger.debug("네이버 뉴스 검색 성공 (%s): %d건", query, len(items))
         return items
     except Exception as e:
         logger.warning("네이버 뉴스 검색 오류 (%s): %s", query, e)
+        try:
+            import traceback
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"네이버 뉴스 검색 실패 ({query})", e, traceback.format_exc())
+        except Exception:
+            pass
         return []
 
 
@@ -82,6 +104,17 @@ def collect_news_for_theme(theme_name: str, limit: int = 8) -> int:
         if rowid and rowid > 0:
             saved += 1
 
+    if saved == 0 and articles:
+        # 네이버는 찾았는데 save_news에서 중복/실패로 0건
+        try:
+            from telegram_bot.sender import send_status_alert
+            send_status_alert(
+                f"theme_news_zero:{theme_name}",
+                f"⚠️ <b>[테마 뉴스 0건 저장]</b> {theme_name}\n"
+                f"네이버에서 {len(articles)}건 검색했으나 모두 중복/실패."
+            )
+        except Exception:
+            pass
     logger.info("테마 '%s' 뉴스 수집: %d건 저장", theme_name, saved)
     return saved
 

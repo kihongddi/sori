@@ -19,6 +19,9 @@ TELEGRAM_ALERT_BOT_TOKEN = os.getenv("TELEGRAM_ALERT_BOT_TOKEN") or TELEGRAM_BOT
 # Railway 환경 감지
 IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT"))
 
+# 봇 역할 (full: 전체 | news: 뉴스/브리핑/추천 | alert: 실시간 알림만)
+BOT_ROLE = os.getenv("BOT_ROLE", "full")
+
 # 내 텔레그램 채팅 ID (메시지를 받을 곳)
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 

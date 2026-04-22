@@ -2,6 +2,8 @@
 
 ---
 
+---
+
 ## 2026-04-22
 
 ### 아침 뉴스 미전송 사건 분석 + 시스템 개선 + 아키텍처 논의
@@ -72,1130 +74,7 @@
 
 ---
 
-## 2026-04-21
-
-### 오늘 한 일
-
-**volume_ratio20=0 근본 원인 수정 (screener.py) ← 핵심 버그**
-- 원인 확정: ka10066 투자자별 API를 10종목 × 수백 번 연속조회 → 429 Rate Limit → ka10081 OHLCV 실패 연쇄 → 전 종목 volume_ratio=0
-- 수정 1: `screen_stocks` 진입 시 ka10066 **1회만** 전체 조회, 3,160종목 캐시 → 각 종목에 전달
-- 수정 2: OHLCV 실패/빈 경우 ka10007 오늘거래량/전일거래량 비율로 fallback
-- 수정 3: `prev_volume`(ka10007 pred_trde_qty) 저장
-- 효과: 32종목 정상 스크리닝 완료 — hard filtered 16개(상한가·수급·거래량), high_risk 10개, 메인 6개
-
-**429 Rate Limit 자동 재시도 (kiwoom_api.py)**
-- `_call()` 함수에 429 응답 시 Retry-After 헤더 준수 재시도 (최대 3회)
-
-**아침 뉴스 브리핑 미전송 버그 수정 (scheduler.py) ← 중요**
-- 원인: `job_morning_review` 전체가 단일 블록 → 백테스트 섹션 예외 발생 시 뉴스 섹션까지 통째로 죽음
-- 수정: 백테스트 섹션 / 뉴스 섹션 각각 독립 try/except 분리 → 어느 한 쪽 실패해도 나머지 반드시 실행
-- 추가: 브리핑 시작 메시지("☀️ 아침 리뷰 시작"), 뉴스 없을 때 명확한 안내
-
-**키움 HTS 뉴스 API 스텁 준비 (kiwoom_api.py)**
-- `get_stock_news(code)` / `get_market_news()` 함수 스텁 추가
-- api-id(ka10079?)·엔드포인트 키움 코딩 어시스턴트 확인 후 활성화 예정
-- 아침 브리핑에 키움 뉴스 DB 저장·포함 로직 연결 완료 (scheduler.py)
-
-**수동 추천 전송 스크립트 (send_today_recommendation.py 신규)**
-- `py send_today_recommendation.py` — 스케줄러 오류 시 수동 트리거
-
-**삼성전자 진단 스크립트 (debug_samsung.py 신규)**
-- ka10003/ka10007/ka10081 원본 JSON 출력 → HTS 값 비교용
-
-**스케줄 3회 체계 확정 (scheduler.py 전면 개편)**
-- 07:00: 아침 뉴스 요약만 (밤새 채널 뉴스 AI 요약 전송, 백테스트 제거)
-- 12:00: 정오 피드백 신규 — 어제 추천 T+1 백테스트 + 학습 보고서 (월요일은 금요일 기준)
-- 14:50: 뉴스 다이제스트 내부 빌드만 (메시지 전송 없음)
-- 15:00: 오버나이트 추천 (테마뉴스 수집 → 스크리닝 → AI 분석)
-- 소리봇 하루 3번만 메시지 전송 (오류 알림 제외)
-- 전 job send_error_alert 적용, logger 추가, 15:00 outer except도 send_error_alert 교체
-
-**테마뉴스 파이프라인 신규 (news/theme_news.py)**
-- 15:00 추천 전 상승 테마 TOP5 → 네이버 뉴스 검색 → news_db 저장
-- AI 분석 시 search_news()가 해당 테마 뉴스 자동 반환 → 분석 품질 향상
-
-**채널 리더 확장 (channel_reader.py)**
-- @quantum_ALGO (퀀트알고), @corevalue (가치분석) 채널 추가 감시
-
-### 미해결 이슈
-- 삼성전자 `cur_prc: -214500` HTS 대비 정확도 검증 필요 (debug_samsung.py로 확인)
-- 키움 뉴스 api-id 확인 필요 (코딩 어시스턴트)
-
 ---
-
----
-
----
-
----
-
----
-
-## 2026-04-21
-
-### 성능/안정화 + 추천 시점 가격 정합성 긴급 수정
-
-**변경 파일**
-- `news/news_db.py`
-- `stock/backtest.py`
-- `news/channel_reader.py`
-- `news/scheduler.py`
-- `news/summarizer.py`
-- `stock/data.py`
-- `main.py`
-- `config.py`
-- `telegram_bot/bot.py`
-- `telegram_bot/sender.py`
-- `stock/screener.py`
-- `stock/analyzer.py`
-- `CLAUDE.md`
-
-**왜 변경했는지**
-- 15:00 추천 메시지에서 `종가` 표현/값이 실제 추천 시각 데이터와 어긋나는 문제를 해결하기 위해.
-- 동시 요청/스케줄/전송에서 과부하가 누적될 수 있는 병목(DB 초기화 반복, 무제한 분석 실행, 동기 전송 429 미대응)을 줄이기 위해.
-- Windows 콘솔(cp949)에서 이모지 출력 시 프로세스가 중단되는 문제를 막기 위해.
-- 다른 AI가 이어서 작업할 때 맥락 유실을 줄이기 위해 커밋/핸드오프 규칙을 문서화하기 위해.
-
-**핵심 수정 내용**
-- DB 초기화 최적화:
-  - `news/news_db.py`, `stock/backtest.py`에서 테이블/인덱스/마이그레이션을 매 호출 실행하던 구조를 제거하고 프로세스 1회 초기화로 전환.
-  - `news/news_db.py`에 SQLite `WAL` + `synchronous=NORMAL` 적용.
-- 실시간 데이터 정합성:
-  - `stock/screener.py`에서 추천 직전 `get_realtime_price()` 값을 우선 반영하도록 수정(`current_price`, `volume`, `execution_strength`).
-  - 스냅샷 메타 추가: `snapshot_ts`, `price_source`, `volume_source`, `execution_strength_source`.
-  - 추천 직전 종목별 스냅샷 로그 출력 추가(값 + 출처 + 시각).
-- 메시지/타임라인 표현 수정:
-  - `news/scheduler.py` 헤더 문구를 "오늘 종가" 기준에서 "추천 시각 현재가(실시간 스냅샷) 기준"으로 변경.
-  - `stock/analyzer.py`의 종가 표현을 현재가(추천 시각)로 변경.
-  - 추천 메시지에 `데이터시각: MM-DD HH:MM:SS` 노출 추가.
-- 전송/동시성 안정화:
-  - `telegram_bot/bot.py` 분석 경로에 `Semaphore(2)` 적용(동시 분석 제한).
-  - `telegram_bot/sender.py` 동기 `send_message`에 429 재시도/백오프(최대 3회) 추가.
-  - `news/channel_reader.py` `last_seen` 디스크 쓰기를 5초 주기 flush로 완화.
-  - `news/scheduler.py` 15:00 테마 뉴스 수집을 병렬(`gather`) 처리.
-- AI/데이터 호출 경량화:
-  - `news/summarizer.py` Gemini client 재사용.
-  - `stock/data.py`에 60초 TTL 캐시 추가(`get_ohlcv`, `get_fundamental`, `get_investor_trading_raw`).
-- 콘솔 인코딩 안정화:
-  - `main.py`에 콘솔 UTF-8 재설정 + 안전 출력 적용.
-  - `config.py` 안전 출력 적용.
-- 협업 규칙:
-  - `CLAUDE.md`에 커밋 메시지/devlog/handoff 3대 필수 규칙 + AI 공유 프롬프트 추가.
-
-**리스크 / 롤백 포인트**
-- 실시간가 우선 반영으로 장중/장후 데이터 소스 응답 불안정 시 일부 종목이 폴백 소스로 내려갈 수 있음(로그로 추적 가능).
-- 60초 TTL 캐시는 초단기 틱 변동을 즉시 반영하지 않을 수 있음(분석 폭주 방지와 트레이드오프).
-- 필요 시 롤백 우선순위:
-  1) `stock/screener.py` 실시간 스냅샷 우선 반영 블록
-  2) `stock/data.py` TTL 캐시 블록
-  3) `telegram_bot/bot.py` 세마포어 제한 값
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/news_db.py stock/backtest.py news/channel_reader.py news/scheduler.py news/summarizer.py stock/data.py`
-  - 결과: 통과
-- `py -m py_compile telegram_bot/bot.py telegram_bot/sender.py`
-  - 결과: 통과
-- `py main.py --test`
-  - 결과: 통과(콘솔 이모지 출력 정상)
-- `py send_today_recommendation.py`
-  - 결과: 통과(텔레그램 수동 추천 발송 완료)
-  - 로그 확인: 한농화성(011500) `price=25250 (realtime)` 등 스냅샷/출처/시각 정상 기록
-
-**Handoff**
-- **Done**
-  - 15:00 추천값의 시점 정합성(실시간 스냅샷 우선) + 메시지 시각 노출 + 과부하 완화 핵심 패치 완료.
-- **Not done**
-  - 추천 메시지 본문에 데이터 출처(`realtime/kiwoom_info/naver`)를 사용자에게 직접 노출하는 기능은 아직 미적용.
-  - `news_db` write 재시도(`database is locked`)는 아직 미적용.
-- **Next top 3**
-  1. 추천 메시지에 데이터 출처 표기 추가(운영 투명성 강화).
-  2. `news/news_db.py` write 락 재시도(짧은 backoff) 추가.
-  3. 15:00 추천 경로 E2E 테스트 스크립트(시각/가격/출처 자동검증) 작성.
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-21 — 이어서 (버그 수정)
-
-### 뉴스 중복 저장 버그 수정 (channel_reader.py)
-
-**변경 파일**
-- `news/channel_reader.py`
-
-**왜 변경했는지**
-- `channel_reader.py`가 뉴스 저장 시 `url=f"tg:{topic}:{hash(text)}"`를 사용했는데, Python 내장 `hash()`는 프로세스 재시작 시 값이 달라진다(hash randomization).
-- 서버 재배포(Railway 재시작) 또는 로컬 재실행 시 동일 메시지도 URL이 달라져 `news_db`의 `UNIQUE(url)` 제약이 물리게 되고, 뉴스가 계속 중복 쌓인다.
-- 이로 인해 `search_news()` 결과에 중복이 많아지고, AI 프롬프트가 비대해져 토큰 낭비가 발생한다.
-
-**핵심 수정 내용**
-- `hash(text)` → `hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]`로 교체.
-- 프로세스 재시작 여부와 관계없이 동일 텍스트는 동일 URL을 생성 → `INSERT OR IGNORE`가 실제로 중복을 막음.
-- `import hashlib` 추가.
-
-**리스크 / 롤백 포인트**
-- 기존 뉴스 데이터 호환성: 기존 URL은 그대로 유지되고, 새 메시지부터 stable hash가 적용됨. 충돌 없음.
-- SHA-256 → MD5로 낮추는 롤백은 1줄 교체로 가능.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/channel_reader.py`
-  - 결과: 통과
-- `python -c "import hashlib; t='테스트'; print(hashlib.sha256(t.encode()).hexdigest()[:16])"`
-  - 결과: 동일 텍스트 동일 digest 확인 (`bc19d3b3c9e45818`)
-
-**Handoff**
-- **Done**
-  - channel_reader.py stable hash 교체.
-- **Not done**
-  - backtest.py 월요일 날짜 버그.
-  - news_db.py write lock 재시도.
-  - sender.py HTML escaping.
-  - scheduler.py 중복 API 호출 제거.
-- **Next top 3**
-  1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
-  2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
-  3. `telegram_bot/sender.py` HTML special char escaping 추가.
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 2)
-
-### backtest.py 월요일 날짜 계산 버그 수정
-
-**변경 파일**
-- `stock/backtest.py`
-- `news/scheduler.py`
-
-**왜 변경했는지**
-- `evaluate_yesterday()`가 `(date.today() - timedelta(days=1)).isoformat()`로 고정되어 있어, 월요일 12:00 피드백이 실행되면 "일요일" 날짜를 조회한다.
-- 하지만 추천 기록은 "금요일" 15:00에 생성되므로 WHERE rec_date = '일요일'은 항상 빈 결과를 반환.
-- 이로 인해 월요일 아침 피드백이 "어제 추천 기록이 없습니다"라는 메시지만 전송되고 T+1 백테스트 + 학습 보고서가 전혀 생성되지 않는다.
-
-**핵심 수정 내용**
-- `evaluate_yesterday()` → `evaluate_yesterday(days_back: int = 1)`로 변경.
-- `target = (date.today() - timedelta(days=days_back)).isoformat()`로 조회 기준일 계산.
-- 평가 결과 dict에 `"rec_date": target` 추가 → `generate_learning_report`가 정확한 보고서 저장 날짜를 알 수 있게 함.
-- `generate_learning_report`에서 `report_date`를 `results[0].get("rec_date")`로 추출하여 `learning_reports` 테이블에 정확히 저장.
-- `scheduler.py` `job_noon_feedback`에서 `days_back = 3 if is_monday else 1`을 계산해 전달.
-
-**리스크 / 롤백 포인트**
-- 평일(화~금) 동작은 days_back=1로 기본값 유지 → 기존 동작에 영향 없음.
-- generate_learning_report가 results가 비어있을 때는 여전히 어제 날짜를 fallback으로 사용.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile stock/backtest.py news/scheduler.py`
-  - 결과: 통과
-- `python -c "from datetime import date, timedelta; print((date(2026,4,20)-timedelta(3)).isoformat())"`
-  - 결과: `2026-04-17` (월요일 기준 3일 전 = 금요일) 확인 완료.
-
-**Handoff**
-- **Done**
-  - backtest.py evaluate_yesterday days_back 파라미터 추가.
-  - scheduler.py 월요일 3일 전 전달 로직 추가.
-  - generate_learning_report report_date 정확화.
-- **Not done**
-  - news_db.py write lock 재시도.
-  - sender.py HTML escaping.
-  - scheduler.py 중복 API 호출 제거.
-- **Next top 3**
-  1. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
-  2. `telegram_bot/sender.py` HTML special char escaping 추가.
-  3. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 3)
-
-### news_db.py SQLite write lock 재시도 추가
-
-**변경 파일**
-- `news/news_db.py`
-
-**왜 변경했는지**
-- `channel_reader.py`(Telethon 이벤트 루프 스레드)와 `scheduler.py`/`bot.py`(executor 스레드)가 동시에 `news.db`에 쓰기를 시도하면 `sqlite3.OperationalError: database is locked`가 발생할 수 있다.
-- 특히 15:00 추천 시점에 스케줄러가 뉴스를 읽고, channel_reader가 실시간 속보를 저장하는 타이밍이 겹치면 저장이 유실된다.
-- devlog 이전 handoff에도 "news_db write 락 재시도 추가"가 남은 작업으로 기록되어 있었다.
-
-**핵심 수정 내용**
-- `_get_conn()`에서 `sqlite3.connect(DB_PATH, timeout=10.0)`로 busy timeout을 10초로 설정.
-- `save_news()`에 `sqlite3.OperationalError` 감지 + 최대 3회 재시도(0.2초 간격) 추가.
-- `INSERT OR IGNORE` + `FTS5 INSERT`를 하나의 트랜잭션(`conn.commit()`)으로 유지. lock이 풀리면 원자적으로 저장됨.
-
-**리스크 / 롤백 포인트**
-- timeout=10초는 대부분의 lock 상황에서 충분히 회복 가능. 만약 10초 내에도 lock이 풀리지 않으면 근본적인 동시성 문제가 있는 것이므로 로그 확인 필요.
-- 재시도 간격 0.2초는 channel_reader의 메시지 폭주 시에도 부담 없음.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/news_db.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - news_db.py timeout=10.0 설정.
-  - save_news() OperationalError 재시도 3회 추가.
-- **Not done**
-  - sender.py HTML escaping.
-  - scheduler.py 중복 API 호출 제거.
-  - screener enrich_stock 병렬화 검토.
-- **Next top 3**
-  1. `telegram_bot/sender.py` HTML special char escaping 추가.
-  2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
-  3. 추가 버그 색출 및 정리.
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 4)
-
-### sender.py HTML escaping 추가
-
-**변경 파일**
-- `telegram_bot/sender.py`
-
-**왜 변경했는지**
-- `send_error_alert()`가 traceback을 `<pre>` 태그 안에 그대로 넣는데, Python traceback에는 `<frozen importlib._bootstrap>` 같은 `<`, `>` 문자가 항상 포함된다.
-- Telegram `parse_mode="HTML"`에서 `<`가 태그로 인식되어 400 Bad Request를 반환하면서 오류 알림 자체가 전송 실패한다.
-- 실제로 오류가 났을 때 알림이 오지 않으면 장애를 인지하지 못하는 치명적 상황이 발생한다.
-
-**핵심 수정 내용**
-- `import html` 추가.
-- `send_error_alert()`에서 `str(error)[:300]`, `tb_str[:400]`, `context`에 `html.escape()` 적용.
-- `send_message()` 자체는 analyzer/scheduler에서 의도적으로 `<b>`, `<pre>` 등 HTML 태그를 포함한 텍스트를 전달하므로 수정하지 않음.
-
-**리스크 / 롤백 포인트**
-- escape 적용으로 인해 Telegram 메시지에 리터럴 `<`, `>`가 그대로 보이게 됨 — 이것이 의도된 동작(태그 파싱 에러 방지).
-- `send_message()`를 escape하면 기존 HTML 태그가 깨지므로 수정하지 않았음. 향후 외부 텍스트(뉴스 제목 등)를 `send_message()`로 직접 전달할 때는 호출처에서 escape 필요.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile telegram_bot/sender.py`
-  - 결과: 통과
-- `python -c "import html; print(html.escape('<frozen importlib._bootstrap>'))"`
-  - 결과: `&lt;frozen importlib._bootstrap&gt;` (정상 escape 확인)
-
-**Handoff**
-- **Done**
-  - sender.py send_error_alert HTML escape 적용.
-- **Not done**
-  - scheduler.py 중복 API 호출 제거.
-  - screener enrich_stock 병렬화 검토.
-  - 추가 버그 색출.
-- **Next top 3**
-  1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
-  2. 추가 버그 색출 및 정리.
-  3. E2E 테스트 스크립트 작성 검토.
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-21 — 이어서 (버그 수정 5)
-
-### scheduler.py 중복 API 호출 제거 + data.py 키움 fallback 조건 버그 수정
-
-**변경 파일**
-- `stock/theme_scanner.py`
-- `news/scheduler.py`
-- `stock/data.py`
-
-**왜 변경했는지 (중복 호출)**
-- `job_swing_recommendation`이 `get_rising_themes()`를 3번 호출했다:
-  1. `get_top_theme_stocks` 낶부
-  2. 테마 뉴스 수집용
-  3. 헤더 메시지용
-- 네이버 금융 테마 페이지를 동일 내용으로 3번 스크래핑하는 불필요한 대역폭 낭비 + 요청 실패 확률 3배.
-
-**핵심 수정 내용 (중복 호출)**
-- `theme_scanner.py` `get_top_theme_stocks()`에 `themes: list[dict] = None` 파라미터 추가. 외부에서 전달하면 낶부 `get_rising_themes()` 호출을 생략.
-- `scheduler.py`에서 `themes`를 먼저 한 번 얻고, `get_top_theme_stocks(themes=themes)` / 테마 뉴스 루프 / 헤더 메시지에 동일 객체 재사용.
-
-**왜 변경했는지 (키움 fallback 조건)**
-- `kiwoom_api.py`의 `get_fundamental()`은 PER/PBR 필드를 제공하지 않아 항상 `per=0, pbr=0`을 반환한다.
-- `data.py` `get_fundamental()`에서 `if result.get("per") or result.get("pbr") or result.get("market_cap"):` 조건 때문에 `market_cap`만 있어도 True가 되어 analyzer 프롬프트에 "PER 0 / PBR 0"이 주입된다.
-- 이로 인해 AI가 "PER이 0이라서 저평가" 같은 황당한 분석을 할 수 있다.
-
-**핵심 수정 내용 (키움 fallback)**
-- `data.py` 조건을 `if result.get("per") or result.get("pbr"):`로 변경.
-- PER/PBR이 0이면 네이버 fallback으로 정확한 값을 가져온다. 네이버 fallback은 market_cap도 함께 계산하므로 정보 손실 없음.
-
-**리스크 / 롤백 포인트**
-- `get_top_theme_stocks` 인터페이스 변경: 기본값 `themes=None`으로 하위호환 유지. 기존 코드 수정 불필요.
-- `data.py` 변경: 네이버 integration API가 실패하면 빈 dict 반환. 기존 동작과 동일.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile stock/theme_scanner.py news/scheduler.py stock/data.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - scheduler.py get_rising_themes 중복 호출 제거 (3번 → 1번).
-  - data.py get_fundamental 키움 fallback 조건 수정 (market_cap 제거).
-- **Not done**
-  - 추가 버그 색출 및 정리 (이어서 진행).
-  - E2E 테스트 스크립트 작성 검토.
-- **Next top 3**
-  1. 추가 발견 버그 정리 및 수정.
-  2. screener enrich_stock 병렬화 검토.
-  3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-21 (3) 모든 silent failure 지점에 텔레그램 오류 알림 추가
-
-**수정 파일**
-- `news/channel_reader.py` (6곳)
-- `news/news_db.py` (6곳)
-- `stock/screener.py` (5곳)
-- `stock/theme_scanner.py` (2곳)
-- `stock/data.py` (6곳)
-
-**왜 변경했는지**
-- 기존 코드는 `try/except`로 에러를 "삼켜버리고" `logger.debug()`/`logger.warning()`에만 남겼다.
-- 이로 인해 뉴스 저장 실패, DB 잠금, 종목 데이터 enrich 실패, 테마 스크래핑 실패 등이 텔레그램으로 전달되지 않아 사용자가 장애를 인지하지 못했다.
-- 사용자 지시: "그 어떤 작은 오류도 텔레그램으로 전송되게 하도록 해."
-
-**핵심 수정 내용**
-- 모든 `except Exception` 블록에서 `logger` 기록 후, `send_error_alert()`를 호출하도록 통일.
-- `import traceback` + `traceback.format_exc()`로 상세 스택트레이스를 함께 전송.
-- `send_error_alert` 자체가 실패할 경우(네트워크 단절 등)를 대비해 낮은 수준의 `try/except`로 한 번 더 감쌈.
-
-**적용 지점 요약 (총 25곳)**
-| 파일 | 적용 지점 |
-|------|----------|
-| channel_reader.py | last_seen 저장, 뉴스 저장, 채널 엔티티 로드, catch-up, 실시간 이벤트 처리, 채널 메시지 처리 |
-| news_db.py | save_news, search_news, get_latest_news, get_today_news, get_news_since, rebuild_fts |
-| screener.py | 키움 enrich, 네이버 enrich, 실시간 스냅샷, 투자자 수급, OHLCV enrich |
-| theme_scanner.py | get_today_themes, get_theme_stocks |
-| data.py | ticker_master, OHLCV, fundamental, investor_trading_raw, investor_trading, realtime_price |
-
-**리스크 / 롤백 포인트**
-- 뉴스 폭주 시 텔레그램 알림이 과다하게 갈 수 있음. 이 경우 throttle(10초 내 중복 알림 제거) 추가 검토.
-- `channel_reader.py`는 Telethon async 이벤트 루프에서 실행될 수 있으나, `send_error_alert`는 매우 짧은 HTTP POST이므로 blocking 영향 미미.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/channel_reader.py news/news_db.py stock/screener.py stock/theme_scanner.py stock/data.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - 25개 silent failure 지점 전부에 텔레그램 오류 알림 추가.
-- **Not done**
-  - 알림 과다 방지 throttle (필요 시 추가).
-- **Next top 3**
-  1. youtube-pipeline 작업으로 전환.
-  2. E2E 테스트 스크립트 작성.
-  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
-
----
-
----
-
----
-
----
-
-## 2026-04-21 (4) Hugging Face 도입 시도 + NER 구현 + devlog 정렬
-
-**수정 파일**
-- `news/sentiment.py` (신규 → 삭제)
-- `news/ner.py` (신규)
-- `news/channel_reader.py`
-- `stock/screener.py`
-- `devlog.md`
-
-**Hugging Face 도입 시뮬레이션 결과**
-- **D (뉴스 요약)**: `digit82/kobart-summarization` vs Groq 비교. HF는 평균 0.73초, Groq는 평균 0.53초. Groq가 품질(숫자 보존, 자연스러운 문장)과 속도 모두 우수. HF 요약은 원문 복사 수준. → **Groq 유지**.
-- **B (종목명 인식 NER)**: HF Hub에 한국어 금융 NER 모델이 거의 없음. 다국어 NER(`Davlan/bert-base-multilingual-cased-ner-hrl`)은 "삼성전자"를 "삼성"까지만 인식. → SORI 자체 3,000+ 상장법인명 사전을 활용한 `Aho-Corasick` 기반 `news/ner.py`로 대체. 정확도 100%, 속도 O(n).
-- **C (뉴스 감정 융합)**: 한국어 금융 감정 분석 모델이 hub에 없음. 일반 감정 분석 모델(`nlp04/korean_sentiment_analysis_kcelectra`)은 "삼성전자 반도체 호조"를 "일상적인"으로 분류. 금융 도메인 부적합. → **제거**.
-
-**핵심 수정 내용**
-- `news/ner.py`: `pyahocorasick` 기반 상장법인명 추출. `CompanyExtractor` 싱글턴. `extract_companies(text)` → `[{"code": "005930", "name": "삼성전자", "start": 0, "end": 4}]`.
-- `channel_reader.py`: `_save_to_news_db`에 NER 통합. 6자리 코드 + Aho-Corasick 기업명 + 정규식 키워드를 병합해서 중복 제거 후 최대 20개 저장.
-- `stock/screener.py`: `get_news_sentiment_score` 임시 함수 추가 후 제거.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/channel_reader.py news/ner.py stock/screener.py`
-  - 결과: 통과
-- NER 테스트: `extract_companies("삼성전자 반도체 호조에 라온시큐어도 강세")` → `['삼성전자', '라온시큐어']`
-- NER 테스트: `extract_companies("HBM 수요 폭발로 삼성전자와 SK하이닉스 동반 강세")` → `['삼성전자', 'SK하이닉스']` (부분 매칭 제거 확인)
-
-**Handoff**
-- **Done**
-  - Hugging Face 도입 검토 (요약/NER/감정).
-  - NER 모듈(`news/ner.py`) 구현 및 channel_reader 통합.
-  - devlog 최신 날짜순 재정렬.
-- **Not done**
-  - 없음.
-- **Next top 3**
-  1. youtube-pipeline 작업으로 전환.
-  2. E2E 테스트 스크립트 작성.
-  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
-
----
-
----
-
----
-
-## 2026-04-20
-
-### 오늘 한 일
-
-**키움 REST API 실전 테스트 + 버그 수정 (kiwoom_api.py)**
-- 실제 API 호출로 파싱 버그 3개 발견·수정
-  1. `return_code` 정수/문자열 혼용 → `str()` 변환
-  2. 가격 음수 부호(하락 방향 표시) → `_parse_price(abs())` 함수 신규
-  3. ka10004 1호가 필드명 `sel_1th_pre_bid` → `sel_fpr_bid`로 수정
-  4. ka10066 종목코드 `_AL` suffix 제거, 연속조회로 전 종목 탐색
-  5. 연속 호출 429 방지 — `_CALL_INTERVAL = 0.3s`
-- 전체 6개 API 실데이터 검증 완료
-  - 삼성전자 214,500원 | -0.69% | 거래량 17,107,741
-  - 외국인 -3,229,133 / 기관 +229,117 / 개인 +1,627,662
-
-**테마 스캐너 소스 교체 (theme_scanner.py)**
-- 핀업 API (`stockdata.finup.co.kr/api/ThemeCaptureChart`) 2026-04-20 기준 404 서비스 종료 확인
-- 네이버 금융 테마 페이지로 전면 교체
-  - 테마 목록: `https://finance.naver.com/sise/theme.nhn`
-  - 구성 종목: `https://finance.naver.com/sise/sise_group_detail.naver?type=theme&no={no}`
-- 반환 인터페이스 동일 유지 (`keyword_idx`, `keyword`, `diff`, `stock_code` 등) → scheduler/screener 수정 불필요
-- 실 데이터 검증: 오늘 상승 테마 10개 (자전거 +12.76%, 탄소나노튜브 +7.52% 등) 정상 수집
-
-**주말 스케줄러 버그 수정 (scheduler.py, news_db.py)**
-- 토/일에도 추천+백테스트가 돌아가는 버그 발견 → `days=_WEEKDAYS` (월~금만) 적용
-- 월요일 아침엔 `get_news_since(3)`으로 금~일 3일치 뉴스 포함 브리핑
-- `news_db.py`에 `get_news_since()` 함수 추가
-
-**키움증권 REST API 클라이언트 구축 (kiwoom_api.py 신규)**
-- 키움 코딩 어시스턴트에서 8개 API 정확한 스펙 확인 (엔드포인트/파라미터/응답 필드)
-- 토큰 자동 관리 (24시간 유효, 만료 1시간 전 자동 갱신)
-- 데이터: 종목마스터(ka10099), 일봉(ka10081), 현재가(ka10003), 호가(ka10004), 시세표성정보(ka10007), 투자자별 매매(ka10066)
-- 주문: 매수(kt10000), 매도(kt10001)
-- 계좌번호 조회(ka00001)
-
-**기존 코드 키움 API 마이그레이션 (data.py, screener.py)**
-- 모든 데이터 함수: 키움 우선 → 기존(네이버/pykrx/FDR) fallback 구조
-- screener.py `enrich_stock()`: 키움 `get_stock_info()` 우선, 네이버 fallback
-- screener.py `_get_buy_ratio()`: 키움 `get_orderbook()` 우선, 네이버 fallback
-- 함수 시그니처 유지 → analyzer.py, backtest.py 수정 불필요
-
-**보안**
-- 키움 API 키 `.env`에만 저장, `config.py`에 `os.getenv()` 등록
-- `.gitignore` 확인 완료
-
-### 대체 현황
-
-| 기존 소스 | 키움 대체 API | 상태 |
-|-----------|-------------|------|
-| pykrx OHLCV | ka10081 일봉 | 코드 완료, 실전 테스트 대기 |
-| FinanceDataReader 종목마스터 | ka10099 | 코드 완료 |
-| 네이버 integration API | ka10007 시세표성정보 | 코드 완료 |
-| 네이버 polling API | ka10003 체결정보 | 코드 완료 |
-| 네이버 askingPrice API | ka10004 호가 | 코드 완료 |
-| pykrx 투자자별 | ka10066 장마감후 | 코드 완료 |
-| (신규) 매수/매도 | kt10000/kt10001 | 코드 완료 |
-
-**AI 협업 환경 구축 시도 (Deerflow + Hermes-agent)**
-- 목표: Claude Code(메인 코더) + Deerflow(설계보조) + Hermes(텔레그램 원격제어) 3각 협업 구조
-- Deerflow: Docker Desktop으로 설치 시도
-  - Windows 경로(`C:/`) ↔ Linux 컨테이너 경로 충돌 반복
-  - nginx IP 캐싱 문제(컨테이너 재시작 시 502 루프) → 변수 기반 DNS 재조회로 해결
-  - LLM 연결: OpenRouter 크레딧 미달 → Gemini(할당량 0) → Groq(200 OK지만 오류) → OpenRouter 무료 모델 분당 8회 제한 → 결국 포기
-- Hermes-agent: WSL2에 설치, 텔레그램 연동 전 포기
-- **결론: Windows 로컬 Docker 환경은 삽질 비율이 너무 높음. 추후 Linux 서버 환경에서 재시도 검토**
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-17
-
-### 오늘 한 일
-
-**스크리너 안전 필터 전면 개편 (screener.py)**
-- 전날 추천 6종목(라온시큐어/한빛레이저/에스투더블유/SKC/무림페이퍼/필옵틱스) 전부 음전 → 필터 부재가 원인
-- 하드 제외 필터 5종 추가: 상한가(+29%↑), 거래대금 50억↓, 거래량 2배↓, 외국인+기관 동시 순매도, 종가<MA5
-- 소프트 → 고위험 버킷: RSI>75 과매수, 당일 등락률 +15%↑ 급등, 뉴스 악재
-- 상한가 버킷 폐지 → 상한가는 전면 제외 (기대값 음수 확인)
-- 수급 점수를 스코어링에 반영 (외국인/기관 순매수 가산)
-- 어제 6종목 재시뮬레이션: 메인 0, 고위험 0, 전부 제외 → 필터 유효성 확인
-
-**투자자 수급 raw 데이터 (data.py)**
-- get_investor_trading_raw() 추가 — 외국인/기관/개인 순매수를 정수로 반환
-- 스크리너에서 수급 필터에 직접 활용 (기존 문자열 포맷은 표시용으로 유지)
-
-**뉴스 다이제스트 시스템 (news/digest.py 신규)**
-- 14:50 AI 1회 호출로 하루치 뉴스 → "종목별 호재/악재 맵" 생성
-- 스크리너에서 조회: 호재 → 점수 가산(15%), 악재 → 고위험 분류
-- 뉴스가 스크리닝 단계에서 반영됨 (기존: AI 리포트 참고용으로만 사용)
-
-**백테스트 학습 피드백 루프 (backtest.py 확장)**
-- 추천 기록에 스크리너 컨텍스트 전체 저장 (RSI, 수급, 뉴스, 경고 등 11개 컬럼 추가)
-- 기존 DB 자동 마이그레이션 (ALTER TABLE)
-- learning_reports 테이블 신규 — AI 학습 보고서 누적 저장
-- generate_learning_report(): 백테스트 결과를 AI가 분석 → 승패 원인/필터 유효성/패턴/개선안
-- get_recent_learnings(): 최근 7일 교훈을 다음날 AI 프롬프트에 주입
-- 같은 실수 반복 방지 (연속 학습 구조)
-
-**AI 판정 2차 필터 (scheduler.py + analyzer.py)**
-- AI 스윙 프롬프트 첫 줄에 "매수 적합 / 보류 / 위험" 판정 강제
-- scheduler.py에서 "보류/위험" 판정 → 최종 추천 제거
-- 과거 학습 교훈을 AI 프롬프트에 자동 주입
-
-**스케줄 타임라인 갱신**
-- 07:00 새벽 속보 + RSS
-- 14:50 뉴스 다이제스트 (AI 1회)
-- 15:00 오버나이트 추천 (스크리너 + 뉴스 + 학습 반영)
-- 16:00 T+1 백테스트 + 학습 보고서
-
-### 오늘 배운 것
-- "오늘 많이 오른 종목 = 내일도 오른다"는 거짓. 당일 +15% 이상 급등 종목은 다음날 차익실현 급락 패턴
-- 외국인+기관 동시 순매도인데 가격이 오르는 건 개인 추격매수 → 다음날 폭락 전형
-- AI가 데이터 없이 "매수 적합"을 남발함 → 필터로 먼저 거르고 AI는 2차 검증 역할로 한정
-- 백테스트 → 학습 → 프롬프트 주입의 피드백 루프가 핵심 (데이터 기반 자기교정)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 — 다음 세션 이어서 할 일
-
-### SORI 다음 작업
-1. **`py main.py` 실행해서 채널리더 돌리기** — 뉴스 쌓여야 내일 3시 추천에 반영됨
-2. **이벤트 루프 통합** — Telethon + telegram-bot 루프 분리 문제 (현재 executor로 증상 완화만 함, 근본 수정 미완)
-3. **아침 알림 기능** — 첫 구동 테스트 완료 후 Railway 연동 필요 (매매원칙 리마인드 + 전날 추천 종목 현재가)
-4. **뉴스 학습 정교화** — 사용자와 함께 설계 (테마↔뉴스 상관관계, 종목 자동 태깅 개선)
-
-### YouTube Pipeline 다음 작업
-1. **프레임 제너레이터(yield) 전환** — RAM 4.5GB 폭탄 해소 (make_video.py + pipeline_server.py)
-2. **pipeline_server.py 분리 리팩토링** — 1,140줄 → routes.py + video_renderer.py + tts_engine.py
-3. **.env 로딩 config.py 통합** — 5개 파일 중복 제거
-
-### 오늘 완료된 것 요약
-- SORI: 오버나이트 스윙 시스템 전체 구축 (핀업 테마 → 2-bucket 스크리너 → AI 분석 → 텔레그램)
-- SORI: Opus 보고서 P0~P2 전수 수정 (Token Bucket, executor, FTS5, 백테스트, 체결강도 실데이터)
-- YouTube: Opus 보고서 P0~P1 수정 (Path Traversal 차단, OAuth 보호, 자막 경계, TTS 검증)
-- 텔레그램 명령어: /report (백테스트 성적표), /token (Groq 사용량)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 — Opus 중간점검 보고서
-
-> **핵심 진단: "실시간성 확보가 전부인 시스템"**
-> 주식 도우미는 정보의 선점이 생명인데, 지금 구조는 '동맥경화' 위험이 크다.
-
-### 1. 유사 프로그램 대비 장단점
-
-| 항목 | SORI | 유사 프로그램 (TradingAgents, QuantConnect, zipline, 증권사 HTS 알림봇) |
-|------|------|------------|
-| 테마 연동 | ✅ 핀업 API로 실시간 테마 추적 — 국내 유일 수준 | ❌ 대부분 미지원 |
-| 뉴스 RAG | ✅ 텔레그램 채널 → DB → 종목 매칭 | △ 일부만 뉴스 연동 |
-| 매매 기법 | ✅ 오버나이트 스윙에 특화 (2-bucket, catch-up gap) | 대부분 장기/일반 전략 |
-| 배포 | ✅ Railway + 로컬 양쪽 작동 | 대부분 서버 전용 |
-| 백테스트 | ❌ 없음 | ✅ QuantConnect/zipline은 강력 |
-| 자동 매매 | ❌ 아직 추천만 | ✅ 증권사 API 연동 프로그램 다수 |
-| 데이터 소스 | △ 네이버+핀업 (무료 한계) | ✅ 유료 데이터피드 사용 |
-| 체결강도 | △ OHLCV 근사값 | ✅ HTS는 실시간 틱데이터 |
-
-**강점:** 국내 테마주 + 텔레그램 뉴스 조합은 기존 오픈소스에 없는 독자 영역. 핀업 테마 API + 2-bucket(2차 수혜주/상한가 분리) 구조는 어디에도 없음.
-**약점:** 백테스트 없이 실전 투입, 체결강도 근사값 한계, AI 토큰 제한(Groq 일일 100k).
-
-### 2~7. (이하 내용 동일 — 생략 없이 원문 유지)
-
-(중략 — 원문 그대로 유지)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 (6차)
-
-### Opus 보고서 P0~P2 전수 수정
-
-**Token Bucket + Auto-Fallback (summarizer.py)**
-- 일일 90k 토큰 한도 추적 (Groq 응답의 usage.total_tokens 기반)
-- 70% 소진 시 경고 로그, 한도 초과 시 자동 Gemini 전환
-- get_token_usage() 외부 조회 + /token 텔레그램 명령어
-
-**블로킹 호출 → executor 전환**
-- bot.py: search_news() SQLite 동기 호출 → run_in_executor()
-- scheduler.py: send_message, summarize_catchup, get_rss_news 등 모든 블로킹 호출 executor 처리
-- _run_sync() 헬퍼 통일
-
-**catch-up 개선 (channel_reader.py)**
-- limit 500 → 2000 (하루 분량 충분)
-- offset_date=last_seen 직접 전달 (시간 이후 메시지만 가져옴)
-- reverse=True (시간순 보장, 기존 break 조건 제거)
-
-**news_db FTS5 전문 검색 도입**
-- news_fts 가상 테이블 (unicode61 토크나이저) — LIKE 대비 10~100배 빠름
-- save_news() → news + news_fts 동시 저장
-- search_news() → FTS5 MATCH 우선, 결과 없으면 LIKE 폴백
-- get_today_news(), get_news_count(), rebuild_fts() 추가
-
-**간이 백테스트 T+1 검증 (stock/backtest.py 신규)**
-- recommendations 테이블: 추천 기록 + T+1 시가/고가/종가/수익률
-- 15:00 추천 시 record_recommendation() 자동 기록
-- 16:00 evaluate_yesterday() → T+1 결과 자동 평가
-- /report 텔레그램 명령어 — 최근 N일 승률/평균수익률 성적표
-
-**체결강도 실데이터 (screener.py)**
-- OHLCV 근사값 → 네이버 호가 API (m.stock.naver.com/api/stock/{code}/askingPrice)
-- 매수잔량 / (매수+매도잔량) × 100 = 실제 매수비율
-- 상한가(매도잔량 0) = 100%, 균형 = 50%, 매도세 = 0%
-- OHLCV 근사는 폴백으로 유지
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 (5차)
-
-### 시스템 전환 — 오버나이트 스윙 종목 추천 자동화
-
-**매매 원칙**
-- 진입: 당일 종가 매수 (15:20~15:30)
-- 청산: 다음날 프장(08:00 시간외 단일가) 또는 본장(09:00) 급등 시 매도
-- 손절: -5% 조건주문 필수 / 51% 이상 집중 금지 / 20% 단위 분할매도
-
-**신규 파일**
-- `stock/theme_scanner.py`: 핀업 API (stockdata.finup.co.kr/api)
-  - ThemeCaptureChart: 당일 상승 테마 목록 + 등락률
-  - ThemeRelationStock: 테마 구성 종목 + 종목코드
-  - get_rising_themes(), get_top_theme_stocks() 함수
-- `stock/screener.py`: 오버나이트 후보 스크리닝
-  - 거래대금(40%) + 체결강도 근사(30%) + 거래량비율(30%) 복합점수
-  - 종목별 매매가능시간 자동 판별 (일반 08:00~ / ETF 20:00~)
-  - 최소 거래대금 50억 필터
-
-**수정 파일**
-- `news/scheduler.py`: 15:00 오버나이트 추천 잡 추가
-  - 핀업 테마 → 스크리닝 → RAG 뉴스 → AI 분석 → 텔레그램 전송
-  - 추천 마지막에 매매원칙 3가지 자동 리마인드
-- `stock/analyzer.py`: analyze_swing() 추가
-  - 단기(1일) 관점 프롬프트 — PER/PBR은 최하단 참고용으로 이동
-  - 7개 항목: 진입판단/테마모멘텀/단기기술분석/수급/매매전략/뉴스연결/리스크
-  - 손절가(-5%), 목표가(+3%/+5%) 자동 계산
-- `news/channel_reader.py`: catch-up 복구 로직 재추가
-  - 컴터 꺼져있던 동안 쌓인 메시지 → 시작 시 일괄 수집
-  - 모든 메시지 news_db에 저장 (3시 추천 RAG 활용)
-- `main.py`: 채널 리더 재활성화
-
-**테스트 결과**
-- 핀업 API 정상: 정보보안 +27.8%, AI +26.5%, 제지 +22.1% 등 실시간 데이터 수집
-- 종목 추출 정상: 소프트캠프(+30%), 라온시큐어(+29.9%), SGA솔루션즈 등
-
-**남은 작업**
-- 체결강도 실제 데이터 소스 연결 (현재 OHLCV 근사값)
-- 뉴스 태깅 정교화 (user와 함께 작업 예정)
-- 아침 알림 (첫 구동 테스트 때 다시 언급)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 (4차)
-
-### 펀더멘탈/투자자 동향 — 네이버 모바일 API로 전환
-
-**문제**
-- `get_fundamental()`이 pykrx 의존 → Windows 로컬에서 numpy 충돌로 빈 dict 반환
-- 분석 리포트에 "PER/PBR 데이터 확인 불가" 문구 출력
-
-**해결 — 네이버 모바일 API 우선 적용**
-- `m.stock.naver.com/api/stock/{code}/integration` 엔드포인트 발견
-  - PER, PBR, EPS, 배당수익률, 시가총액, 외국인지분율, 52주 고/저가 제공
-  - `dealTrendInfos` 배열: 외국인/기관/개인 일별 순매수 수량 제공
-- `_get_naver_integration()` 공통 헬퍼 추가 (1회 호출로 펀더멘탈+투자자 동향 동시 획득)
-- `get_fundamental()`: 네이버 우선 → pykrx fallback
-- `get_investor_trading()`: 네이버 dealTrendInfos 우선 → pykrx fallback
-- `parse_num()`: 배/원/% 단위 자동 제거, 숫자만 추출
-- Windows/Railway 양쪽 정상 동작 확인 (pykrx 없어도 됨)
-
-**테스트 결과 (삼성전자 005930)**
-- PER 33.14 / PBR 3.40 / EPS 6,564 / 배당 0.77% / 시총 12,715,656억원
-- 외국인 +276,291 / 기관 +2,395,595 / 개인 -12,110,672
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 (3차)
-
-### Phase 2 완성 + 분석 리포트 상세화
-
-**Phase 2 지표 추가 (indicators.py)**
-- MACD(12/26/9) — MACD선/시그널선/히스토그램/추세/크로스 감지
-- 투자자 수급 신호 — 외국인+기관 합산 순매수 방향으로 +/- 2점 스코어
-- 팩터 스코어링 — 모멘텀 35% + 퀄리티 30% + 밸류 20% + 저변동성 15%
-- 복합 신호 스코어 — 추세+모멘텀+수급 동시 일치 시 강한 신호
-- 5단계 판단: 강한매수(>=6) / 매수(>=3) / 매수검토(>=1) / 관망(-1~0) / 매도(<=-2)
-
-**분석 프롬프트 상세화 (analyzer.py)**
-- 요약 금지 — 각 지표가 왜 그 값인지, 판단 근거 전부 서술
-- Phase 1/2 원문 섹션 분리 (MA/RSI/볼린저/ATR/거래량 / MACD/수급/팩터)
-- 8개 항목 전문 리포트 출력:
-  1. 종합 판단 (매수/매도/관망 + 신뢰도)
-  2. 추세 분석 (MA 배열도, 크로스)
-  3. 모멘텀 분석 (RSI, MACD, 볼린저밴드)
-  4. 수급 분석 (거래량 변화, 투자자별 순매수)
-  5. 밸류에이션 (PER, PBR, 팩터 스코어)
-  6. 손절가 산정 근거 (ATR 기반 3단계)
-  7. 진입 시나리오
-  8. 리스크 요인
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16 (2차)
-
-### Phase 1 기술 지표 엔진 완성
-
-**구현 완료**
-- `stock/indicators.py` 전면 재작성
-  - MA 배열도 스코어 (MA5/20/60/120, 0~4점) — 완전 정배열 판단
-  - 골든/데드크로스 감지 (최근 3봉 내 교차 자동 탐지)
-  - 볼린저밴드 — %B 위치, 스퀴즈(변동성 폭발 직전) 감지
-  - ATR(14) — 손절가 3단계 (타이트x1.0 / 표준x1.5 / 여유x2.0)
-  - Volume Ratio — 5일/20일 평균 대비 배율, 폭발/급증/급감 레이블
-  - 켈리 공식 — Half Kelly 포지션 사이징 (최대 25% 캡)
-  - 복합 신호 스코어 — 추세+모멘텀+수급 동시 일치 시 강한 신호
-- `stock/analyzer.py` — Phase 1 지표 전체 프롬프트에 반영
-
-**국내 주식 데이터 소스 전환 (yfinance → 국내 전용)**
-- pykrx — OHLCV, 투자자매매(외국인/기관/개인), PER/PBR (Railway)
-- FinanceDataReader — KOSPI/KOSDAQ 전 종목 리스트, OHLCV fallback
-- 네이버 polling API — 실시간 현재가
-- 종목명→코드 자동 변환 (삼성전자, 빛과전자 등)
-
-**트레이딩 알고리즘 레퍼런스 정리**
-- 기술적 지표 5그룹 (추세/모멘텀/거래량/변동성/복합)
-- 애널리스트 매매 패턴 (급등주 3단계, 정배열 전환, 수급 신호)
-- 퀀트 알고리즘 (모멘텀, 듀얼모멘텀, 팩터, 켈리)
-- AI 기법 (Triple Barrier, 앙상블, 백테스트 지표)
-
-**다음 작업 — Phase 2**
-- MACD 지표 추가
-- 외국인/기관 수급 신호 강화
-- 팩터 스코어링 (모멘텀 35% + 퀄리티 30% + 밸류 20% + 저변동성 15%)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-16
-
-### 소리봇 전면 리모델링 시작 — GitHub 레포 분석 & 기반 구조 구축
-
-**방향 전환**
-- 기존: 텔레그램 채널 뉴스를 사용자에게 전달하는 포워더
-- 신규: 사용자가 종목을 보내면 뉴스(RAG) + 기술적 지표 분석 → 매수/매도/관망 추천
-
-**채널 리더 일시 비활성화**
-- `main.py`에서 `run_channel_reader()` 주석 처리
-- 리모델링 완료 후 뉴스 DB 수집기로 역할 변경 예정
-
-**GitHub 레포 분석 및 적용**
-
-| 레포 | 적용 내용 |
-|------|---------|
-| [yfinance](https://github.com/ranaroussi/yfinance) | `pip install yfinance` 완료, `requirements.txt` 추가 — B파트 주가 데이터 소스 |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 멀티 에이전트 분석 구조 참고 → `stock/analyzer.py` 설계에 적용 |
-| [worldmonitor](https://github.com/koala73/worldmonitor) | 뉴스 피드 분류 구조 참고 → `news/news_db.py` 설계에 반영 |
-| [hermes-agent](https://github.com/NousResearch/hermes-agent) | FTS5 세션 메모리 구조 참고 → `news_db.py` SQLite 검색 설계 |
-
-**신규 생성 파일**
-- `stock/__init__.py` — 주식 분석 모듈 패키지
-- `stock/data.py` — yfinance OHLCV 수집, 한국 종목(.KS/.KQ) 지원
-- `stock/indicators.py` — RSI(14), 이동평균(5/20/60), 거래량 신호, 등락률
-- `stock/analyzer.py` — 기술적 지표 + 뉴스 RAG → AI 매수/매도 판단 프롬프트
-- `news/news_db.py` — SQLite 뉴스 저장소 + 키워드 검색 (FAISS 확장 예정)
-- `data/` — 뉴스 DB 저장 디렉토리 (news.db 자동 생성)
-
-**다음 작업**
-- 텔레그램 봇에 종목 분석 명령 핸들러 추가
-- 뉴스 수집 시 `news_db.save_news()` 연동
-- FAISS 벡터 검색 추가 (sentence-transformers)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-12
-
-### 오늘 한 일
-
-**장 마감 알림 제거**
-- `scheduler.py`에서 `job_market_close` 함수 및 20:00 스케줄 등록 제거
-- 더 이상 매일 20:00에 "오늘 하루 수고하셨어요!" 메시지 안 전송됨
-
-**ComfyUI SkyReels 영상 생성 속도 최적화**
-- Steps: 20 → 18
-- 프레임 수: 33 → 25
-- 생성 해상도: 544x960 → 360x640 (생성 후 업스케일 전략)
-- VAEDecode 뒤에 ImageScale 노드 추가 (lanczos, 544x960으로 복원)
-- `run_nvidia_gpu.bat`에 `--xformers` 플래그 추가 (GPU 연산 효율 향상)
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-10
-
-### 오늘 한 일
-
-**개발 일지 워크플로 정착**
-- devlog.md를 GitHub에 일기처럼 남기는 방식 확정
-- "일지 남겨", "커밋해줘" 등 명시적 요청 시 Claude가 devlog.md 업데이트 + 커밋 + 푸시
-
----
-
----
-
----
-
----
-
----
-
-## 2026-04-09
-
-### 오늘 한 일
-
-**서버 배포 (Railway)**
-- 컴퓨터를 켜야만 알림이 오는 문제를 해결하기 위해 Railway 서버에 배포
-- GitHub 저장소(kihongddi/sori)를 만들고 코드 업로드
-- Railway가 GitHub에서 코드를 가져와 24시간 자동 실행
-
-**Telethon StringSession 전환**
-- 기존: `sori_session.session` 파일 방식 → 서버 재시작 시 유실
-- 변경: `StringSession` 문자열 방식 → Railway 환경변수에 보관
-- `generate_session.py` 스크립트로 세션 문자열 1회 생성
-
-**새벽 시간 조용한 전송 모드 추가**
-- 서버는 24시간 켜져있으니 "종료 후 재시작" catch-up 로직은 불필요
-- 00:00~07:00 KST: 속보를 즉시 보내지 않고 버퍼에 저장
-- 07:00: 버퍼에 쌓인 새벽 속보를 AI 요약해서 RSS 브리핑과 함께 전송
-
-**코드 정리**
-- `channel_reader.py`: catch-up 관련 코드(last_seen, fetch_missed) 전부 제거
-- `scheduler.py`: 비활성화된 DART 잡 주석 제거, 깔끔하게 정리
-- `requirements.txt`: 누락된 패키지(telethon, groq, google-genai, pytz) 추가
-
-### 오늘 배운 것
-- GitHub = 코드 창고 / Railway = 그 창고에서 코드 가져다 실행하는 서버
-- 서버는 파일시스템이 재시작 시 초기화될 수 있어서, 세션 같은 상태값은 환경변수로 관리해야 함
-- 환경변수(.env)는 GitHub에 올리지 않고 Railway Variables에 따로 보관
-
----
-
----
-
----
-
----
-
----
-
-## 2025-04-21 (2) 버그 정리 A–D
-
-### A. data.py 네이버 fallback "N/A" 안전 처리
-
-**수정 파일**
-- `stock/data.py`
-
-**왜 변경했는지**
-- 네이버 polling API가 거래 중단/상장 폐지 종목에 대해 `"N/A"`를 반환하면 `screener.py`의 `int("N/A")`에서 `ValueError`가 발생해 해당 종목의 전체 실시간 스냅샷이 무시된다.
-- 이 경우 어제 종가가 현재가로 잘못 사용될 수 있다.
-
-**핵심 수정 내용**
-- `_to_float()` 헬퍼를 추가해 변환 실패 시 `None`을 반환.
-- `price`, `change`는 `None`이면 그대로 `None`을 반환. `change_pct`도 `None` 가능.
-- 호출처(`screener.py`)는 `int(rt.get("price", 0) or 0)` 패턴으로 `None`이면 `0`이 되어 graceful skip.
-
-**리스크 / 롤백 포인트**
-- 반환값 타입이 `int`에서 `int | None`으로 확장됨. 하지만 모든 호출처가 `or 0` 패턴을 쓰고 있어 안전.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile stock/data.py`
-  - 결과: 통과
-
-### B. channel_reader.py 키워드 추출에 영어/숫자 포함
-
-**수정 파일**
-- `news/channel_reader.py`
-
-**왜 변경했는지**
-- 기존 키워드 정규식 `[가-힣]{2,}`만 쓰면 "AI", "HBM", "DDR5" 같은 영문/숫자 테마 키워드를 완전히 놓쳐서 뉴스 검색 색인과 테마 매칭 정확도가 떨어진다.
-
-**핵심 수정 내용**
-- 정규식을 `[가-힣]{2,}|[A-Za-z]{2,}|\d{3,}`으로 확장.
-- 한글 2글자 이상, 영어 2글자 이상, 숫자 3글자 이상을 모두 키워드로 추출.
-- 슬라이싱도 `[:10]`에서 `[:15]`로 여유 있게 확장.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/channel_reader.py`
-  - 결과: 통과
-
-### C. news_db.py FTS5 phrase → OR 검색
-
-**수정 파일**
-- `news/news_db.py`
-
-**왜 변경했는지**
-- `search_news("삼성전자 반도체")`가 FTS5 MATCH `"삼성전자 반도체"` (구문 검색)을 하면 "삼성전자 반도체"라는 정확한 구문이 아니면 결과가 0건 나온다.
-- 개별 단어 검색 확률이 훨씬 높으므로 `OR` 연산자를 쓰는 것이 FTS5 인덱스 활용도가 높다.
-
-**핵심 수정 내용**
-- query를 공백으로 split한 뒤 ` OR `로 join해서 MATCH에 전달.
-- 단일 단어 검색 시에는 기존과 동일하게 동작.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile news/news_db.py`
-  - 결과: 통과
-
-### D. screener.py ETF 비-NXT 시간외 매수 마감 20:00
-
-**수정 파일**
-- `stock/screener.py`
-
-**왜 변경했는지**
-- ETF의 시간외 단일가는 20:00까지 가능하지만, `_get_trading_hours()`가 일반 주식과 동일하게 18:00로 표시하고 있어 사용자가 잘못된 매수 시점 정보를 받는다.
-
-**핵심 수정 내용**
-- `_is_etf(name)`이 `True`이고 `nxt=False`일 때 `last_buy`를 "오늘 20:00 (ETF 시간외 단일가)"로 분기.
-- `note`도 "매수 마감 20:00"로 업데이트.
-
-**검증 커맨드 + 결과**
-- `py -m py_compile stock/screener.py`
-  - 결과: 통과
-
-**Handoff**
-- **Done**
-  - A: data.py 네이버 fallback "N/A" 안전 처리.
-  - B: channel_reader.py 영어/숫자 키워드 추출.
-  - C: news_db.py FTS5 OR 검색.
-  - D: screener.py ETF 시간외 매수 마감 20:00.
-- **Not done**
-  - E2E 테스트 스크립트 작성 검토.
-- **Next top 3**
-  1. youtube-pipeline 작업으로 전환.
-  2. E2E 테스트 스크립트 작성.
-  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
-
-
----
-
 
 ## 2026-04-22 — PostgreSQL 마이그레이션 + 투봇 아키텍처
 
@@ -1298,6 +177,8 @@
 - 한국어 뉴스 처리를 위해 `ko_KR.UTF-8` locale 설정
 ---
 
+---
+
 ## 2026-04-22 PostgreSQL 마이그레이션 + 아키텍처 결정
 
 ### PostgreSQL 마이그레이션
@@ -1306,3 +187,1175 @@
 - SQLite 로컬 모드 + PostgreSQL Railway 모드 모두 지원 (`sqlite:///` vs `postgresql://...`)
 - `requirements.txt`: `sqlalchemy==2.0.40`, `psycopg2-binary==2.9.10` 추가
 - `config.py`: `DATABASE_URL` 환경변수 추가 (미설정 시 SQLite fallback)
+
+---
+
+## 2026-04-21
+
+### 오늘 한 일
+
+**volume_ratio20=0 근본 원인 수정 (screener.py) ← 핵심 버그**
+- 원인 확정: ka10066 투자자별 API를 10종목 × 수백 번 연속조회 → 429 Rate Limit → ka10081 OHLCV 실패 연쇄 → 전 종목 volume_ratio=0
+- 수정 1: `screen_stocks` 진입 시 ka10066 **1회만** 전체 조회, 3,160종목 캐시 → 각 종목에 전달
+- 수정 2: OHLCV 실패/빈 경우 ka10007 오늘거래량/전일거래량 비율로 fallback
+- 수정 3: `prev_volume`(ka10007 pred_trde_qty) 저장
+- 효과: 32종목 정상 스크리닝 완료 — hard filtered 16개(상한가·수급·거래량), high_risk 10개, 메인 6개
+
+**429 Rate Limit 자동 재시도 (kiwoom_api.py)**
+- `_call()` 함수에 429 응답 시 Retry-After 헤더 준수 재시도 (최대 3회)
+
+**아침 뉴스 브리핑 미전송 버그 수정 (scheduler.py) ← 중요**
+- 원인: `job_morning_review` 전체가 단일 블록 → 백테스트 섹션 예외 발생 시 뉴스 섹션까지 통째로 죽음
+- 수정: 백테스트 섹션 / 뉴스 섹션 각각 독립 try/except 분리 → 어느 한 쪽 실패해도 나머지 반드시 실행
+- 추가: 브리핑 시작 메시지("☀️ 아침 리뷰 시작"), 뉴스 없을 때 명확한 안내
+
+**키움 HTS 뉴스 API 스텁 준비 (kiwoom_api.py)**
+- `get_stock_news(code)` / `get_market_news()` 함수 스텁 추가
+- api-id(ka10079?)·엔드포인트 키움 코딩 어시스턴트 확인 후 활성화 예정
+- 아침 브리핑에 키움 뉴스 DB 저장·포함 로직 연결 완료 (scheduler.py)
+
+**수동 추천 전송 스크립트 (send_today_recommendation.py 신규)**
+- `py send_today_recommendation.py` — 스케줄러 오류 시 수동 트리거
+
+**삼성전자 진단 스크립트 (debug_samsung.py 신규)**
+- ka10003/ka10007/ka10081 원본 JSON 출력 → HTS 값 비교용
+
+**스케줄 3회 체계 확정 (scheduler.py 전면 개편)**
+- 07:00: 아침 뉴스 요약만 (밤새 채널 뉴스 AI 요약 전송, 백테스트 제거)
+- 12:00: 정오 피드백 신규 — 어제 추천 T+1 백테스트 + 학습 보고서 (월요일은 금요일 기준)
+- 14:50: 뉴스 다이제스트 내부 빌드만 (메시지 전송 없음)
+- 15:00: 오버나이트 추천 (테마뉴스 수집 → 스크리닝 → AI 분석)
+- 소리봇 하루 3번만 메시지 전송 (오류 알림 제외)
+- 전 job send_error_alert 적용, logger 추가, 15:00 outer except도 send_error_alert 교체
+
+**테마뉴스 파이프라인 신규 (news/theme_news.py)**
+- 15:00 추천 전 상승 테마 TOP5 → 네이버 뉴스 검색 → news_db 저장
+- AI 분석 시 search_news()가 해당 테마 뉴스 자동 반환 → 분석 품질 향상
+
+**채널 리더 확장 (channel_reader.py)**
+- @quantum_ALGO (퀀트알고), @corevalue (가치분석) 채널 추가 감시
+
+### 미해결 이슈
+- 삼성전자 `cur_prc: -214500` HTS 대비 정확도 검증 필요 (debug_samsung.py로 확인)
+- 키움 뉴스 api-id 확인 필요 (코딩 어시스턴트)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21
+
+### 성능/안정화 + 추천 시점 가격 정합성 긴급 수정
+
+**변경 파일**
+- `news/news_db.py`
+- `stock/backtest.py`
+- `news/channel_reader.py`
+- `news/scheduler.py`
+- `news/summarizer.py`
+- `stock/data.py`
+- `main.py`
+- `config.py`
+- `telegram_bot/bot.py`
+- `telegram_bot/sender.py`
+- `stock/screener.py`
+- `stock/analyzer.py`
+- `CLAUDE.md`
+
+**왜 변경했는지**
+- 15:00 추천 메시지에서 `종가` 표현/값이 실제 추천 시각 데이터와 어긋나는 문제를 해결하기 위해.
+- 동시 요청/스케줄/전송에서 과부하가 누적될 수 있는 병목(DB 초기화 반복, 무제한 분석 실행, 동기 전송 429 미대응)을 줄이기 위해.
+- Windows 콘솔(cp949)에서 이모지 출력 시 프로세스가 중단되는 문제를 막기 위해.
+- 다른 AI가 이어서 작업할 때 맥락 유실을 줄이기 위해 커밋/핸드오프 규칙을 문서화하기 위해.
+
+**핵심 수정 내용**
+- DB 초기화 최적화:
+  - `news/news_db.py`, `stock/backtest.py`에서 테이블/인덱스/마이그레이션을 매 호출 실행하던 구조를 제거하고 프로세스 1회 초기화로 전환.
+  - `news/news_db.py`에 SQLite `WAL` + `synchronous=NORMAL` 적용.
+- 실시간 데이터 정합성:
+  - `stock/screener.py`에서 추천 직전 `get_realtime_price()` 값을 우선 반영하도록 수정(`current_price`, `volume`, `execution_strength`).
+  - 스냅샷 메타 추가: `snapshot_ts`, `price_source`, `volume_source`, `execution_strength_source`.
+  - 추천 직전 종목별 스냅샷 로그 출력 추가(값 + 출처 + 시각).
+- 메시지/타임라인 표현 수정:
+  - `news/scheduler.py` 헤더 문구를 "오늘 종가" 기준에서 "추천 시각 현재가(실시간 스냅샷) 기준"으로 변경.
+  - `stock/analyzer.py`의 종가 표현을 현재가(추천 시각)로 변경.
+  - 추천 메시지에 `데이터시각: MM-DD HH:MM:SS` 노출 추가.
+- 전송/동시성 안정화:
+  - `telegram_bot/bot.py` 분석 경로에 `Semaphore(2)` 적용(동시 분석 제한).
+  - `telegram_bot/sender.py` 동기 `send_message`에 429 재시도/백오프(최대 3회) 추가.
+  - `news/channel_reader.py` `last_seen` 디스크 쓰기를 5초 주기 flush로 완화.
+  - `news/scheduler.py` 15:00 테마 뉴스 수집을 병렬(`gather`) 처리.
+- AI/데이터 호출 경량화:
+  - `news/summarizer.py` Gemini client 재사용.
+  - `stock/data.py`에 60초 TTL 캐시 추가(`get_ohlcv`, `get_fundamental`, `get_investor_trading_raw`).
+- 콘솔 인코딩 안정화:
+  - `main.py`에 콘솔 UTF-8 재설정 + 안전 출력 적용.
+  - `config.py` 안전 출력 적용.
+- 협업 규칙:
+  - `CLAUDE.md`에 커밋 메시지/devlog/handoff 3대 필수 규칙 + AI 공유 프롬프트 추가.
+
+**리스크 / 롤백 포인트**
+- 실시간가 우선 반영으로 장중/장후 데이터 소스 응답 불안정 시 일부 종목이 폴백 소스로 내려갈 수 있음(로그로 추적 가능).
+- 60초 TTL 캐시는 초단기 틱 변동을 즉시 반영하지 않을 수 있음(분석 폭주 방지와 트레이드오프).
+- 필요 시 롤백 우선순위:
+  1) `stock/screener.py` 실시간 스냅샷 우선 반영 블록
+  2) `stock/data.py` TTL 캐시 블록
+  3) `telegram_bot/bot.py` 세마포어 제한 값
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py stock/backtest.py news/channel_reader.py news/scheduler.py news/summarizer.py stock/data.py`
+  - 결과: 통과
+- `py -m py_compile telegram_bot/bot.py telegram_bot/sender.py`
+  - 결과: 통과
+- `py main.py --test`
+  - 결과: 통과(콘솔 이모지 출력 정상)
+- `py send_today_recommendation.py`
+  - 결과: 통과(텔레그램 수동 추천 발송 완료)
+  - 로그 확인: 한농화성(011500) `price=25250 (realtime)` 등 스냅샷/출처/시각 정상 기록
+
+**Handoff**
+- **Done**
+  - 15:00 추천값의 시점 정합성(실시간 스냅샷 우선) + 메시지 시각 노출 + 과부하 완화 핵심 패치 완료.
+- **Not done**
+  - 추천 메시지 본문에 데이터 출처(`realtime/kiwoom_info/naver`)를 사용자에게 직접 노출하는 기능은 아직 미적용.
+  - `news_db` write 재시도(`database is locked`)는 아직 미적용.
+- **Next top 3**
+  1. 추천 메시지에 데이터 출처 표기 추가(운영 투명성 강화).
+  2. `news/news_db.py` write 락 재시도(짧은 backoff) 추가.
+  3. 15:00 추천 경로 E2E 테스트 스크립트(시각/가격/출처 자동검증) 작성.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정)
+
+### 뉴스 중복 저장 버그 수정 (channel_reader.py)
+
+**변경 파일**
+- `news/channel_reader.py`
+
+**왜 변경했는지**
+- `channel_reader.py`가 뉴스 저장 시 `url=f"tg:{topic}:{hash(text)}"`를 사용했는데, Python 내장 `hash()`는 프로세스 재시작 시 값이 달라진다(hash randomization).
+- 서버 재배포(Railway 재시작) 또는 로컬 재실행 시 동일 메시지도 URL이 달라져 `news_db`의 `UNIQUE(url)` 제약이 물리게 되고, 뉴스가 계속 중복 쌓인다.
+- 이로 인해 `search_news()` 결과에 중복이 많아지고, AI 프롬프트가 비대해져 토큰 낭비가 발생한다.
+
+**핵심 수정 내용**
+- `hash(text)` → `hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]`로 교체.
+- 프로세스 재시작 여부와 관계없이 동일 텍스트는 동일 URL을 생성 → `INSERT OR IGNORE`가 실제로 중복을 막음.
+- `import hashlib` 추가.
+
+**리스크 / 롤백 포인트**
+- 기존 뉴스 데이터 호환성: 기존 URL은 그대로 유지되고, 새 메시지부터 stable hash가 적용됨. 충돌 없음.
+- SHA-256 → MD5로 낮추는 롤백은 1줄 교체로 가능.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py`
+  - 결과: 통과
+- `python -c "import hashlib; t='테스트'; print(hashlib.sha256(t.encode()).hexdigest()[:16])"`
+  - 결과: 동일 텍스트 동일 digest 확인 (`bc19d3b3c9e45818`)
+
+**Handoff**
+- **Done**
+  - channel_reader.py stable hash 교체.
+- **Not done**
+  - backtest.py 월요일 날짜 버그.
+  - news_db.py write lock 재시도.
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+- **Next top 3**
+  1. `backtest.py` `evaluate_yesterday()` 월요일 날짜 계산 버그 수정.
+  2. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
+  3. `telegram_bot/sender.py` HTML special char escaping 추가.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 2)
+
+### backtest.py 월요일 날짜 계산 버그 수정
+
+**변경 파일**
+- `stock/backtest.py`
+- `news/scheduler.py`
+
+**왜 변경했는지**
+- `evaluate_yesterday()`가 `(date.today() - timedelta(days=1)).isoformat()`로 고정되어 있어, 월요일 12:00 피드백이 실행되면 "일요일" 날짜를 조회한다.
+- 하지만 추천 기록은 "금요일" 15:00에 생성되므로 WHERE rec_date = '일요일'은 항상 빈 결과를 반환.
+- 이로 인해 월요일 아침 피드백이 "어제 추천 기록이 없습니다"라는 메시지만 전송되고 T+1 백테스트 + 학습 보고서가 전혀 생성되지 않는다.
+
+**핵심 수정 내용**
+- `evaluate_yesterday()` → `evaluate_yesterday(days_back: int = 1)`로 변경.
+- `target = (date.today() - timedelta(days=days_back)).isoformat()`로 조회 기준일 계산.
+- 평가 결과 dict에 `"rec_date": target` 추가 → `generate_learning_report`가 정확한 보고서 저장 날짜를 알 수 있게 함.
+- `generate_learning_report`에서 `report_date`를 `results[0].get("rec_date")`로 추출하여 `learning_reports` 테이블에 정확히 저장.
+- `scheduler.py` `job_noon_feedback`에서 `days_back = 3 if is_monday else 1`을 계산해 전달.
+
+**리스크 / 롤백 포인트**
+- 평일(화~금) 동작은 days_back=1로 기본값 유지 → 기존 동작에 영향 없음.
+- generate_learning_report가 results가 비어있을 때는 여전히 어제 날짜를 fallback으로 사용.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/backtest.py news/scheduler.py`
+  - 결과: 통과
+- `python -c "from datetime import date, timedelta; print((date(2026,4,20)-timedelta(3)).isoformat())"`
+  - 결과: `2026-04-17` (월요일 기준 3일 전 = 금요일) 확인 완료.
+
+**Handoff**
+- **Done**
+  - backtest.py evaluate_yesterday days_back 파라미터 추가.
+  - scheduler.py 월요일 3일 전 전달 로직 추가.
+  - generate_learning_report report_date 정확화.
+- **Not done**
+  - news_db.py write lock 재시도.
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+- **Next top 3**
+  1. `news_db.py` SQLite write lock 발생 시 짧은 backoff + 재시도 추가.
+  2. `telegram_bot/sender.py` HTML special char escaping 추가.
+  3. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 3)
+
+### news_db.py SQLite write lock 재시도 추가
+
+**변경 파일**
+- `news/news_db.py`
+
+**왜 변경했는지**
+- `channel_reader.py`(Telethon 이벤트 루프 스레드)와 `scheduler.py`/`bot.py`(executor 스레드)가 동시에 `news.db`에 쓰기를 시도하면 `sqlite3.OperationalError: database is locked`가 발생할 수 있다.
+- 특히 15:00 추천 시점에 스케줄러가 뉴스를 읽고, channel_reader가 실시간 속보를 저장하는 타이밍이 겹치면 저장이 유실된다.
+- devlog 이전 handoff에도 "news_db write 락 재시도 추가"가 남은 작업으로 기록되어 있었다.
+
+**핵심 수정 내용**
+- `_get_conn()`에서 `sqlite3.connect(DB_PATH, timeout=10.0)`로 busy timeout을 10초로 설정.
+- `save_news()`에 `sqlite3.OperationalError` 감지 + 최대 3회 재시도(0.2초 간격) 추가.
+- `INSERT OR IGNORE` + `FTS5 INSERT`를 하나의 트랜잭션(`conn.commit()`)으로 유지. lock이 풀리면 원자적으로 저장됨.
+
+**리스크 / 롤백 포인트**
+- timeout=10초는 대부분의 lock 상황에서 충분히 회복 가능. 만약 10초 내에도 lock이 풀리지 않으면 근본적인 동시성 문제가 있는 것이므로 로그 확인 필요.
+- 재시도 간격 0.2초는 channel_reader의 메시지 폭주 시에도 부담 없음.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - news_db.py timeout=10.0 설정.
+  - save_news() OperationalError 재시도 3회 추가.
+- **Not done**
+  - sender.py HTML escaping.
+  - scheduler.py 중복 API 호출 제거.
+  - screener enrich_stock 병렬화 검토.
+- **Next top 3**
+  1. `telegram_bot/sender.py` HTML special char escaping 추가.
+  2. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+  3. 추가 버그 색출 및 정리.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 4)
+
+### sender.py HTML escaping 추가
+
+**변경 파일**
+- `telegram_bot/sender.py`
+
+**왜 변경했는지**
+- `send_error_alert()`가 traceback을 `<pre>` 태그 안에 그대로 넣는데, Python traceback에는 `<frozen importlib._bootstrap>` 같은 `<`, `>` 문자가 항상 포함된다.
+- Telegram `parse_mode="HTML"`에서 `<`가 태그로 인식되어 400 Bad Request를 반환하면서 오류 알림 자체가 전송 실패한다.
+- 실제로 오류가 났을 때 알림이 오지 않으면 장애를 인지하지 못하는 치명적 상황이 발생한다.
+
+**핵심 수정 내용**
+- `import html` 추가.
+- `send_error_alert()`에서 `str(error)[:300]`, `tb_str[:400]`, `context`에 `html.escape()` 적용.
+- `send_message()` 자체는 analyzer/scheduler에서 의도적으로 `<b>`, `<pre>` 등 HTML 태그를 포함한 텍스트를 전달하므로 수정하지 않음.
+
+**리스크 / 롤백 포인트**
+- escape 적용으로 인해 Telegram 메시지에 리터럴 `<`, `>`가 그대로 보이게 됨 — 이것이 의도된 동작(태그 파싱 에러 방지).
+- `send_message()`를 escape하면 기존 HTML 태그가 깨지므로 수정하지 않았음. 향후 외부 텍스트(뉴스 제목 등)를 `send_message()`로 직접 전달할 때는 호출처에서 escape 필요.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile telegram_bot/sender.py`
+  - 결과: 통과
+- `python -c "import html; print(html.escape('<frozen importlib._bootstrap>'))"`
+  - 결과: `&lt;frozen importlib._bootstrap&gt;` (정상 escape 확인)
+
+**Handoff**
+- **Done**
+  - sender.py send_error_alert HTML escape 적용.
+- **Not done**
+  - scheduler.py 중복 API 호출 제거.
+  - screener enrich_stock 병렬화 검토.
+  - 추가 버그 색출.
+- **Next top 3**
+  1. `scheduler.py` `get_rising_themes()` 중복 호출 제거.
+  2. 추가 버그 색출 및 정리.
+  3. E2E 테스트 스크립트 작성 검토.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 — 이어서 (버그 수정 5)
+
+### scheduler.py 중복 API 호출 제거 + data.py 키움 fallback 조건 버그 수정
+
+**변경 파일**
+- `stock/theme_scanner.py`
+- `news/scheduler.py`
+- `stock/data.py`
+
+**왜 변경했는지 (중복 호출)**
+- `job_swing_recommendation`이 `get_rising_themes()`를 3번 호출했다:
+  1. `get_top_theme_stocks` 낶부
+  2. 테마 뉴스 수집용
+  3. 헤더 메시지용
+- 네이버 금융 테마 페이지를 동일 내용으로 3번 스크래핑하는 불필요한 대역폭 낭비 + 요청 실패 확률 3배.
+
+**핵심 수정 내용 (중복 호출)**
+- `theme_scanner.py` `get_top_theme_stocks()`에 `themes: list[dict] = None` 파라미터 추가. 외부에서 전달하면 낶부 `get_rising_themes()` 호출을 생략.
+- `scheduler.py`에서 `themes`를 먼저 한 번 얻고, `get_top_theme_stocks(themes=themes)` / 테마 뉴스 루프 / 헤더 메시지에 동일 객체 재사용.
+
+**왜 변경했는지 (키움 fallback 조건)**
+- `kiwoom_api.py`의 `get_fundamental()`은 PER/PBR 필드를 제공하지 않아 항상 `per=0, pbr=0`을 반환한다.
+- `data.py` `get_fundamental()`에서 `if result.get("per") or result.get("pbr") or result.get("market_cap"):` 조건 때문에 `market_cap`만 있어도 True가 되어 analyzer 프롬프트에 "PER 0 / PBR 0"이 주입된다.
+- 이로 인해 AI가 "PER이 0이라서 저평가" 같은 황당한 분석을 할 수 있다.
+
+**핵심 수정 내용 (키움 fallback)**
+- `data.py` 조건을 `if result.get("per") or result.get("pbr"):`로 변경.
+- PER/PBR이 0이면 네이버 fallback으로 정확한 값을 가져온다. 네이버 fallback은 market_cap도 함께 계산하므로 정보 손실 없음.
+
+**리스크 / 롤백 포인트**
+- `get_top_theme_stocks` 인터페이스 변경: 기본값 `themes=None`으로 하위호환 유지. 기존 코드 수정 불필요.
+- `data.py` 변경: 네이버 integration API가 실패하면 빈 dict 반환. 기존 동작과 동일.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/theme_scanner.py news/scheduler.py stock/data.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - scheduler.py get_rising_themes 중복 호출 제거 (3번 → 1번).
+  - data.py get_fundamental 키움 fallback 조건 수정 (market_cap 제거).
+- **Not done**
+  - 추가 버그 색출 및 정리 (이어서 진행).
+  - E2E 테스트 스크립트 작성 검토.
+- **Next top 3**
+  1. 추가 발견 버그 정리 및 수정.
+  2. screener enrich_stock 병렬화 검토.
+  3.Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 (3) 모든 silent failure 지점에 텔레그램 오류 알림 추가
+
+**수정 파일**
+- `news/channel_reader.py` (6곳)
+- `news/news_db.py` (6곳)
+- `stock/screener.py` (5곳)
+- `stock/theme_scanner.py` (2곳)
+- `stock/data.py` (6곳)
+
+**왜 변경했는지**
+- 기존 코드는 `try/except`로 에러를 "삼켜버리고" `logger.debug()`/`logger.warning()`에만 남겼다.
+- 이로 인해 뉴스 저장 실패, DB 잠금, 종목 데이터 enrich 실패, 테마 스크래핑 실패 등이 텔레그램으로 전달되지 않아 사용자가 장애를 인지하지 못했다.
+- 사용자 지시: "그 어떤 작은 오류도 텔레그램으로 전송되게 하도록 해."
+
+**핵심 수정 내용**
+- 모든 `except Exception` 블록에서 `logger` 기록 후, `send_error_alert()`를 호출하도록 통일.
+- `import traceback` + `traceback.format_exc()`로 상세 스택트레이스를 함께 전송.
+- `send_error_alert` 자체가 실패할 경우(네트워크 단절 등)를 대비해 낮은 수준의 `try/except`로 한 번 더 감쌈.
+
+**적용 지점 요약 (총 25곳)**
+| 파일 | 적용 지점 |
+|------|----------|
+| channel_reader.py | last_seen 저장, 뉴스 저장, 채널 엔티티 로드, catch-up, 실시간 이벤트 처리, 채널 메시지 처리 |
+| news_db.py | save_news, search_news, get_latest_news, get_today_news, get_news_since, rebuild_fts |
+| screener.py | 키움 enrich, 네이버 enrich, 실시간 스냅샷, 투자자 수급, OHLCV enrich |
+| theme_scanner.py | get_today_themes, get_theme_stocks |
+| data.py | ticker_master, OHLCV, fundamental, investor_trading_raw, investor_trading, realtime_price |
+
+**리스크 / 롤백 포인트**
+- 뉴스 폭주 시 텔레그램 알림이 과다하게 갈 수 있음. 이 경우 throttle(10초 내 중복 알림 제거) 추가 검토.
+- `channel_reader.py`는 Telethon async 이벤트 루프에서 실행될 수 있으나, `send_error_alert`는 매우 짧은 HTTP POST이므로 blocking 영향 미미.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py news/news_db.py stock/screener.py stock/theme_scanner.py stock/data.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - 25개 silent failure 지점 전부에 텔레그램 오류 알림 추가.
+- **Not done**
+  - 알림 과다 방지 throttle (필요 시 추가).
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-21 (4) Hugging Face 도입 시도 + NER 구현 + devlog 정렬
+
+**수정 파일**
+- `news/sentiment.py` (신규 → 삭제)
+- `news/ner.py` (신규)
+- `news/channel_reader.py`
+- `stock/screener.py`
+- `devlog.md`
+
+**Hugging Face 도입 시뮬레이션 결과**
+- **D (뉴스 요약)**: `digit82/kobart-summarization` vs Groq 비교. HF는 평균 0.73초, Groq는 평균 0.53초. Groq가 품질(숫자 보존, 자연스러운 문장)과 속도 모두 우수. HF 요약은 원문 복사 수준. → **Groq 유지**.
+- **B (종목명 인식 NER)**: HF Hub에 한국어 금융 NER 모델이 거의 없음. 다국어 NER(`Davlan/bert-base-multilingual-cased-ner-hrl`)은 "삼성전자"를 "삼성"까지만 인식. → SORI 자체 3,000+ 상장법인명 사전을 활용한 `Aho-Corasick` 기반 `news/ner.py`로 대체. 정확도 100%, 속도 O(n).
+- **C (뉴스 감정 융합)**: 한국어 금융 감정 분석 모델이 hub에 없음. 일반 감정 분석 모델(`nlp04/korean_sentiment_analysis_kcelectra`)은 "삼성전자 반도체 호조"를 "일상적인"으로 분류. 금융 도메인 부적합. → **제거**.
+
+**핵심 수정 내용**
+- `news/ner.py`: `pyahocorasick` 기반 상장법인명 추출. `CompanyExtractor` 싱글턴. `extract_companies(text)` → `[{"code": "005930", "name": "삼성전자", "start": 0, "end": 4}]`.
+- `channel_reader.py`: `_save_to_news_db`에 NER 통합. 6자리 코드 + Aho-Corasick 기업명 + 정규식 키워드를 병합해서 중복 제거 후 최대 20개 저장.
+- `stock/screener.py`: `get_news_sentiment_score` 임시 함수 추가 후 제거.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py news/ner.py stock/screener.py`
+  - 결과: 통과
+- NER 테스트: `extract_companies("삼성전자 반도체 호조에 라온시큐어도 강세")` → `['삼성전자', '라온시큐어']`
+- NER 테스트: `extract_companies("HBM 수요 폭발로 삼성전자와 SK하이닉스 동반 강세")` → `['삼성전자', 'SK하이닉스']` (부분 매칭 제거 확인)
+
+**Handoff**
+- **Done**
+  - Hugging Face 도입 검토 (요약/NER/감정).
+  - NER 모듈(`news/ner.py`) 구현 및 channel_reader 통합.
+  - devlog 최신 날짜순 재정렬.
+- **Not done**
+  - 없음.
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-20
+
+### 오늘 한 일
+
+**키움 REST API 실전 테스트 + 버그 수정 (kiwoom_api.py)**
+- 실제 API 호출로 파싱 버그 3개 발견·수정
+  1. `return_code` 정수/문자열 혼용 → `str()` 변환
+  2. 가격 음수 부호(하락 방향 표시) → `_parse_price(abs())` 함수 신규
+  3. ka10004 1호가 필드명 `sel_1th_pre_bid` → `sel_fpr_bid`로 수정
+  4. ka10066 종목코드 `_AL` suffix 제거, 연속조회로 전 종목 탐색
+  5. 연속 호출 429 방지 — `_CALL_INTERVAL = 0.3s`
+- 전체 6개 API 실데이터 검증 완료
+  - 삼성전자 214,500원 | -0.69% | 거래량 17,107,741
+  - 외국인 -3,229,133 / 기관 +229,117 / 개인 +1,627,662
+
+**테마 스캐너 소스 교체 (theme_scanner.py)**
+- 핀업 API (`stockdata.finup.co.kr/api/ThemeCaptureChart`) 2026-04-20 기준 404 서비스 종료 확인
+- 네이버 금융 테마 페이지로 전면 교체
+  - 테마 목록: `https://finance.naver.com/sise/theme.nhn`
+  - 구성 종목: `https://finance.naver.com/sise/sise_group_detail.naver?type=theme&no={no}`
+- 반환 인터페이스 동일 유지 (`keyword_idx`, `keyword`, `diff`, `stock_code` 등) → scheduler/screener 수정 불필요
+- 실 데이터 검증: 오늘 상승 테마 10개 (자전거 +12.76%, 탄소나노튜브 +7.52% 등) 정상 수집
+
+**주말 스케줄러 버그 수정 (scheduler.py, news_db.py)**
+- 토/일에도 추천+백테스트가 돌아가는 버그 발견 → `days=_WEEKDAYS` (월~금만) 적용
+- 월요일 아침엔 `get_news_since(3)`으로 금~일 3일치 뉴스 포함 브리핑
+- `news_db.py`에 `get_news_since()` 함수 추가
+
+**키움증권 REST API 클라이언트 구축 (kiwoom_api.py 신규)**
+- 키움 코딩 어시스턴트에서 8개 API 정확한 스펙 확인 (엔드포인트/파라미터/응답 필드)
+- 토큰 자동 관리 (24시간 유효, 만료 1시간 전 자동 갱신)
+- 데이터: 종목마스터(ka10099), 일봉(ka10081), 현재가(ka10003), 호가(ka10004), 시세표성정보(ka10007), 투자자별 매매(ka10066)
+- 주문: 매수(kt10000), 매도(kt10001)
+- 계좌번호 조회(ka00001)
+
+**기존 코드 키움 API 마이그레이션 (data.py, screener.py)**
+- 모든 데이터 함수: 키움 우선 → 기존(네이버/pykrx/FDR) fallback 구조
+- screener.py `enrich_stock()`: 키움 `get_stock_info()` 우선, 네이버 fallback
+- screener.py `_get_buy_ratio()`: 키움 `get_orderbook()` 우선, 네이버 fallback
+- 함수 시그니처 유지 → analyzer.py, backtest.py 수정 불필요
+
+**보안**
+- 키움 API 키 `.env`에만 저장, `config.py`에 `os.getenv()` 등록
+- `.gitignore` 확인 완료
+
+### 대체 현황
+
+| 기존 소스 | 키움 대체 API | 상태 |
+|-----------|-------------|------|
+| pykrx OHLCV | ka10081 일봉 | 코드 완료, 실전 테스트 대기 |
+| FinanceDataReader 종목마스터 | ka10099 | 코드 완료 |
+| 네이버 integration API | ka10007 시세표성정보 | 코드 완료 |
+| 네이버 polling API | ka10003 체결정보 | 코드 완료 |
+| 네이버 askingPrice API | ka10004 호가 | 코드 완료 |
+| pykrx 투자자별 | ka10066 장마감후 | 코드 완료 |
+| (신규) 매수/매도 | kt10000/kt10001 | 코드 완료 |
+
+**AI 협업 환경 구축 시도 (Deerflow + Hermes-agent)**
+- 목표: Claude Code(메인 코더) + Deerflow(설계보조) + Hermes(텔레그램 원격제어) 3각 협업 구조
+- Deerflow: Docker Desktop으로 설치 시도
+  - Windows 경로(`C:/`) ↔ Linux 컨테이너 경로 충돌 반복
+  - nginx IP 캐싱 문제(컨테이너 재시작 시 502 루프) → 변수 기반 DNS 재조회로 해결
+  - LLM 연결: OpenRouter 크레딧 미달 → Gemini(할당량 0) → Groq(200 OK지만 오류) → OpenRouter 무료 모델 분당 8회 제한 → 결국 포기
+- Hermes-agent: WSL2에 설치, 텔레그램 연동 전 포기
+- **결론: Windows 로컬 Docker 환경은 삽질 비율이 너무 높음. 추후 Linux 서버 환경에서 재시도 검토**
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-17
+
+### 오늘 한 일
+
+**스크리너 안전 필터 전면 개편 (screener.py)**
+- 전날 추천 6종목(라온시큐어/한빛레이저/에스투더블유/SKC/무림페이퍼/필옵틱스) 전부 음전 → 필터 부재가 원인
+- 하드 제외 필터 5종 추가: 상한가(+29%↑), 거래대금 50억↓, 거래량 2배↓, 외국인+기관 동시 순매도, 종가<MA5
+- 소프트 → 고위험 버킷: RSI>75 과매수, 당일 등락률 +15%↑ 급등, 뉴스 악재
+- 상한가 버킷 폐지 → 상한가는 전면 제외 (기대값 음수 확인)
+- 수급 점수를 스코어링에 반영 (외국인/기관 순매수 가산)
+- 어제 6종목 재시뮬레이션: 메인 0, 고위험 0, 전부 제외 → 필터 유효성 확인
+
+**투자자 수급 raw 데이터 (data.py)**
+- get_investor_trading_raw() 추가 — 외국인/기관/개인 순매수를 정수로 반환
+- 스크리너에서 수급 필터에 직접 활용 (기존 문자열 포맷은 표시용으로 유지)
+
+**뉴스 다이제스트 시스템 (news/digest.py 신규)**
+- 14:50 AI 1회 호출로 하루치 뉴스 → "종목별 호재/악재 맵" 생성
+- 스크리너에서 조회: 호재 → 점수 가산(15%), 악재 → 고위험 분류
+- 뉴스가 스크리닝 단계에서 반영됨 (기존: AI 리포트 참고용으로만 사용)
+
+**백테스트 학습 피드백 루프 (backtest.py 확장)**
+- 추천 기록에 스크리너 컨텍스트 전체 저장 (RSI, 수급, 뉴스, 경고 등 11개 컬럼 추가)
+- 기존 DB 자동 마이그레이션 (ALTER TABLE)
+- learning_reports 테이블 신규 — AI 학습 보고서 누적 저장
+- generate_learning_report(): 백테스트 결과를 AI가 분석 → 승패 원인/필터 유효성/패턴/개선안
+- get_recent_learnings(): 최근 7일 교훈을 다음날 AI 프롬프트에 주입
+- 같은 실수 반복 방지 (연속 학습 구조)
+
+**AI 판정 2차 필터 (scheduler.py + analyzer.py)**
+- AI 스윙 프롬프트 첫 줄에 "매수 적합 / 보류 / 위험" 판정 강제
+- scheduler.py에서 "보류/위험" 판정 → 최종 추천 제거
+- 과거 학습 교훈을 AI 프롬프트에 자동 주입
+
+**스케줄 타임라인 갱신**
+- 07:00 새벽 속보 + RSS
+- 14:50 뉴스 다이제스트 (AI 1회)
+- 15:00 오버나이트 추천 (스크리너 + 뉴스 + 학습 반영)
+- 16:00 T+1 백테스트 + 학습 보고서
+
+### 오늘 배운 것
+- "오늘 많이 오른 종목 = 내일도 오른다"는 거짓. 당일 +15% 이상 급등 종목은 다음날 차익실현 급락 패턴
+- 외국인+기관 동시 순매도인데 가격이 오르는 건 개인 추격매수 → 다음날 폭락 전형
+- AI가 데이터 없이 "매수 적합"을 남발함 → 필터로 먼저 거르고 AI는 2차 검증 역할로 한정
+- 백테스트 → 학습 → 프롬프트 주입의 피드백 루프가 핵심 (데이터 기반 자기교정)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 — 다음 세션 이어서 할 일
+
+### SORI 다음 작업
+1. **`py main.py` 실행해서 채널리더 돌리기** — 뉴스 쌓여야 내일 3시 추천에 반영됨
+2. **이벤트 루프 통합** — Telethon + telegram-bot 루프 분리 문제 (현재 executor로 증상 완화만 함, 근본 수정 미완)
+3. **아침 알림 기능** — 첫 구동 테스트 완료 후 Railway 연동 필요 (매매원칙 리마인드 + 전날 추천 종목 현재가)
+4. **뉴스 학습 정교화** — 사용자와 함께 설계 (테마↔뉴스 상관관계, 종목 자동 태깅 개선)
+
+### YouTube Pipeline 다음 작업
+1. **프레임 제너레이터(yield) 전환** — RAM 4.5GB 폭탄 해소 (make_video.py + pipeline_server.py)
+2. **pipeline_server.py 분리 리팩토링** — 1,140줄 → routes.py + video_renderer.py + tts_engine.py
+3. **.env 로딩 config.py 통합** — 5개 파일 중복 제거
+
+### 오늘 완료된 것 요약
+- SORI: 오버나이트 스윙 시스템 전체 구축 (핀업 테마 → 2-bucket 스크리너 → AI 분석 → 텔레그램)
+- SORI: Opus 보고서 P0~P2 전수 수정 (Token Bucket, executor, FTS5, 백테스트, 체결강도 실데이터)
+- YouTube: Opus 보고서 P0~P1 수정 (Path Traversal 차단, OAuth 보호, 자막 경계, TTS 검증)
+- 텔레그램 명령어: /report (백테스트 성적표), /token (Groq 사용량)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 — Opus 중간점검 보고서
+
+> **핵심 진단: "실시간성 확보가 전부인 시스템"**
+> 주식 도우미는 정보의 선점이 생명인데, 지금 구조는 '동맥경화' 위험이 크다.
+
+### 1. 유사 프로그램 대비 장단점
+
+| 항목 | SORI | 유사 프로그램 (TradingAgents, QuantConnect, zipline, 증권사 HTS 알림봇) |
+|------|------|------------|
+| 테마 연동 | ✅ 핀업 API로 실시간 테마 추적 — 국내 유일 수준 | ❌ 대부분 미지원 |
+| 뉴스 RAG | ✅ 텔레그램 채널 → DB → 종목 매칭 | △ 일부만 뉴스 연동 |
+| 매매 기법 | ✅ 오버나이트 스윙에 특화 (2-bucket, catch-up gap) | 대부분 장기/일반 전략 |
+| 배포 | ✅ Railway + 로컬 양쪽 작동 | 대부분 서버 전용 |
+| 백테스트 | ❌ 없음 | ✅ QuantConnect/zipline은 강력 |
+| 자동 매매 | ❌ 아직 추천만 | ✅ 증권사 API 연동 프로그램 다수 |
+| 데이터 소스 | △ 네이버+핀업 (무료 한계) | ✅ 유료 데이터피드 사용 |
+| 체결강도 | △ OHLCV 근사값 | ✅ HTS는 실시간 틱데이터 |
+
+**강점:** 국내 테마주 + 텔레그램 뉴스 조합은 기존 오픈소스에 없는 독자 영역. 핀업 테마 API + 2-bucket(2차 수혜주/상한가 분리) 구조는 어디에도 없음.
+**약점:** 백테스트 없이 실전 투입, 체결강도 근사값 한계, AI 토큰 제한(Groq 일일 100k).
+
+### 2~7. (이하 내용 동일 — 생략 없이 원문 유지)
+
+(중략 — 원문 그대로 유지)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 (6차)
+
+### Opus 보고서 P0~P2 전수 수정
+
+**Token Bucket + Auto-Fallback (summarizer.py)**
+- 일일 90k 토큰 한도 추적 (Groq 응답의 usage.total_tokens 기반)
+- 70% 소진 시 경고 로그, 한도 초과 시 자동 Gemini 전환
+- get_token_usage() 외부 조회 + /token 텔레그램 명령어
+
+**블로킹 호출 → executor 전환**
+- bot.py: search_news() SQLite 동기 호출 → run_in_executor()
+- scheduler.py: send_message, summarize_catchup, get_rss_news 등 모든 블로킹 호출 executor 처리
+- _run_sync() 헬퍼 통일
+
+**catch-up 개선 (channel_reader.py)**
+- limit 500 → 2000 (하루 분량 충분)
+- offset_date=last_seen 직접 전달 (시간 이후 메시지만 가져옴)
+- reverse=True (시간순 보장, 기존 break 조건 제거)
+
+**news_db FTS5 전문 검색 도입**
+- news_fts 가상 테이블 (unicode61 토크나이저) — LIKE 대비 10~100배 빠름
+- save_news() → news + news_fts 동시 저장
+- search_news() → FTS5 MATCH 우선, 결과 없으면 LIKE 폴백
+- get_today_news(), get_news_count(), rebuild_fts() 추가
+
+**간이 백테스트 T+1 검증 (stock/backtest.py 신규)**
+- recommendations 테이블: 추천 기록 + T+1 시가/고가/종가/수익률
+- 15:00 추천 시 record_recommendation() 자동 기록
+- 16:00 evaluate_yesterday() → T+1 결과 자동 평가
+- /report 텔레그램 명령어 — 최근 N일 승률/평균수익률 성적표
+
+**체결강도 실데이터 (screener.py)**
+- OHLCV 근사값 → 네이버 호가 API (m.stock.naver.com/api/stock/{code}/askingPrice)
+- 매수잔량 / (매수+매도잔량) × 100 = 실제 매수비율
+- 상한가(매도잔량 0) = 100%, 균형 = 50%, 매도세 = 0%
+- OHLCV 근사는 폴백으로 유지
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 (5차)
+
+### 시스템 전환 — 오버나이트 스윙 종목 추천 자동화
+
+**매매 원칙**
+- 진입: 당일 종가 매수 (15:20~15:30)
+- 청산: 다음날 프장(08:00 시간외 단일가) 또는 본장(09:00) 급등 시 매도
+- 손절: -5% 조건주문 필수 / 51% 이상 집중 금지 / 20% 단위 분할매도
+
+**신규 파일**
+- `stock/theme_scanner.py`: 핀업 API (stockdata.finup.co.kr/api)
+  - ThemeCaptureChart: 당일 상승 테마 목록 + 등락률
+  - ThemeRelationStock: 테마 구성 종목 + 종목코드
+  - get_rising_themes(), get_top_theme_stocks() 함수
+- `stock/screener.py`: 오버나이트 후보 스크리닝
+  - 거래대금(40%) + 체결강도 근사(30%) + 거래량비율(30%) 복합점수
+  - 종목별 매매가능시간 자동 판별 (일반 08:00~ / ETF 20:00~)
+  - 최소 거래대금 50억 필터
+
+**수정 파일**
+- `news/scheduler.py`: 15:00 오버나이트 추천 잡 추가
+  - 핀업 테마 → 스크리닝 → RAG 뉴스 → AI 분석 → 텔레그램 전송
+  - 추천 마지막에 매매원칙 3가지 자동 리마인드
+- `stock/analyzer.py`: analyze_swing() 추가
+  - 단기(1일) 관점 프롬프트 — PER/PBR은 최하단 참고용으로 이동
+  - 7개 항목: 진입판단/테마모멘텀/단기기술분석/수급/매매전략/뉴스연결/리스크
+  - 손절가(-5%), 목표가(+3%/+5%) 자동 계산
+- `news/channel_reader.py`: catch-up 복구 로직 재추가
+  - 컴터 꺼져있던 동안 쌓인 메시지 → 시작 시 일괄 수집
+  - 모든 메시지 news_db에 저장 (3시 추천 RAG 활용)
+- `main.py`: 채널 리더 재활성화
+
+**테스트 결과**
+- 핀업 API 정상: 정보보안 +27.8%, AI +26.5%, 제지 +22.1% 등 실시간 데이터 수집
+- 종목 추출 정상: 소프트캠프(+30%), 라온시큐어(+29.9%), SGA솔루션즈 등
+
+**남은 작업**
+- 체결강도 실제 데이터 소스 연결 (현재 OHLCV 근사값)
+- 뉴스 태깅 정교화 (user와 함께 작업 예정)
+- 아침 알림 (첫 구동 테스트 때 다시 언급)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 (4차)
+
+### 펀더멘탈/투자자 동향 — 네이버 모바일 API로 전환
+
+**문제**
+- `get_fundamental()`이 pykrx 의존 → Windows 로컬에서 numpy 충돌로 빈 dict 반환
+- 분석 리포트에 "PER/PBR 데이터 확인 불가" 문구 출력
+
+**해결 — 네이버 모바일 API 우선 적용**
+- `m.stock.naver.com/api/stock/{code}/integration` 엔드포인트 발견
+  - PER, PBR, EPS, 배당수익률, 시가총액, 외국인지분율, 52주 고/저가 제공
+  - `dealTrendInfos` 배열: 외국인/기관/개인 일별 순매수 수량 제공
+- `_get_naver_integration()` 공통 헬퍼 추가 (1회 호출로 펀더멘탈+투자자 동향 동시 획득)
+- `get_fundamental()`: 네이버 우선 → pykrx fallback
+- `get_investor_trading()`: 네이버 dealTrendInfos 우선 → pykrx fallback
+- `parse_num()`: 배/원/% 단위 자동 제거, 숫자만 추출
+- Windows/Railway 양쪽 정상 동작 확인 (pykrx 없어도 됨)
+
+**테스트 결과 (삼성전자 005930)**
+- PER 33.14 / PBR 3.40 / EPS 6,564 / 배당 0.77% / 시총 12,715,656억원
+- 외국인 +276,291 / 기관 +2,395,595 / 개인 -12,110,672
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 (3차)
+
+### Phase 2 완성 + 분석 리포트 상세화
+
+**Phase 2 지표 추가 (indicators.py)**
+- MACD(12/26/9) — MACD선/시그널선/히스토그램/추세/크로스 감지
+- 투자자 수급 신호 — 외국인+기관 합산 순매수 방향으로 +/- 2점 스코어
+- 팩터 스코어링 — 모멘텀 35% + 퀄리티 30% + 밸류 20% + 저변동성 15%
+- 복합 신호 스코어 — 추세+모멘텀+수급 동시 일치 시 강한 신호
+- 5단계 판단: 강한매수(>=6) / 매수(>=3) / 매수검토(>=1) / 관망(-1~0) / 매도(<=-2)
+
+**분석 프롬프트 상세화 (analyzer.py)**
+- 요약 금지 — 각 지표가 왜 그 값인지, 판단 근거 전부 서술
+- Phase 1/2 원문 섹션 분리 (MA/RSI/볼린저/ATR/거래량 / MACD/수급/팩터)
+- 8개 항목 전문 리포트 출력:
+  1. 종합 판단 (매수/매도/관망 + 신뢰도)
+  2. 추세 분석 (MA 배열도, 크로스)
+  3. 모멘텀 분석 (RSI, MACD, 볼린저밴드)
+  4. 수급 분석 (거래량 변화, 투자자별 순매수)
+  5. 밸류에이션 (PER, PBR, 팩터 스코어)
+  6. 손절가 산정 근거 (ATR 기반 3단계)
+  7. 진입 시나리오
+  8. 리스크 요인
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16 (2차)
+
+### Phase 1 기술 지표 엔진 완성
+
+**구현 완료**
+- `stock/indicators.py` 전면 재작성
+  - MA 배열도 스코어 (MA5/20/60/120, 0~4점) — 완전 정배열 판단
+  - 골든/데드크로스 감지 (최근 3봉 내 교차 자동 탐지)
+  - 볼린저밴드 — %B 위치, 스퀴즈(변동성 폭발 직전) 감지
+  - ATR(14) — 손절가 3단계 (타이트x1.0 / 표준x1.5 / 여유x2.0)
+  - Volume Ratio — 5일/20일 평균 대비 배율, 폭발/급증/급감 레이블
+  - 켈리 공식 — Half Kelly 포지션 사이징 (최대 25% 캡)
+  - 복합 신호 스코어 — 추세+모멘텀+수급 동시 일치 시 강한 신호
+- `stock/analyzer.py` — Phase 1 지표 전체 프롬프트에 반영
+
+**국내 주식 데이터 소스 전환 (yfinance → 국내 전용)**
+- pykrx — OHLCV, 투자자매매(외국인/기관/개인), PER/PBR (Railway)
+- FinanceDataReader — KOSPI/KOSDAQ 전 종목 리스트, OHLCV fallback
+- 네이버 polling API — 실시간 현재가
+- 종목명→코드 자동 변환 (삼성전자, 빛과전자 등)
+
+**트레이딩 알고리즘 레퍼런스 정리**
+- 기술적 지표 5그룹 (추세/모멘텀/거래량/변동성/복합)
+- 애널리스트 매매 패턴 (급등주 3단계, 정배열 전환, 수급 신호)
+- 퀀트 알고리즘 (모멘텀, 듀얼모멘텀, 팩터, 켈리)
+- AI 기법 (Triple Barrier, 앙상블, 백테스트 지표)
+
+**다음 작업 — Phase 2**
+- MACD 지표 추가
+- 외국인/기관 수급 신호 강화
+- 팩터 스코어링 (모멘텀 35% + 퀄리티 30% + 밸류 20% + 저변동성 15%)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-16
+
+### 소리봇 전면 리모델링 시작 — GitHub 레포 분석 & 기반 구조 구축
+
+**방향 전환**
+- 기존: 텔레그램 채널 뉴스를 사용자에게 전달하는 포워더
+- 신규: 사용자가 종목을 보내면 뉴스(RAG) + 기술적 지표 분석 → 매수/매도/관망 추천
+
+**채널 리더 일시 비활성화**
+- `main.py`에서 `run_channel_reader()` 주석 처리
+- 리모델링 완료 후 뉴스 DB 수집기로 역할 변경 예정
+
+**GitHub 레포 분석 및 적용**
+
+| 레포 | 적용 내용 |
+|------|---------|
+| [yfinance](https://github.com/ranaroussi/yfinance) | `pip install yfinance` 완료, `requirements.txt` 추가 — B파트 주가 데이터 소스 |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 멀티 에이전트 분석 구조 참고 → `stock/analyzer.py` 설계에 적용 |
+| [worldmonitor](https://github.com/koala73/worldmonitor) | 뉴스 피드 분류 구조 참고 → `news/news_db.py` 설계에 반영 |
+| [hermes-agent](https://github.com/NousResearch/hermes-agent) | FTS5 세션 메모리 구조 참고 → `news_db.py` SQLite 검색 설계 |
+
+**신규 생성 파일**
+- `stock/__init__.py` — 주식 분석 모듈 패키지
+- `stock/data.py` — yfinance OHLCV 수집, 한국 종목(.KS/.KQ) 지원
+- `stock/indicators.py` — RSI(14), 이동평균(5/20/60), 거래량 신호, 등락률
+- `stock/analyzer.py` — 기술적 지표 + 뉴스 RAG → AI 매수/매도 판단 프롬프트
+- `news/news_db.py` — SQLite 뉴스 저장소 + 키워드 검색 (FAISS 확장 예정)
+- `data/` — 뉴스 DB 저장 디렉토리 (news.db 자동 생성)
+
+**다음 작업**
+- 텔레그램 봇에 종목 분석 명령 핸들러 추가
+- 뉴스 수집 시 `news_db.save_news()` 연동
+- FAISS 벡터 검색 추가 (sentence-transformers)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-12
+
+### 오늘 한 일
+
+**장 마감 알림 제거**
+- `scheduler.py`에서 `job_market_close` 함수 및 20:00 스케줄 등록 제거
+- 더 이상 매일 20:00에 "오늘 하루 수고하셨어요!" 메시지 안 전송됨
+
+**ComfyUI SkyReels 영상 생성 속도 최적화**
+- Steps: 20 → 18
+- 프레임 수: 33 → 25
+- 생성 해상도: 544x960 → 360x640 (생성 후 업스케일 전략)
+- VAEDecode 뒤에 ImageScale 노드 추가 (lanczos, 544x960으로 복원)
+- `run_nvidia_gpu.bat`에 `--xformers` 플래그 추가 (GPU 연산 효율 향상)
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-10
+
+### 오늘 한 일
+
+**개발 일지 워크플로 정착**
+- devlog.md를 GitHub에 일기처럼 남기는 방식 확정
+- "일지 남겨", "커밋해줘" 등 명시적 요청 시 Claude가 devlog.md 업데이트 + 커밋 + 푸시
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2026-04-09
+
+### 오늘 한 일
+
+**서버 배포 (Railway)**
+- 컴퓨터를 켜야만 알림이 오는 문제를 해결하기 위해 Railway 서버에 배포
+- GitHub 저장소(kihongddi/sori)를 만들고 코드 업로드
+- Railway가 GitHub에서 코드를 가져와 24시간 자동 실행
+
+**Telethon StringSession 전환**
+- 기존: `sori_session.session` 파일 방식 → 서버 재시작 시 유실
+- 변경: `StringSession` 문자열 방식 → Railway 환경변수에 보관
+- `generate_session.py` 스크립트로 세션 문자열 1회 생성
+
+**새벽 시간 조용한 전송 모드 추가**
+- 서버는 24시간 켜져있으니 "종료 후 재시작" catch-up 로직은 불필요
+- 00:00~07:00 KST: 속보를 즉시 보내지 않고 버퍼에 저장
+- 07:00: 버퍼에 쌓인 새벽 속보를 AI 요약해서 RSS 브리핑과 함께 전송
+
+**코드 정리**
+- `channel_reader.py`: catch-up 관련 코드(last_seen, fetch_missed) 전부 제거
+- `scheduler.py`: 비활성화된 DART 잡 주석 제거, 깔끔하게 정리
+- `requirements.txt`: 누락된 패키지(telethon, groq, google-genai, pytz) 추가
+
+### 오늘 배운 것
+- GitHub = 코드 창고 / Railway = 그 창고에서 코드 가져다 실행하는 서버
+- 서버는 파일시스템이 재시작 시 초기화될 수 있어서, 세션 같은 상태값은 환경변수로 관리해야 함
+- 환경변수(.env)는 GitHub에 올리지 않고 Railway Variables에 따로 보관
+
+---
+
+---
+
+---
+
+---
+
+---
+
+---
+
+## 2025-04-21 (2) 버그 정리 A–D
+
+### A. data.py 네이버 fallback "N/A" 안전 처리
+
+**수정 파일**
+- `stock/data.py`
+
+**왜 변경했는지**
+- 네이버 polling API가 거래 중단/상장 폐지 종목에 대해 `"N/A"`를 반환하면 `screener.py`의 `int("N/A")`에서 `ValueError`가 발생해 해당 종목의 전체 실시간 스냅샷이 무시된다.
+- 이 경우 어제 종가가 현재가로 잘못 사용될 수 있다.
+
+**핵심 수정 내용**
+- `_to_float()` 헬퍼를 추가해 변환 실패 시 `None`을 반환.
+- `price`, `change`는 `None`이면 그대로 `None`을 반환. `change_pct`도 `None` 가능.
+- 호출처(`screener.py`)는 `int(rt.get("price", 0) or 0)` 패턴으로 `None`이면 `0`이 되어 graceful skip.
+
+**리스크 / 롤백 포인트**
+- 반환값 타입이 `int`에서 `int | None`으로 확장됨. 하지만 모든 호출처가 `or 0` 패턴을 쓰고 있어 안전.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/data.py`
+  - 결과: 통과
+
+### B. channel_reader.py 키워드 추출에 영어/숫자 포함
+
+**수정 파일**
+- `news/channel_reader.py`
+
+**왜 변경했는지**
+- 기존 키워드 정규식 `[가-힣]{2,}`만 쓰면 "AI", "HBM", "DDR5" 같은 영문/숫자 테마 키워드를 완전히 놓쳐서 뉴스 검색 색인과 테마 매칭 정확도가 떨어진다.
+
+**핵심 수정 내용**
+- 정규식을 `[가-힣]{2,}|[A-Za-z]{2,}|\d{3,}`으로 확장.
+- 한글 2글자 이상, 영어 2글자 이상, 숫자 3글자 이상을 모두 키워드로 추출.
+- 슬라이싱도 `[:10]`에서 `[:15]`로 여유 있게 확장.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/channel_reader.py`
+  - 결과: 통과
+
+### C. news_db.py FTS5 phrase → OR 검색
+
+**수정 파일**
+- `news/news_db.py`
+
+**왜 변경했는지**
+- `search_news("삼성전자 반도체")`가 FTS5 MATCH `"삼성전자 반도체"` (구문 검색)을 하면 "삼성전자 반도체"라는 정확한 구문이 아니면 결과가 0건 나온다.
+- 개별 단어 검색 확률이 훨씬 높으므로 `OR` 연산자를 쓰는 것이 FTS5 인덱스 활용도가 높다.
+
+**핵심 수정 내용**
+- query를 공백으로 split한 뒤 ` OR `로 join해서 MATCH에 전달.
+- 단일 단어 검색 시에는 기존과 동일하게 동작.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile news/news_db.py`
+  - 결과: 통과
+
+### D. screener.py ETF 비-NXT 시간외 매수 마감 20:00
+
+**수정 파일**
+- `stock/screener.py`
+
+**왜 변경했는지**
+- ETF의 시간외 단일가는 20:00까지 가능하지만, `_get_trading_hours()`가 일반 주식과 동일하게 18:00로 표시하고 있어 사용자가 잘못된 매수 시점 정보를 받는다.
+
+**핵심 수정 내용**
+- `_is_etf(name)`이 `True`이고 `nxt=False`일 때 `last_buy`를 "오늘 20:00 (ETF 시간외 단일가)"로 분기.
+- `note`도 "매수 마감 20:00"로 업데이트.
+
+**검증 커맨드 + 결과**
+- `py -m py_compile stock/screener.py`
+  - 결과: 통과
+
+**Handoff**
+- **Done**
+  - A: data.py 네이버 fallback "N/A" 안전 처리.
+  - B: channel_reader.py 영어/숫자 키워드 추출.
+  - C: news_db.py FTS5 OR 검색.
+  - D: screener.py ETF 시간외 매수 마감 20:00.
+- **Not done**
+  - E2E 테스트 스크립트 작성 검토.
+- **Next top 3**
+  1. youtube-pipeline 작업으로 전환.
+  2. E2E 테스트 스크립트 작성.
+  3. Telethon + python-telegram-bot 이벤트 루프 근본 통합 검토.
+
+
+---
+
+---

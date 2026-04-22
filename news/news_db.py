@@ -49,8 +49,8 @@ def _get_engine():
         return _engine
 
     if DATABASE_URL:
-        # PostgreSQL (Railway) — pg8000 사용
-        url = DATABASE_URL.replace("postgresql://", "postgresql+pg8000://")
+        # PostgreSQL (Railway) — psycopg2 사용
+        url = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://")
         _engine = create_engine(url, pool_pre_ping=True, echo=False)
         logger.info("PostgreSQL 연결: %s...", DATABASE_URL[:30])
     else:
@@ -165,6 +165,84 @@ def save_news(title: str, body: str = "", source: str = "", url: str = "", keywo
             return -1
 
 
+def save_news_batch(items: list[dict]) -> int:
+    """
+    뉴스 배치 저장. 중복 URL은 무시.
+    SQLite: 단일 트랜잭션 내 반복 INSERT (executemany는 FTS5 rowid 추적 어려움).
+    PostgreSQL: multi-row INSERT + ON CONFLICT DO NOTHING.
+    반환: 성공 저장 건수 (FTS5 포함).
+    """
+    if not items:
+        return 0
+
+    _init_db()
+    engine = _get_engine()
+    now = datetime.utcnow()
+
+    with Session(engine) as session:
+        try:
+            if _is_postgres():
+                # PostgreSQL: multi-row INSERT + ON CONFLICT
+                from sqlalchemy.dialects.postgresql import insert as pg_insert
+                stmt = pg_insert(News).values([
+                    {
+                        "title": it["title"][:200],
+                        "body": it.get("body", ""),
+                        "source": it.get("source", ""),
+                        "url": it["url"],
+                        "keywords": json.dumps(it.get("keywords", []), ensure_ascii=False),
+                        "collected_at": now,
+                    }
+                    for it in items
+                ])
+                stmt = stmt.on_conflict_do_nothing(index_elements=["url"])
+                result = session.execute(stmt)
+                session.commit()
+                return result.rowcount
+            else:
+                # SQLite: 단일 트랜잭션으로 개별 INSERT + FTS5 동기화
+                count = 0
+                for it in items:
+                    result = session.execute(
+                        text("""
+                            INSERT OR IGNORE INTO news (title, body, source, url, keywords, collected_at)
+                            VALUES (:title, :body, :source, :url, :keywords, :collected_at)
+                        """),
+                        {
+                            "title": it["title"][:200],
+                            "body": it.get("body", ""),
+                            "source": it.get("source", ""),
+                            "url": it["url"],
+                            "keywords": json.dumps(it.get("keywords", []), ensure_ascii=False),
+                            "collected_at": now.isoformat(),
+                        },
+                    )
+                    last_id = result.lastrowid
+                    if last_id and last_id > 0:
+                        session.execute(
+                            text("INSERT INTO news_fts (rowid, title, body, keywords) VALUES (:rowid, :title, :body, :keywords)"),
+                            {
+                                "rowid": last_id,
+                                "title": it["title"][:200],
+                                "body": it.get("body", ""),
+                                "keywords": json.dumps(it.get("keywords", []), ensure_ascii=False),
+                            },
+                        )
+                        count += 1
+                session.commit()
+                return count
+        except Exception as e:
+            session.rollback()
+            logger.error("뉴스 배치 저장 실패: %s", e)
+            try:
+                import traceback
+                from telegram_bot.sender import send_error_alert
+                send_error_alert("news_db.save_news_batch 실패", e, traceback.format_exc())
+            except Exception:
+                pass
+            return 0
+
+
 def search_news(query: str, limit: int = 5) -> list[str]:
     """뉴스 검색. PostgreSQL: ILIKE, SQLite: FTS5."""
     if not query or not query.strip():
@@ -244,10 +322,10 @@ def get_recent_news(limit: int = 20) -> list[dict]:
     engine = _get_engine()
     with Session(engine) as session:
         rows = session.execute(
-            text("SELECT title, source, url, collected_at::text FROM news ORDER BY collected_at DESC LIMIT :limit"),
+            text("SELECT title, source, url, collected_at FROM news ORDER BY collected_at DESC LIMIT :limit"),
             {"limit": limit},
         ).fetchall()
-        return [{"title": r[0], "source": r[1], "url": r[2], "at": r[3]} for r in rows]
+        return [{"title": r[0], "source": r[1], "url": r[2], "at": str(r[3])} for r in rows]
 
 
 def get_today_news(limit: int = 100) -> list[dict]:
@@ -258,13 +336,13 @@ def get_today_news(limit: int = 100) -> list[dict]:
     with Session(engine) as session:
         rows = session.execute(
             text("""
-                SELECT title, body, source, keywords, collected_at::text
+                SELECT title, body, source, keywords, collected_at
                 FROM news WHERE collected_at >= :today
                 ORDER BY collected_at DESC LIMIT :limit
             """),
             {"today": today, "limit": limit},
         ).fetchall()
-        return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
+        return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": str(r[4])} for r in rows]
 
 
 def get_news_since(days_back: int = 1, limit: int = 200, since_hour: int = 0) -> list[dict]:
@@ -276,13 +354,13 @@ def get_news_since(days_back: int = 1, limit: int = 200, since_hour: int = 0) ->
     with Session(engine) as session:
         rows = session.execute(
             text("""
-                SELECT title, body, source, keywords, collected_at::text
+                SELECT title, body, source, keywords, collected_at
                 FROM news WHERE collected_at >= :since
                 ORDER BY collected_at DESC LIMIT :limit
             """),
             {"since": since, "limit": limit},
         ).fetchall()
-        return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": r[4]} for r in rows]
+        return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": str(r[4])} for r in rows]
 
 
 def get_news_count() -> int:
