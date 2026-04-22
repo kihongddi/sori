@@ -404,16 +404,30 @@ def build_feedback_detail_report(results: list[dict]) -> str:
     if not results:
         return ""
 
-    lines = ["🧾 <b>[12:00 종목별 상세 피드백]</b>"]
+    total = len(results)
+    wins = sum(1 for r in results if (r.get("return_pct") or 0) > 0)
+    avg_ret = sum((r.get("return_pct") or 0) for r in results) / total if total else 0.0
+    lines = [
+        "🧾 <b>[12:00 종목별 상세 피드백]</b>",
+        f"요약: 전체 {total}건 | 수익 {wins}건 | 손실 {total - wins}건 | 평균 {avg_ret:+.2f}%",
+    ]
     for i, r in enumerate(results, 1):
         pnl = r.get("return_pct", 0.0)
         bucket = r.get("bucket", "main")
+        bucket_label = {
+            "main": "메인",
+            "high_risk": "고위험",
+            "ultra_high_risk": "초고위험",
+        }.get(bucket, bucket)
         theme = r.get("theme", "")
         issues = r.get("news_issues", []) or []
+        warnings = r.get("risk_warnings", []) or []
         issues_str = ", ".join(issues[:4]) if issues else "없음"
+        warnings_str = ", ".join(warnings[:4]) if warnings else "없음"
+        pnl_icon = "✅" if pnl > 0 else "❌"
 
         lines.append(
-            f"\n<b>{i}. {r.get('name','?')} ({r.get('code','')})</b> [{bucket}]"
+            f"\n{pnl_icon} <b>{i}. {r.get('name','?')} ({r.get('code','')})</b> [{bucket_label}]"
             + (f" | 테마: {theme}" if theme else "")
         )
         lines.append(
@@ -437,6 +451,9 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         )
         lines.append(
             f"- 당일등락: {r.get('stock_diff',0):+.1f}% | 뉴스 이슈: {issues_str}"
+        )
+        lines.append(
+            f"- 경고 태그: {warnings_str}"
         )
 
     return "\n".join(lines)
@@ -499,6 +516,7 @@ def get_report(days: int = 7) -> str:
         total = len(rows)
         wins = sum(1 for r in rows if r.t1_return_pct and r.t1_return_pct > 0)
         losses = total - wins
+        win_rate = (wins / total * 100) if total else 0
         avg_return = (
             sum(r.t1_return_pct for r in rows if r.t1_return_pct) / total
             if total
@@ -508,8 +526,8 @@ def get_report(days: int = 7) -> str:
         hit_stop = sum(1 for r in rows if r.t1_hit_stop)
 
         lines = [
-            f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
-            f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {wins/total*100:.0f}%",
+            f"📊 <b>백테스트 성적표 (최근 {days}일)</b>\n",
+            f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
             f"-5% 손절 터치: {hit_stop}건 ({hit_stop/total*100:.0f}%)",
@@ -520,7 +538,12 @@ def get_report(days: int = 7) -> str:
         for r in rows:
             ret = r.t1_return_pct
             icon = "✅" if ret and ret > 0 else "❌"
-            tag = f"[{r.bucket}]" if r.bucket else ""
+            bucket_label = {
+                "main": "메인",
+                "high_risk": "고위험",
+                "ultra_high_risk": "초고위험",
+            }.get(r.bucket or "", r.bucket or "")
+            tag = f"[{bucket_label}]" if bucket_label else ""
             lines.append(
                 f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{r.t1_close:,.0f} ({ret:+.1f}%)"
             )
