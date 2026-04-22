@@ -10,6 +10,7 @@
 import html
 import logging
 import requests
+import re
 from bs4 import BeautifulSoup
 from urllib.parse import quote
 
@@ -23,9 +24,34 @@ _HEADERS = {
 }
 
 
-def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
+def _normalize_query_variants(query: str) -> list[str]:
     """
-    네이버 뉴스 검색 (최신순).
+    네이버 뉴스 검색용 대체 쿼리 생성.
+    예) "조선_Eco선" -> ["조선_Eco선", "조선 Eco선", "조선"]
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    variants: list[str] = [q]
+
+    # 1) 구분자 정리
+    cleaned = q.replace("_", " ").replace("/", " ").replace("(", " ").replace(")", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned and cleaned not in variants:
+        variants.append(cleaned)
+
+    # 2) 첫 키워드(테마 핵심) 시도
+    base = cleaned.split(" ")[0] if cleaned else q.split("_")[0]
+    if base and base not in variants:
+        variants.append(base)
+
+    return variants
+
+
+def _search_naver_news_once(query: str, limit: int = 8) -> list[dict]:
+    """
+    네이버 뉴스 단일 쿼리 검색 (최신순).
     반환: [{"title": str, "body": str, "url": str}, ...]
     """
     url = (
@@ -41,18 +67,9 @@ def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
         soup = BeautifulSoup(res.text, "html.parser")
         items = []
 
-        news_areas = soup.select("div.news_area")
+        # 2026-04: 뉴스 카드 구조가 간헐적으로 바뀌므로 다중 셀렉터로 대응
+        news_areas = soup.select("div.news_area, ul.list_news li.bx, div.group_news ul li.bx")
         if not news_areas:
-            logger.warning("네이버 뉴스 검색 결과 없음 (%s) — HTML 구조 변경 가능성", query)
-            try:
-                from telegram_bot.sender import send_status_alert
-                send_status_alert(
-                    f"naver_news_empty:{query}",
-                    f"📭 <b>[뉴스 검색 0건]</b> 네이버 검색: <code>{html.escape(query)}</code>\n"
-                    f"결과가 0건입니다. HTML 구조 변경 또는 검색어 문제 가능성."
-                )
-            except Exception:
-                pass
             return []
 
         for item in news_areas[:limit]:
@@ -77,6 +94,34 @@ def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
         except Exception:
             pass
         return []
+
+
+def _search_naver_news(query: str, limit: int = 8) -> list[dict]:
+    """
+    네이버 뉴스 검색 (최신순).
+    쿼리 변형을 순차 시도해 0건 문제를 완화한다.
+    """
+    tried: list[str] = []
+    for q in _normalize_query_variants(query):
+        tried.append(q)
+        items = _search_naver_news_once(q, limit=limit)
+        if items:
+            if q != query:
+                logger.info("네이버 뉴스 대체쿼리 성공: '%s' -> '%s' (%d건)", query, q, len(items))
+            return items
+
+    logger.warning("네이버 뉴스 검색 결과 없음 (%s) — 시도: %s", query, ", ".join(tried))
+    try:
+        from telegram_bot.sender import send_status_alert
+        send_status_alert(
+            f"naver_news_empty:{query}",
+            f"📭 <b>[뉴스 검색 0건]</b> 네이버 검색: <code>{html.escape(query)}</code>\n"
+            f"시도 쿼리: {html.escape(', '.join(tried))}\n"
+            f"검색어/HTML 구조 변경 가능성."
+        )
+    except Exception:
+        pass
+    return []
 
 
 def collect_news_for_theme(theme_name: str, limit: int = 8) -> int:

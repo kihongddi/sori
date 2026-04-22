@@ -25,11 +25,11 @@ TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 # Gemini API 키 (aistudio.google.com에서 발급)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
+# OpenAI API 키 (platform.openai.com)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
 # Groq API 키 (console.groq.com에서 발급) — fallback 전용
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-# Kimi (Moonshot) API 키 — primary AI
-KIMI_API_KEY = os.getenv("KIMI_API_KEY")
 
 # DeepSeek API 키 (platform.deepseek.com에서 발급)
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
@@ -37,14 +37,8 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 # Anthropic (Claude) API 키 (console.anthropic.com에서 발급)
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
-# OpenRouter API 키 (openrouter.ai) — Kimi/Groq/Claude 통합
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-
 # Cerebras API 키 (cloud.cerebras.ai)
 CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY")
-
-# Together API 키 (api.together.xyz)
-TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 
 # Telethon StringSession 문자열 (generate_session.py로 생성, 로컬 영구 세션용)
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")

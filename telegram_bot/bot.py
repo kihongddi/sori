@@ -118,13 +118,12 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{usage['primary_status']}\n"
         f"├ 모델: {usage['primary_model']}\n"
         f"└ 상태: 정상 작동\n\n"
-        f"🆓 <b>OpenRouter Free Chain</b>\n"
-        f"└ 상태: {usage.get('openrouter_free_chain', '미설정')}\n\n"
+        f"💎 <b>Gemini Fallback</b>\n"
+        f"└ 상태: {usage.get('gemini_status', '미설정')}\n\n"
         f"⚡ <b>Cerebras Fallback</b>\n"
         f"└ 상태: {usage.get('cerebras_status', '미설정')}\n\n"
-        f"🧩 <b>Together Fallback</b>\n"
-        f"└ 상태: {usage.get('together_status', '미설정')}\n\n"
         f"🔑 <b>Groq Fallback</b>\n"
+        f"├ 상태: {usage.get('groq_status', '미설정')}\n"
         f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
         f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)",
         parse_mode="HTML"
@@ -159,18 +158,23 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             falling = t.get("falling_count", 0)
             total = rising + falling
             strength_ratio = (rising / total * 100) if total else 0.0
-            # 키움 원본 main_stock에는 해외 종목명이 섞일 수 있어, 한국 6자리 코드 기반 대표종목으로 보정
-            main_stock = t.get("main_stock", "N/A")
+            # 키움 원본 main_stock에는 해외 종목명이 섞일 수 있어, 한국 종목코드 기반으로 강제 보정
+            # 코드 형식은 "005930" 또는 "005930_AL"처럼 접미가 붙을 수 있다.
+            main_stock = "국내 대표종목 없음"
             theme_code = t.get("code", "")
             if theme_code:
                 try:
+                    def _is_korean_stock_code(raw_code: str) -> bool:
+                        base = str(raw_code or "").strip().split("_")[0]
+                        return bool(_STOCK_CODE_RE.match(base))
+
                     k_stocks = [
                         s for s in get_theme_stocks(theme_code)
-                        if _STOCK_CODE_RE.match(str(s.get("code", "")).strip())
+                        if _is_korean_stock_code(s.get("code", ""))
                     ]
                     if k_stocks:
                         k_stocks.sort(key=lambda s: float(s.get("change_pct", 0) or 0), reverse=True)
-                        main_stock = k_stocks[0].get("name", main_stock) or main_stock
+                        main_stock = k_stocks[0].get("name", "") or "국내 대표종목 없음"
                 except Exception:
                     pass
             reason = (
