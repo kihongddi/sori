@@ -813,10 +813,30 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         from stock.backtest import get_adaptive_weight_adjustments
 
         themes = await loop.run_in_executor(None, lambda: get_rising_themes(min_diff=2.0, limit=8))
+        if not themes:
+            await _run_sync(
+                send_message,
+                "🌙 <b>[19:30 심상치않음 탐지]</b> 상승 테마 데이터를 가져오지 못해 분석을 건너뜁니다.\n"
+                "키움 토큰/연결 상태를 확인해 주세요.",
+            )
+            return
+
         candidates = await loop.run_in_executor(None, lambda: get_top_theme_stocks(top_themes=8, min_theme_diff=2.0, themes=themes))
+        if not candidates:
+            await _run_sync(
+                send_message,
+                "🌙 <b>[19:30 심상치않음 탐지]</b> 테마 종목 데이터를 가져오지 못해 분석을 건너뜁니다.\n"
+                "키움 토큰/연결 상태를 확인해 주세요.",
+            )
+            return
+
         buckets = await loop.run_in_executor(None, lambda: screen_stocks(candidates, main_top_n=20, high_risk_top_n=10))
         universe = buckets.get("main", []) + buckets.get("high_risk", [])
         if not universe:
+            await _run_sync(
+                send_message,
+                "🌙 <b>[19:30 심상치않음 탐지]</b> 스크리닝 가능한 종목이 없어 분석을 건너뜁니다.",
+            )
             return
 
         weight_adj = await loop.run_in_executor(None, get_adaptive_weight_adjustments)

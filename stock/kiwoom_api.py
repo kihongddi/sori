@@ -54,6 +54,13 @@ _token: str | None = None
 _token_expires: datetime | None = None
 
 
+def _invalidate_token():
+    """메모리 토큰 강제 무효화 (인증 오류 시 재발급 유도)."""
+    global _token, _token_expires
+    _token = None
+    _token_expires = None
+
+
 def _issue_token() -> str:
     """접근토큰 발급 (au10001). 24시간 유효."""
     global _token, _token_expires
@@ -174,8 +181,24 @@ def _call(api_id: str, endpoint: str, data: dict,
                 _time.sleep(min(wait, 10))
                 continue
             res.raise_for_status()
+            body = res.json()
+
+            rc = str(body.get("return_code"))
+            msg = str(body.get("return_msg", ""))
+
+            # 키움 인증 토큰 만료/무효(8005) 시 1회 이상 즉시 재발급 후 재시도
+            if ("8005" in msg or "Token이 유효하지 않습니다" in msg) and _attempt < 2:
+                logger.warning("키움 토큰 무효 감지 (%s) — 토큰 재발급 후 재시도 [%d/3]", api_id, _attempt + 1)
+                _invalidate_token()
+                token = get_token()
+                headers["authorization"] = f"Bearer {token}"
+                _time.sleep(0.2)
+                continue
+
+            # return_code는 http 200이어도 실패일 수 있으므로 성공/실패 모두 body 유지
             break
-        body = res.json()
+        # loop 내에서 body가 반드시 세팅되지만, 정적 분석기 호환용 기본값 보강
+        body = locals().get("body", {})
 
         rc = body.get("return_code")
         if str(rc) not in ("0", "None"):
