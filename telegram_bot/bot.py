@@ -3,6 +3,7 @@
 # 종목명/코드를 보내면 뉴스 RAG + 기술적 지표 분석 → 매수/매도/관망 추천
 
 import asyncio
+import html
 import re
 import os
 import sys
@@ -15,6 +16,14 @@ from telegram_bot.sender import send_message
 # 한국 종목코드 패턴 (6자리 숫자)
 _STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def _escape_telegram_html(text: str) -> str:
+    """
+    분석 결과 본문을 텔레그램 HTML 안전 문자열로 변환.
+    unsupported tag 파싱 오류를 방지한다.
+    """
+    return html.escape(str(text or ""), quote=False)
 
 
 def _base_stock_code(raw_code: str) -> str:
@@ -144,7 +153,8 @@ async def _run_analysis(update: Update, query: str):
 
         # Telegram editMessage 한도: 4096자 → 초과 시 줄 단위 분할 전송
         from telegram_bot.sender import split_and_balance_html
-        chunks = split_and_balance_html(result)
+        safe_result = _escape_telegram_html(result)
+        chunks = split_and_balance_html(safe_result)
         if len(chunks) == 1:
             await msg.edit_text(chunks[0], parse_mode="HTML")
         else:

@@ -9,7 +9,7 @@
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time
 from pathlib import Path
 
 import holidays
@@ -19,6 +19,13 @@ logger = logging.getLogger("sori.market_calendar")
 
 _KST = pytz.timezone("Asia/Seoul")
 _HOLIDAY_PATH = Path("data/holidays.json")
+
+# 시장 구간 타입 상수
+MARKET_PRE_NXT = "MARKET_PRE_NXT"
+MARKET_MAIN_KRX_NXT = "MARKET_MAIN_KRX_NXT"
+MARKET_AFTER_NXT = "MARKET_AFTER_NXT"
+MARKET_BREAK = "MARKET_BREAK"
+MARKET_CLOSED = "MARKET_CLOSED"
 
 
 def _load_all() -> dict:
@@ -57,6 +64,44 @@ def is_market_day(d: datetime) -> bool:
     if d.weekday() >= 5:  # 토(5), 일(6)
         return False
     return d.strftime("%Y-%m-%d") not in get_holidays(d.year)
+
+
+def get_current_market_type(now: datetime | None = None) -> str:
+    """
+    현재 시각의 시장 구간 반환.
+
+    구간 정의 (KST):
+      - 08:00 ~ 08:49: MARKET_PRE_NXT
+      - 08:50 ~ 08:59: MARKET_BREAK
+      - 09:00 ~ 15:19: MARKET_MAIN_KRX_NXT
+      - 15:20 ~ 15:30: MARKET_BREAK
+      - 15:31 ~ 20:00: MARKET_AFTER_NXT
+      - 그 외: MARKET_CLOSED
+
+    휴장일(주말/공휴일)은 시간과 무관하게 MARKET_CLOSED.
+    """
+    now = now or datetime.now(tz=_KST)
+    if now.tzinfo is None:
+        now = _KST.localize(now)
+    else:
+        now = now.astimezone(_KST)
+
+    if not is_market_day(now):
+        return MARKET_CLOSED
+
+    cur = now.time()
+
+    if time(8, 0) <= cur <= time(8, 49, 59):
+        return MARKET_PRE_NXT
+    if time(8, 50) <= cur <= time(8, 59, 59):
+        return MARKET_BREAK
+    if time(9, 0) <= cur <= time(15, 19, 59):
+        return MARKET_MAIN_KRX_NXT
+    if time(15, 20) <= cur <= time(15, 30, 59):
+        return MARKET_BREAK
+    if time(15, 31) <= cur <= time(20, 0):
+        return MARKET_AFTER_NXT
+    return MARKET_CLOSED
 
 
 def is_tomorrow_market_day(today: datetime | None = None) -> bool:

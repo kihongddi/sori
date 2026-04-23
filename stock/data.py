@@ -61,13 +61,8 @@ def _load_stock_master():
                 else:
                     market_map[code] = m
 
-            # NXT 근사: 시총 상위 (shares 기반 — 정확한 시총은 가격 필요하므로 근사)
-            kospi_codes = [c for c, m in market_map.items() if m == "KOSPI"]
-            kosdaq_codes = [c for c, m in market_map.items() if m == "KOSDAQ"]
-            # shares 상위로 근사
-            kospi_sorted = sorted(kospi_codes, key=lambda c: master[c].get("shares", 0), reverse=True)
-            kosdaq_sorted = sorted(kosdaq_codes, key=lambda c: master[c].get("shares", 0), reverse=True)
-            nxt_set = set(kospi_sorted[:380]) | set(kosdaq_sorted[:420])
+            # 키움 원본 nxtEnable 사용 (근사치 대신 정식 플래그)
+            nxt_set = {code for code, info in master.items() if bool(info.get("nxt_enable"))}
 
             return ticker_map, market_map, nxt_set
         except Exception as e:
@@ -106,7 +101,7 @@ def get_market_type(code: str) -> str:
 
 
 def is_nxt_eligible(code: str) -> bool:
-    """NXT(넥스트레이드) 거래 가능 종목인지 (시총 기준 근사)."""
+    """NXT(넥스트레이드) 거래 가능 종목인지."""
     code6 = _norm_stk_cd(code)
     return code6 in _load_stock_master()[2]
 
@@ -119,8 +114,13 @@ def name_to_code(name: str) -> str | None:
     ticker_map = _load_ticker_map()
     if name in ticker_map:
         return ticker_map[name]
+    # 영문 대소문자 차이 보정 (예: sk이터닉스 -> SK이터닉스)
+    lowered = name.lower()
     for n, c in ticker_map.items():
-        if name in n:
+        if n.lower() == lowered:
+            return c
+    for n, c in ticker_map.items():
+        if lowered in n.lower():
             return c
     return None
 

@@ -288,8 +288,8 @@ def get_stock_master(refresh: bool = False) -> dict:
     전 종목 마스터. 1일 1회 캐시.
     엔드포인트: /api/dostk/stkinfo
     요청: mrkt_tp (0=코스피, 10=코스닥)
-    응답: list[{code, name, listCount, marketName, ...}]
-    반환: {code: {"name": str, "market": str, "shares": int}, ...}
+    응답: list[{code, name, listCount, marketName, nxtEnable, ...}]
+    반환: {code: {"name": str, "market": str, "shares": int, "nxt_enable": bool}, ...}
     """
     global _master_cache, _master_ts
 
@@ -306,6 +306,7 @@ def get_stock_master(refresh: bool = False) -> dict:
                     "name": item.get("name", "").strip(),
                     "market": item.get("marketName", "").strip(),
                     "shares": _parse_int(item.get("listCount", "0")),
+                    "nxt_enable": str(item.get("nxtEnable", "")).strip().upper() == "Y",
                 }
 
     _master_cache = master

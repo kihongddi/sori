@@ -15,6 +15,7 @@ import logging
 import os
 import re
 from datetime import time, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 from telegram.ext import ContextTypes
@@ -97,6 +98,27 @@ def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
     return out
 
 
+@lru_cache(maxsize=4096)
+def _is_nxt_code(code: str) -> bool:
+    try:
+        from stock.data import is_nxt_eligible
+        return bool(is_nxt_eligible(code))
+    except Exception:
+        return False
+
+
+def _market_tag(name: str = "", code: str = "", payload: dict | None = None) -> str:
+    payload = payload or {}
+    th = payload.get("trading_hours")
+    if isinstance(th, dict) and "nxt" in th:
+        return "[NXT]" if bool(th.get("nxt")) else "[KRX]"
+    if payload.get("market_tag") in ("[NXT]", "[KRX]"):
+        return str(payload.get("market_tag"))
+    if code and _is_nxt_code(str(code).strip()):
+        return "[NXT]"
+    return "[KRX]"
+
+
 async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     """
     매일 07:00 — 아침 뉴스 요약
@@ -156,7 +178,8 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
                             theme = r["theme"]
                             for t in texts:
                                 if name in t or (theme and theme in t):
-                                    matched.append(f"• {name}" + (f" (테마: {theme})" if theme else ""))
+                                    tag = r.get("market_tag", "[KRX]")
+                                    matched.append(f"• {tag} {name}" + (f" (테마: {theme})" if theme else ""))
                                     break
                         if matched:
                             if not await _run_sync(
@@ -296,8 +319,9 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
                         catch_up = catch.get("catch_up", [])[:3]
                         if catch_up:
                             for s in catch_up:
+                                tag = _market_tag(s.get("name", ""), s.get("code", ""), s)
                                 lines.append(
-                                    f"  ↳ {s['name']}({s['code']}) | "
+                                    f"  ↳ {tag} {s['name']}({s['code']}) | "
                                     f"캐치업갭 {s['catch_up_gap']}% | 현재 {s['change_pct']:+.1f}%"
                                 )
                         else:
@@ -511,6 +535,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             """AI 리포트 생성 + 보류 판정 체크 + 분배. 승인되면 True 반환."""
             from telegram_bot.sender import send_error_alert
             stock_name = stock.get("name", "?")
+            stock_code = stock.get("stock_code", "")
+            tagged_stock_name = f"{_market_tag(stock_name, stock_code, stock)} {stock_name}"
             dispatch = dispatch or (lambda msg: _run_sync(send_message, msg))
 
             def _compact_report(raw_report: str) -> str:
@@ -592,7 +618,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
                 if not report:
                     await dispatch(
-                        f"⚠️ <b>{label_prefix} {stock_name}</b> — AI 분석 결과 없음 (API 오류 가능)"
+                        f"⚠️ <b>{label_prefix} {tagged_stock_name}</b> — AI 분석 결과 없음 (API 오류 가능)"
                     )
                     return False
                 # analyze_swing이 실패 문자열(❌ ...)을 반환하는 경우, 성공 리포트로 처리하지 않는다.
@@ -610,14 +636,14 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     compact_reason = _compact_reject_reason(reason)
                     held_reports.append(
                         {
-                            "name": stock_name,
+                            "name": tagged_stock_name,
                             "code": stock.get("stock_code", ""),
                             "bucket": "고위험" if is_high_risk else "메인",
                             "reason": compact_reason,
                         }
                     )
                     await dispatch(
-                        f"🚫 <b>{label_prefix} {stock_name}</b> — AI 판정 보류\n\n"
+                        f"🚫 <b>{label_prefix} {tagged_stock_name}</b> — AI 판정 보류\n\n"
                         f"<b>보류 근거:</b>\n{compact_reason}"
                     )
                     return False
@@ -626,7 +652,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 rec_ok = await _run_sync(record_recommendation, stock)
                 if not rec_ok:
                     await dispatch(
-                        f"⚠️ <b>{label_prefix} {stock_name}</b> — 추천 DB 기록에 실패했습니다. "
+                        f"⚠️ <b>{label_prefix} {tagged_stock_name}</b> — 추천 DB 기록에 실패했습니다. "
                         "(진입가 없음 또는 DB 오류) 12:00 피드백에 반영되지 않을 수 있어요."
                     )
                     return False
@@ -645,7 +671,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 import traceback
                 tb = traceback.format_exc()
-                await _run_sync(send_error_alert, f"AI 분석 실패 — {stock_name}", e, tb[-600:])
+                await _run_sync(send_error_alert, f"AI 분석 실패 — {tagged_stock_name}", e, tb[-600:])
                 return False
 
         approved_items: list[dict] = []
@@ -694,7 +720,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 risks = stock.get("risk_warnings", []) or ["초고위험 사유 없음"]
                 await _run_sync(
                     send_message,
-                    f"[초고위험 {i}/{len(ultra_high_risk)}] <b>{stock.get('name','?')}({stock.get('stock_code','')})</b>\n"
+                    f"[초고위험 {i}/{len(ultra_high_risk)}] <b>{_market_tag(stock.get('name','?'), stock.get('stock_code',''), stock)} {stock.get('name','?')}({stock.get('stock_code','')})</b>\n"
                     f"- 테마: {stock.get('theme','')} ({stock.get('theme_diff',0):+.1f}%)\n"
                     f"- 스코어: {stock.get('screen_score',0)}점\n"
                     f"- 사유: {' / '.join(risks[:4])}",
@@ -801,7 +827,7 @@ def _score_unusual_stock(stock: dict, news_items: list[dict], weight_adj: dict) 
 
 
 async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
-    """19:30 — 심상치 않은(갭상 가능성) 종목 탐지 알림."""
+    """19:30 — 야간 시그널(갭상 가능성) 종목 탐지 알림."""
     now = datetime.now(tz=_KST)
     if now.weekday() not in _WEEKDAYS or not is_market_day(now):
         return
@@ -816,7 +842,7 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         if not themes:
             await _run_sync(
                 send_message,
-                "🌙 <b>[19:30 심상치않음 탐지]</b> 상승 테마 데이터를 가져오지 못해 분석을 건너뜁니다.\n"
+                "🌙 <b>[19:30 야간 시그널]</b> 상승 테마 데이터를 가져오지 못해 분석을 건너뜁니다.\n"
                 "키움 토큰/연결 상태를 확인해 주세요.",
             )
             return
@@ -825,7 +851,7 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         if not candidates:
             await _run_sync(
                 send_message,
-                "🌙 <b>[19:30 심상치않음 탐지]</b> 테마 종목 데이터를 가져오지 못해 분석을 건너뜁니다.\n"
+                "🌙 <b>[19:30 야간 시그널]</b> 테마 종목 데이터를 가져오지 못해 분석을 건너뜁니다.\n"
                 "키움 토큰/연결 상태를 확인해 주세요.",
             )
             return
@@ -835,7 +861,7 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         if not universe:
             await _run_sync(
                 send_message,
-                "🌙 <b>[19:30 심상치않음 탐지]</b> 스크리닝 가능한 종목이 없어 분석을 건너뜁니다.",
+                "🌙 <b>[19:30 야간 시그널]</b> 스크리닝 가능한 종목이 없어 분석을 건너뜁니다.",
             )
             return
 
@@ -849,24 +875,25 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         scored.sort(key=lambda x: x[1]["total"], reverse=True)
         top = scored[:3]
         if not top:
-            await _run_sync(send_message, "🌙 <b>[19:30 심상치않음 탐지]</b> 기준(70점) 이상 종목 없음")
+            await _run_sync(send_message, "🌙 <b>[19:30 야간 시그널]</b> 기준(70점) 이상 종목 없음")
             return
 
         lines = [
-            "🌙 <b>[19:30 심상치않음 탐지]</b>",
+            "🌙 <b>[19:30 야간 시그널]</b>",
             "아래 종목은 내일 시초 갭상 가능성 후보입니다. (참고용)",
             f"점수표: 뉴스25·수급30·퀀트20·테마15·리스크(-15) / 적응샘플 {weight_adj.get('sample',0)}건",
             "",
         ]
         for i, (s, sc) in enumerate(top, 1):
+            tag = _market_tag(s.get("name", ""), s.get("stock_code", ""), s)
             lines.append(
-                f"{i}) <b>{s.get('name','?')}({s.get('stock_code','')})</b> — {sc['total']}점\n"
+                f"{i}) <b>{tag} {s.get('name','?')}({s.get('stock_code','')})</b> — {sc['total']}점\n"
                 f"   뉴스 {sc['news']} / 수급 {sc['flow']} / 퀀트 {sc['quant']} / 테마 {sc['theme']} / 리스크 {sc['risk']}\n"
                 f"   거래량 {s.get('volume_ratio20',0)}배 | RSI {s.get('rsi',0)} | 테마 {s.get('theme','')}({s.get('theme_diff',0):+.1f}%)"
             )
         await _run_sync(send_message, "\n".join(lines))
     except Exception as e:
-        logger.warning("19:30 심상치않음 탐지 실패: %s", e, exc_info=True)
+        logger.warning("19:30 야간 시그널 탐지 실패: %s", e, exc_info=True)
     finally:
         _record_job_run("job_swing_recommendation_evening")
 
@@ -921,7 +948,8 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
             # 키워드 매칭은 없지만, 언급 증가 자체는 참고 신호로 분리 표기
             status = "언급 증가(중립)"
             neutral_cnt += 1
-        lines.append(f"• <b>{name}</b>({s.get('stock_code','')}) — {status} / 15:30 이후 언급 {len(news_items)}건")
+        tag = _market_tag(name, s.get("stock_code", ""), s)
+        lines.append(f"• <b>{tag} {name}</b>({s.get('stock_code','')}) — {status} / 15:30 이후 언급 {len(news_items)}건")
         if tagged:
             for t in tagged[:2]:
                 lines.append(f"   - {t}")
@@ -1042,7 +1070,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                 if _should_alert(key, now, cooldown):
                     await _run_sync(send_message,
                         f"[알림] 공포지수 폭발 (Z-Score, {level}, {cooldown}분 쿨다운)\n"
-                        f"{s['name']}({s['code']}) | Z-Score: {analysis['z_score']}\n"
+                        f"{_market_tag(s.get('name',''), s.get('code',''), s)} {s['name']}({s['code']}) | Z-Score: {analysis['z_score']}\n"
                         f"ATR(20): {analysis['atr_20']:,}원 | 당일TR: {analysis['today_tr']:,}원\n"
                         f"신호: {analysis['signal']}"
                     )
@@ -1066,7 +1094,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
             if _should_alert(key, now, cooldown):
                 await _run_sync(send_message,
                     f"[알림] 쇼트 스퀴즈 후보 (3조건, {level}, {cooldown}분 쿨다운)\n"
-                    f"{c['name']}({c['code']}) | +{c['change_pct']}% | 거래량 {c['volume_ratio']}x\n"
+                    f"{_market_tag(c.get('name',''), c.get('code',''), c)} {c['name']}({c['code']}) | +{c['change_pct']}% | 거래량 {c['volume_ratio']}x\n"
                     f"대차잔고: {c['balance_qty']:,}주 | 공매도: {c.get('shorts_qty', 0):,}주"
                 )
                 _alert_last_sent[key] = now
@@ -1137,7 +1165,7 @@ def setup_jobs(application):
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-    job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="심상치않음탐지")
+    job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="야간시그널탐지")
     job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="장마감재점검")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
@@ -1149,7 +1177,7 @@ def setup_jobs(application):
     logger.info(" - 12:00 정오 피드백")
     logger.info(" - 14:50 뉴스 다이제스트")
     logger.info(" - 15:00 오버나이트 스윙 추천 (모든 승인 종목)")
-    logger.info(" - 19:30 심상치않음 탐지 (뉴스/지표/수급 종합 점수)")
+    logger.info(" - 19:30 야간 시그널 탐지 (뉴스/지표/수급 종합 점수)")
     logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
     logger.info(" - 08:00~20:00 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 2분간격)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")

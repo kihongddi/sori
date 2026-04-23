@@ -10,6 +10,14 @@ from stock import kiwoom_api as kw
 logger = logging.getLogger("sori.stock.account_monitor")
 
 
+def _market_tag(code: str) -> str:
+    try:
+        from stock.data import is_nxt_eligible
+        return "[NXT]" if is_nxt_eligible(code) else "[KRX]"
+    except Exception:
+        return "[KRX]"
+
+
 class AccountMonitor:
     """
     계좌 자동 모니터링 봇.
@@ -86,7 +94,7 @@ class AccountMonitor:
                     logger.warning("손절 실행: %s %.1f%%", code, ret_pct)
                     try:
                         kw.sell_stock(code, qty, trde_tp="3")
-                        self._notify(f"🔴 손절 실행: {h['name']}({code}) {ret_pct:.1f}%")
+                        self._notify(f"🔴 손절 실행: {_market_tag(code)} {h['name']}({code}) {ret_pct:.1f}%")
                     except Exception as e:
                         logger.error("손절 주문 실패 (%s): %s", code, e)
                 continue
@@ -99,7 +107,7 @@ class AccountMonitor:
                     kw.sell_stock(code, half_qty, trde_tp="3")
                     self._sold_half.add(code)
                     self._trailing_stops[code] = ret_pct
-                    self._notify(f"🟢 익절 1차: {h['name']}({code}) {ret_pct:.1f}% (절반 매도 {half_qty}주)")
+                    self._notify(f"🟢 익절 1차: {_market_tag(code)} {h['name']}({code}) {ret_pct:.1f}% (절반 매도 {half_qty}주)")
                 except Exception as e:
                     logger.error("익절 주문 실패 (%s): %s", code, e)
                 continue
@@ -115,7 +123,7 @@ class AccountMonitor:
                         logger.warning("트레일링 스탑: %s %.1f%% (최고 %.1f%%)", code, ret_pct, max_pct)
                         try:
                             kw.sell_stock(code, qty, trde_tp="3")
-                            self._notify(f"🟡 트레일링 스탑: {h['name']}({code}) {ret_pct:.1f}%")
+                            self._notify(f"🟡 트레일링 스탑: {_market_tag(code)} {h['name']}({code}) {ret_pct:.1f}%")
                         except Exception as e:
                             logger.error("트레일링 스탑 주문 실패 (%s): %s", code, e)
 
@@ -187,6 +195,6 @@ def get_account_summary_text() -> str:
         price = h.get("price", 0)
         ret = ((price - avg) / avg * 100) if avg > 0 else 0
         icon = "🟢" if ret > 0 else "🔴" if ret < 0 else "⚪"
-        lines.append(f"  {icon} {h['name']}({h['code']}) {h['qty']}주 | 매입 {avg:,}원 → 현재 {price:,}원 ({ret:+.1f}%)")
+        lines.append(f"  {icon} {_market_tag(h['code'])} {h['name']}({h['code']}) {h['qty']}주 | 매입 {avg:,}원 → 현재 {price:,}원 ({ret:+.1f}%)")
 
     return "\n".join(lines)

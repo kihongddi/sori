@@ -131,6 +131,32 @@ class LearningReport(Base):
 # 공개 함수
 # ─────────────────────────────────────────
 
+def _market_tag_from_trading_hours_json(trading_hours_json: str | None, code: str = "") -> str:
+    """추천 시점 trading_hours 기반 시장 태그 반환 (없으면 코드 기준 보정)."""
+    try:
+        payload = json.loads(trading_hours_json) if trading_hours_json else {}
+    except Exception:
+        payload = {}
+    if "nxt" in payload:
+        if bool(payload.get("nxt")):
+            return "[NXT]"
+        if code:
+            try:
+                from stock.data import is_nxt_eligible
+                if is_nxt_eligible(code):
+                    return "[NXT]"
+            except Exception:
+                pass
+        return "[KRX]"
+    if code:
+        try:
+            from stock.data import is_nxt_eligible
+            return "[NXT]" if is_nxt_eligible(code) else "[KRX]"
+        except Exception:
+            pass
+    return "[KRX]"
+
+
 def record_recommendation(stock: dict, rec_date: str = None) -> bool:
     """
     추천 종목 기록. scheduler.py에서 추천 시 호출.
@@ -491,6 +517,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                         else [],
                         "stock_diff": rec.stock_diff,
                         "rec_date": out["rec_date"],
+                        "market_tag": _market_tag_from_trading_hours_json(rec.trading_hours_json, rec.stock_code),
                     }
                 )
 
@@ -531,7 +558,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         hh = (r.get("t1_marks_hhmm") or "").strip()
         hh_s = f" [{hh} 봉]" if hh else ""
         stock_details.append(
-            f"[{icon}] {r['name']} ({r['theme']}) [{r['bucket']}]\n"
+            f"[{icon}] {r.get('market_tag','[KRX]')} {r['name']} ({r['theme']}) [{r['bucket']}]\n"
             f"  진입가 {r['entry']:,.0f} -> T+1 기준가{hh_s} {mk:,.0f} ({r['return_pct']:+.2f}%)\n"
             f"  T+1 일봉 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
             f"  스크리너: score={r['screen_score']}, RSI={r['rsi']}, "
@@ -685,7 +712,7 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         pnl_icon = "✅" if pnl > 0 else "❌"
 
         lines.append(
-            f"\n{pnl_icon} <b>{i}. {r.get('name','?')} ({r.get('code','')})</b> [{bucket_label}]"
+            f"\n{pnl_icon} <b>{i}. {r.get('market_tag','[KRX]')} {r.get('name','?')} ({r.get('code','')})</b> [{bucket_label}]"
             + (f" | 테마: {theme}" if theme else "")
         )
         mk = r.get("t1_marks", r.get("t1_open"))
@@ -833,10 +860,9 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
             }.get(r.bucket or "", r.bucket or "")
             tag = f"[{bucket_label}]" if bucket_label else ""
             show = float(r.t1_marks_price) if r.t1_marks_price is not None else (r.t1_open or 0)
-            hh = (r.t1_marks_hhmm or "").strip()
-            at = f" @{hh}" if hh else ""
             lines.append(
-                f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{show:,.0f}{at} ({ret:+.1f}%)"
+                f"  {icon} {r.rec_date} {tag} {_market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code)} "
+                f"{r.stock_name} | {r.entry_price:,.0f}→{show:,.0f} ({ret:+.1f}%)"
             )
 
         return "\n".join(lines)
@@ -858,7 +884,14 @@ def get_recommendations_by_date(dt: date) -> list[dict]:
             .filter(Recommendation.rec_date == dt.isoformat())
             .all()
         )
-        return [{"name": r.stock_name, "theme": r.theme or ""} for r in rows]
+        return [
+            {
+                "name": r.stock_name,
+                "theme": r.theme or "",
+                "market_tag": _market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code),
+            }
+            for r in rows
+        ]
     except Exception:
         return []
     finally:
