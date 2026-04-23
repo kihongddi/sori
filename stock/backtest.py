@@ -15,6 +15,7 @@ import json
 import logging
 from datetime import datetime, date, timedelta, timezone
 
+import pytz
 from sqlalchemy import Column, Integer, Text, Float, and_, or_, text
 from sqlalchemy.orm import sessionmaker
 
@@ -33,7 +34,15 @@ def _get_engine():
 
 logger = logging.getLogger("sori.stock.backtest")
 
+_KST = pytz.timezone("Asia/Seoul")
+_DAILY_RECOMM_PATH = Path(__file__).parent.parent / "data" / "daily_recommendations.json"
+
 SessionLocal = sessionmaker(bind=_get_engine())
+
+
+def _kst_today() -> date:
+    """스케줄·장 운영일 기준 캘린더(한국). date.today()와 혼용 시 전날/당일 꼬임 방지."""
+    return datetime.now(tz=_KST).date()
 
 
 def _ensure_tables():
@@ -45,6 +54,14 @@ def _ensure_tables():
         col_names = {str(c[1]) for c in cols}
         if "evaluated_at" not in col_names:
             conn.execute(text("ALTER TABLE recommendations ADD COLUMN evaluated_at TEXT"))
+        for _col, _ddl in (
+            ("trading_hours_json", "TEXT"),
+            ("t1_marks_price", "REAL"),
+            ("t1_marks_hhmm", "TEXT"),
+            ("t1_marks_method", "TEXT"),
+        ):
+            if _col not in col_names:
+                conn.execute(text(f"ALTER TABLE recommendations ADD COLUMN {_col} {_ddl}"))
 
 
 # ─────────────────────────────────────────
@@ -76,10 +93,14 @@ class Recommendation(Base):
     news_issues = Column(Text, default="[]")
     risk_warnings = Column(Text, default="[]")
     stock_diff = Column(Float)
+    trading_hours_json = Column(Text)
     t1_open = Column(Float)
     t1_high = Column(Float)
     t1_low = Column(Float)
     t1_close = Column(Float)
+    t1_marks_price = Column(Float)
+    t1_marks_hhmm = Column(Text)
+    t1_marks_method = Column(Text)
     t1_return_pct = Column(Float)
     t1_max_pct = Column(Float)
     t1_hit_target1 = Column(Integer)
@@ -110,24 +131,38 @@ class LearningReport(Base):
 # 공개 함수
 # ─────────────────────────────────────────
 
-def record_recommendation(stock: dict, rec_date: str = None):
+def record_recommendation(stock: dict, rec_date: str = None) -> bool:
     """
     추천 종목 기록. scheduler.py에서 추천 시 호출.
     stock: screener.py가 반환한 enriched dict — 스크리너 컨텍스트 전체 저장.
+    성공 시 True. 진입가 없음/DB 오류 시 False (호출측에서 승인·JSON 저장과 일치시킬 것).
     """
     _ensure_tables()
     session = SessionLocal()
     try:
         if not rec_date:
-            rec_date = date.today().isoformat()
+            rec_date = _kst_today().isoformat()
+        code = str(stock.get("stock_code", "") or "")
+        if code:
+            existing = (
+                session.query(Recommendation)
+                .filter(
+                    Recommendation.rec_date == rec_date,
+                    Recommendation.stock_code == code,
+                )
+                .first()
+            )
+            if existing is not None:
+                return True
+
         entry_price = stock.get("current_price") or stock.get("close_price", 0)
         if not entry_price or float(entry_price) <= 0:
             logger.warning("추천 기록 스킵 (진입가 없음): %s", stock.get("stock_code"))
-            return
+            return False
 
         rec = Recommendation(
             rec_date=rec_date,
-            stock_code=stock.get("stock_code", ""),
+            stock_code=code,
             stock_name=stock.get("name", ""),
             theme=stock.get("theme", ""),
             bucket=stock.get("bucket", "main"),
@@ -143,28 +178,252 @@ def record_recommendation(stock: dict, rec_date: str = None):
             news_issues=json.dumps(stock.get("news_issues", []), ensure_ascii=False),
             risk_warnings=json.dumps(stock.get("risk_warnings", []), ensure_ascii=False),
             stock_diff=stock.get("stock_diff", 0),
+            trading_hours_json=json.dumps(
+                stock.get("trading_hours") or {}, ensure_ascii=False
+            ),
             created_at=datetime.now().isoformat(),
         )
         session.add(rec)
         session.commit()
+        return True
     except Exception as e:
         logger.error("추천 기록 실패 (%s): %s", stock.get("stock_code"), e)
         session.rollback()
+        return False
     finally:
         session.close()
+
+
+def sync_recommendations_from_json_for_date(iso: str) -> int:
+    """
+    data/daily_recommendations.json 에만 있고 DB에 없는 해당일 승인 추천을 백필.
+    12:00 피드백은 DB 기준이라, 15:00에 JSON만 쌓이고 DB가 비면 빈 기록으로 나오던 문제를 막는다.
+    """
+    n = 0
+    if not _DAILY_RECOMM_PATH.exists():
+        return 0
+    try:
+        store = json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("daily_recommendations.json 읽기 실패: %s", e)
+        return 0
+    block = store.get(iso) or {}
+    for stock in block.get("items") or []:
+        if not isinstance(stock, dict):
+            continue
+        if record_recommendation(stock, rec_date=iso):
+            n += 1
+    if n:
+        logger.info("daily_recommendations.json → DB 백필: %s %d건", iso, n)
+    return n
+
+
+def diagnose_noon_feedback_empty(days_back: int) -> str:
+    """
+    evaluate_yesterday() 결과가 비었을 때 사용자용 안내 문구 (원인 구분).
+    """
+    kst = _kst_today()
+    target_date = kst - timedelta(days=days_back)
+    target = target_date.isoformat()
+    sync_recommendations_from_json_for_date(target)
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        n_all = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == target)
+            .count()
+        )
+        n_pending = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
+            .count()
+        )
+    finally:
+        session.close()
+    if n_all == 0:
+        jline = ""
+        explain_dates = ""
+        if _DAILY_RECOMM_PATH.exists():
+            try:
+                store = json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+                blk = store.get(target) or {}
+                jc = len(blk.get("items") or [])
+                if jc:
+                    jline = (
+                        f"\n※ daily_recommendations.json 의 <b>{target}</b> 키에 {jc}건이 있는데 "
+                        "DB에 백필되지 못했습니다. sori.log 의 추천 기록 오류·디스크를 확인하세요."
+                    )
+                else:
+                    # 다른 날짜 키만 있는 경우(테스트 시 새벽에 돌리면 '오늘' 날짜로만 쌓이는 식) 안내
+                    rows = []
+                    for k, v in (store or {}).items():
+                        if not isinstance(v, dict):
+                            continue
+                        n = len(v.get("items") or [])
+                        if n and isinstance(k, str) and len(k) == 10 and k[4] == "-":
+                            rows.append((k, n))
+                    rows.sort(reverse=True)
+                    if rows:
+                        parts = [f"• {d} — {c}건 (→ <b>다음날 12:00</b> 피드백)" for d, c in rows[:5]]
+                        tail = f"\n(그 외 {len(rows) - 5}일)" if len(rows) > 5 else ""
+                        explain_dates = (
+                            f"\n\n💡 <b>날짜 의미</b> 정오 피드백의 «{target}»는 <b>그날 15:00</b>에 "
+                            f"DB에 박힌 추천(추천일)입니다. 새벽 테스트 등으로 <b>다른 날짜 키</b>에만 쌓였다면 "
+                            f"여기와 맞지 않습니다.\n\n"
+                            f"📁 JSON에 지금 쌓인 날짜:\n" + "\n".join(parts) + tail
+                        )
+            except Exception:
+                pass
+        return (
+            f"📋 <b>[피드백]</b> 추천일 <b>{target}</b> (전 거래일 15:00쯤 확정된 건)이 DB·JSON에 없습니다.\n"
+            "그날에 AI 승인으로 추천이 나갔는지, DB 기록이 실패하지 않았는지 sori.log 를 봐 주세요."
+            f"{jline}{explain_dates}"
+        )
+    if n_pending > 0:
+        return (
+            f"📋 <b>[피드백]</b> {target} 추천 {n_pending}건이 있으나 T+1 시세(OHLCV)를 가져오지 못해 평가를 건너뛰었습니다.\n"
+            "장 개장 이후/키움·데이터 경로를 확인하세요."
+        )
+    return (
+        f"📋 <b>[피드백]</b> {target} 추천은 이미 모두 평가된 상태입니다."
+    )
+
+
+def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -> dict | None:
+    """
+    T+1 일봉 시가 기준으로 수익·장중 max/min. 실패 시 None.
+    """
+    from stock.data import get_ohlcv
+
+    df = get_ohlcv(rec.stock_code, days=5)
+    if df.empty or len(df) < 1:
+        return None
+
+    eval_row = None
+    for idx, row in df.iterrows():
+        try:
+            row_date = idx.date()
+        except Exception:
+            continue
+        if row_date == eval_date:
+            eval_row = row
+            break
+    if eval_row is None:
+        logger.info(
+            "T+1 일봉 없음 (%s) %s",
+            rec.stock_code,
+            eval_date.isoformat(),
+        )
+        return None
+
+    day_open = float(eval_row["Open"])
+    t1_high = float(eval_row["High"])
+    t1_low = float(eval_row["Low"])
+    t1_close = float(eval_row["Close"])
+
+    entry = rec.entry_price
+    if entry <= 0:
+        return None
+
+    mark_price = day_open
+    mark_method = "day_open"
+    mh, mmc = 9, 0
+    mnote = "T+1 시가 기준"
+
+    t1_return = round((mark_price - entry) / entry * 100, 2)
+    t1_max = round((t1_high - entry) / entry * 100, 2)
+    t1_min = round((t1_low - entry) / entry * 100, 2)
+    hit_t1 = 1 if t1_max >= 3.0 else 0
+    hit_t2 = 1 if t1_max >= 5.0 else 0
+    hit_stop = 1 if t1_min <= -5.0 else 0
+
+    return {
+        "day_open": day_open,
+        "t1_high": t1_high,
+        "t1_low": t1_low,
+        "t1_close": t1_close,
+        "mark_price": mark_price,
+        "mark_method": mark_method,
+        "mh": mh,
+        "mmc": mmc,
+        "mnote": mnote,
+        "t1_return": t1_return,
+        "t1_max": t1_max,
+        "t1_min": t1_min,
+        "hit_t1": hit_t1,
+        "hit_t2": hit_t2,
+        "hit_stop": hit_stop,
+        "entry": entry,
+        "rec_date": target,
+    }
+
+
+def reprice_evaluated_recommendations(since_rec_date_iso: str | None = None) -> int:
+    """
+    이미 evaluated=1인 행의 T+1 수익률을 (다음날 시가 기준) 다시 계산.
+    since_rec_date_iso 이상 rec_date만 (None이면 최근 60일).
+    """
+    _ensure_tables()
+    kst = _kst_today()
+    if since_rec_date_iso is None:
+        since = (kst - timedelta(days=60)).isoformat()
+    else:
+        since = since_rec_date_iso
+    session = SessionLocal()
+    n = 0
+    try:
+        rows = (
+            session.query(Recommendation)
+            .filter(
+                Recommendation.evaluated == 1,
+                Recommendation.rec_date >= since,
+            )
+            .all()
+        )
+        for rec in rows:
+            try:
+                td = date.fromisoformat(rec.rec_date)
+            except Exception:
+                continue
+            ed = td + timedelta(days=1)
+            out = _eval_t1_prices_for_rec(rec, ed, rec.rec_date)
+            if not out:
+                continue
+            rec.t1_open = out["day_open"]
+            rec.t1_high = out["t1_high"]
+            rec.t1_low = out["t1_low"]
+            rec.t1_close = out["t1_close"]
+            rec.t1_marks_price = out["mark_price"]
+            rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
+            rec.t1_return_pct = out["t1_return"]
+            rec.t1_max_pct = out["t1_max"]
+            rec.t1_hit_target1 = out["hit_t1"]
+            rec.t1_hit_target2 = out["hit_t2"]
+            rec.t1_hit_stop = out["hit_stop"]
+            n += 1
+        session.commit()
+        logger.info("reprice_evaluated_recommendations: %d건 갱신 (since %s)", n, since)
+    except Exception as e:
+        logger.error("reprice_evaluated_recommendations 실패: %s", e)
+        session.rollback()
+    finally:
+        session.close()
+    return n
 
 
 def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     """
     어제(또는 지정일) 추천 종목의 T+1 결과를 평가.
-    다음날 시가/고가/저가/종가를 가져와서 수익률 계산.
-    스크리너 컨텍스트(RSI, 수급 등)도 함께 반환 → 학습 보고서용.
+    일봉(OHLC) 기준으로 다음날 시가 수익률을 기록.
+    +3%/+5%/-5% 판정은 당일 고가/저가 기준(장중).
     """
     _ensure_tables()
+    target_date = _kst_today() - timedelta(days=days_back)
+    target = target_date.isoformat()
+    sync_recommendations_from_json_for_date(target)
     session = SessionLocal()
     try:
-        target_date = date.today() - timedelta(days=days_back)
-        target = target_date.isoformat()
         eval_date = target_date + timedelta(days=1)
         rows = (
             session.query(Recommendation)
@@ -175,62 +434,25 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
         if not rows:
             return []
 
-        from stock.data import get_ohlcv
-
         results = []
 
         for rec in rows:
             try:
-                df = get_ohlcv(rec.stock_code, days=5)
-                if df.empty or len(df) < 1:
+                out = _eval_t1_prices_for_rec(rec, eval_date, target)
+                if not out:
                     continue
 
-                eval_row = None
-                for idx, row in df.iterrows():
-                    try:
-                        row_date = idx.date()
-                    except Exception:
-                        continue
-                    if row_date == eval_date:
-                        eval_row = row
-                        break
-                if eval_row is None:
-                    logger.info(
-                        "T+1 평가 대기 (%s): 평가일 %s 일봉 없음",
-                        rec.stock_code,
-                        eval_date.isoformat(),
-                    )
-                    continue
-
-                t1_open = float(eval_row["Open"])
-                t1_high = float(eval_row["High"])
-                t1_low = float(eval_row["Low"])
-                t1_close = float(eval_row["Close"])
-
-                entry = rec.entry_price
-                if entry <= 0:
-                    continue
-
-                # 운영 기준 변경:
-                # 기존: 추천 시각 가격 -> 다음날 종가(t1_close)
-                # 변경: 추천 시각 가격 -> 다음날 시가(t1_open)
-                # (장 시작 직후 매도 전략에 맞춘 평가)
-                t1_return = round((t1_open - entry) / entry * 100, 2)
-                t1_max = round((t1_high - entry) / entry * 100, 2)
-                t1_min = round((t1_low - entry) / entry * 100, 2)
-                hit_t1 = 1 if t1_max >= 3.0 else 0
-                hit_t2 = 1 if t1_max >= 5.0 else 0
-                hit_stop = 1 if t1_min <= -5.0 else 0
-
-                rec.t1_open = t1_open
-                rec.t1_high = t1_high
-                rec.t1_low = t1_low
-                rec.t1_close = t1_close
-                rec.t1_return_pct = t1_return
-                rec.t1_max_pct = t1_max
-                rec.t1_hit_target1 = hit_t1
-                rec.t1_hit_target2 = hit_t2
-                rec.t1_hit_stop = hit_stop
+                rec.t1_open = out["day_open"]
+                rec.t1_high = out["t1_high"]
+                rec.t1_low = out["t1_low"]
+                rec.t1_close = out["t1_close"]
+                rec.t1_marks_price = out["mark_price"]
+                rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
+                rec.t1_return_pct = out["t1_return"]
+                rec.t1_max_pct = out["t1_max"]
+                rec.t1_hit_target1 = out["hit_t1"]
+                rec.t1_hit_target2 = out["hit_t2"]
+                rec.t1_hit_stop = out["hit_stop"]
                 rec.evaluated = 1
                 rec.evaluated_at = datetime.now(timezone.utc).isoformat()
 
@@ -240,18 +462,20 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                         "name": rec.stock_name,
                         "bucket": rec.bucket,
                         "theme": rec.theme,
-                        "entry": entry,
-                        "t1_open": t1_open,
-                        "t1_high": t1_high,
-                        "t1_low": t1_low,
-                        "t1_close": t1_close,
-                        "return_pct": t1_return,
-                        "max_pct": t1_max,
-                        "min_pct": t1_min,
-                        "hit_target1": hit_t1,
-                        "hit_target2": hit_t2,
-                        "hit_stop": hit_stop,
-                        # 스크리너 컨텍스트 (학습용)
+                        "entry": out["entry"],
+                        "t1_open": out["day_open"],
+                        "t1_marks": out["mark_price"],
+                        "t1_marks_hhmm": f"{out['mh']:02d}:{out['mmc']:02d}",
+                        "t1_marks_note": out["mnote"],
+                        "t1_high": out["t1_high"],
+                        "t1_low": out["t1_low"],
+                        "t1_close": out["t1_close"],
+                        "return_pct": out["t1_return"],
+                        "max_pct": out["t1_max"],
+                        "min_pct": out["t1_min"],
+                        "hit_target1": out["hit_t1"],
+                        "hit_target2": out["hit_t2"],
+                        "hit_stop": out["hit_stop"],
                         "screen_score": rec.screen_score,
                         "catchup_gap": rec.catchup_gap,
                         "rsi": rec.rsi,
@@ -266,7 +490,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                         if rec.risk_warnings
                         else [],
                         "stock_diff": rec.stock_diff,
-                        "rec_date": target,
+                        "rec_date": out["rec_date"],
                     }
                 )
 
@@ -303,10 +527,13 @@ def generate_learning_report(results: list[dict]) -> str | None:
         warnings_str = ", ".join(warnings) if warnings else "없음"
         issues = r.get("news_issues", [])
         issues_str = ", ".join(issues) if issues else "없음"
+        mk = r.get("t1_marks", r.get("t1_open"))
+        hh = (r.get("t1_marks_hhmm") or "").strip()
+        hh_s = f" [{hh} 봉]" if hh else ""
         stock_details.append(
             f"[{icon}] {r['name']} ({r['theme']}) [{r['bucket']}]\n"
-            f"  진입가 {r['entry']:,.0f} -> T+1종가 {r['t1_close']:,.0f} ({r['return_pct']:+.2f}%)\n"
-            f"  T+1 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
+            f"  진입가 {r['entry']:,.0f} -> T+1 기준가{hh_s} {mk:,.0f} ({r['return_pct']:+.2f}%)\n"
+            f"  T+1 일봉 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
             f"  스크리너: score={r['screen_score']}, RSI={r['rsi']}, "
             f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
@@ -326,6 +553,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         prev_context = f"\n\n## 최근 7일간 학습 교훈 (누적)\n{prev_lessons}\n"
 
     prompt = f"""아래는 어제 SORI 오버나이트 스윙 추천의 T+1 백테스트 결과이다.
+(수익률은 다음날 시가 기준이며, +3% 등은 당일 고가 기준이다.)
 
 ## 성적 요약
 전체 {total}건 | 승 {wins} | 패 {total - wins} | 승률 {wins/total*100:.0f}% | 평균수익률 {avg_ret:+.2f}%
@@ -383,7 +611,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         report_date = (
             results[0].get("rec_date")
             if results
-            else (date.today() - timedelta(days=1)).isoformat()
+            else (_kst_today() - timedelta(days=1)).isoformat()
         )
         existing = (
             session.query(LearningReport)
@@ -460,12 +688,14 @@ def build_feedback_detail_report(results: list[dict]) -> str:
             f"\n{pnl_icon} <b>{i}. {r.get('name','?')} ({r.get('code','')})</b> [{bucket_label}]"
             + (f" | 테마: {theme}" if theme else "")
         )
+        mk = r.get("t1_marks", r.get("t1_open"))
+        hh = (r.get("t1_marks_hhmm") or "").strip()
         lines.append(
-            f"- 가격: {r.get('entry',0):,.0f} → 시가 {r.get('t1_open',0):,.0f} / 고가 {r.get('t1_high',0):,.0f} / "
+            f"- 가격: {r.get('entry',0):,.0f} → 기준({hh or '—'}) {mk:,.0f} | 일봉 시가 {r.get('t1_open',0):,.0f} / 고가 {r.get('t1_high',0):,.0f} / "
             f"저가 {r.get('t1_low',0):,.0f} / 종가 {r.get('t1_close',0):,.0f}"
         )
         lines.append(
-            f"- 성과: 시가수익률 {pnl:+.2f}% | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
+            f"- 성과: 기준가 수익률 {pnl:+.2f}% | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
         )
         lines.append(
             f"- 조건체크: +3% {'도달' if r.get('hit_target1') else '미달'} / "
@@ -497,7 +727,7 @@ def get_recent_learnings(days: int = 7) -> str:
     _ensure_tables()
     session = SessionLocal()
     try:
-        since = (date.today() - timedelta(days=days)).isoformat()
+        since = (_kst_today() - timedelta(days=days)).isoformat()
         rows = (
             session.query(LearningReport)
             .filter(LearningReport.report_date >= since)
@@ -583,7 +813,7 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
 
         lines = [
             f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
-            "기준: 추천 시각 진입가 → 다음날 시가(T+1 open)\n",
+            "기준: 추천 시각 진입가 → 다음날 시가\n",
             f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
             f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
@@ -602,8 +832,11 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
                 "ultra_high_risk": "초고위험",
             }.get(r.bucket or "", r.bucket or "")
             tag = f"[{bucket_label}]" if bucket_label else ""
+            show = float(r.t1_marks_price) if r.t1_marks_price is not None else (r.t1_open or 0)
+            hh = (r.t1_marks_hhmm or "").strip()
+            at = f" @{hh}" if hh else ""
             lines.append(
-                f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{r.t1_open:,.0f} ({ret:+.1f}%)"
+                f"  {icon} {r.rec_date} {tag} {r.stock_name} | {r.entry_price:,.0f}→{show:,.0f}{at} ({ret:+.1f}%)"
             )
 
         return "\n".join(lines)
@@ -695,7 +928,7 @@ def get_adaptive_weight_adjustments_by_days(days: int = 7) -> dict:
     _ensure_tables()
     session = SessionLocal()
     try:
-        since = (date.today() - timedelta(days=max(1, days))).isoformat()
+        since = (_kst_today() - timedelta(days=max(1, days))).isoformat()
         rows = (
             session.query(Recommendation)
             .filter(

@@ -47,8 +47,10 @@ def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 
     for item in items:
         code = item.get("stk_cd", "").strip()
         name = item.get("stk_nm", "").strip()
-        price = kw._parse_price(item.get("close_pric"))
-        nav = kw._parse_price(item.get("nav"))
+        # nav에는 소수점(예: +74908.10)이 자주 포함되어 _parse_price(int)로는 0으로 떨어질 수 있다.
+        # 실시간 괴리율 계산은 float 파싱으로 처리한다.
+        price = abs(kw._parse_float(item.get("close_pric")))
+        nav = abs(kw._parse_float(item.get("nav")))
 
         if price <= 0 or nav <= 0:
             continue
@@ -60,8 +62,8 @@ def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 
             results.append({
                 "code": code,
                 "name": name,
-                "price": price,
-                "nav": nav,
+                "price": int(round(price)),
+                "nav": int(round(nav)),
                 "gap_pct": round(gap_pct, 2),
                 "threshold": threshold,
                 "direction": "premium" if gap_pct > 0 else "discount",

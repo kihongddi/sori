@@ -58,12 +58,21 @@ def get_securities_loan_by_stock(dt: str = None, market: str = "001") -> list[di
     if not dt:
         dt = datetime.today().strftime("%Y%m%d")
 
-    try:
-        items = kw._call_all(
+    def _fetch(d: str) -> list:
+        return kw._call_all(
             "ka90012", "/api/dostk/slb",
-            {"dt": dt, "mrkt_tp": market},
+            {"dt": d, "mrkt_tp": market},
             list_key="dbrt_trde_prps",
         )
+
+    try:
+        items = _fetch(dt)
+        # 장중/당일 집계 지연으로 0건이 흔함 → 전일로 자동 fallback
+        if not items:
+            y = (datetime.strptime(dt, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+            items = _fetch(y)
+            if items:
+                logger.info("대차거래 내역 당일 0건 → 전일(%s) fallback 사용", y)
     except Exception as e:
         logger.error("대차거래 내역 조회 실패: %s", e)
         return []

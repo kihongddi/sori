@@ -67,11 +67,12 @@ def _get_trading_hours(name: str, code: str = "") -> dict:
     market = get_market_type(code) if code else "UNKNOWN"
     nxt = is_nxt_eligible(code) if code else False
 
+    m = str(market or "").upper()
     if _is_etf(name):
         market_label = "ETF"
-    elif market == "KOSPI":
+    elif market in ("KOSPI", "거래소") or m == "KOSPI":
         market_label = "코스피"
-    elif market in ("KOSDAQ", "KOSDAQ GLOBAL"):
+    elif market in ("KOSDAQ", "KOSDAQ GLOBAL", "코스닥") or m in ("KOSDAQ", "KOSDAQ GLOBAL"):
         market_label = "코스닥"
     else:
         market_label = "불명"

@@ -5,9 +5,10 @@
 # 외부 인터페이스(함수명/반환값) 유지 → analyzer.py, backtest.py, screener.py 호환
 
 import logging
+import re
 import requests
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 import time
 
@@ -100,12 +101,14 @@ def _load_ticker_map() -> dict:
 
 def get_market_type(code: str) -> str:
     """종목코드 → 'KOSPI' / 'KOSDAQ' / 'UNKNOWN' 반환."""
-    return _load_stock_master()[1].get(code, "UNKNOWN")
+    code6 = _norm_stk_cd(code)
+    return _load_stock_master()[1].get(code6, "UNKNOWN")
 
 
 def is_nxt_eligible(code: str) -> bool:
     """NXT(넥스트레이드) 거래 가능 종목인지 (시총 기준 근사)."""
-    return code in _load_stock_master()[2]
+    code6 = _norm_stk_cd(code)
+    return code6 in _load_stock_master()[2]
 
 
 def name_to_code(name: str) -> str | None:
@@ -156,7 +159,8 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     일봉 OHLCV 반환 (최근 N일).
     컬럼: Open, High, Low, Close, Volume
     """
-    ck = (code, days)
+    code6 = _norm_stk_cd(code)
+    ck = (code6, days)
     now = time.time()
     cached = _ohlcv_cache.get(ck)
     if cached and now - cached[0] < _TTL_SHORT:
@@ -165,12 +169,12 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     # 키움 API 우선
     if _KIWOOM:
         try:
-            df = kw.get_ohlcv_df(code, days)
+            df = kw.get_ohlcv_df(code6, days)
             if not df.empty:
                 _ohlcv_cache[ck] = (now, df.copy())
                 return df
         except Exception as e:
-            logger.warning("키움 OHLCV 실패 (%s): %s — fallback", code, e)
+            logger.warning("키움 OHLCV 실패 (%s): %s — fallback", code6, e)
 
     # pykrx fallback
     end = datetime.today()
@@ -181,32 +185,68 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
             df = krx.get_market_ohlcv(
                 start.strftime("%Y%m%d"),
                 end.strftime("%Y%m%d"),
-                code
+                code6
             )
             df = df.rename(columns={"시가": "Open", "고가": "High", "저가": "Low", "종가": "Close", "거래량": "Volume"})
+            if not {"Open", "High", "Low", "Close", "Volume"}.issubset(df.columns):
+                logger.warning("pykrx OHLCV 컬럼 비정상 (%s): %s", code6, list(df.columns))
+                df = pd.DataFrame()
             out = df.tail(days)
             _ohlcv_cache[ck] = (now, out.copy())
             return out
         except Exception as e:
-            logger.warning("pykrx OHLCV 실패 (%s): %s — FDR fallback", code, e)
+            logger.warning("pykrx OHLCV 실패 (%s): %s — FDR fallback", code6, e)
 
     # FDR fallback
     try:
         import FinanceDataReader as fdr
-        df = fdr.DataReader(code, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
-        df = df[["Open", "High", "Low", "Close", "Volume"]]
+        df = fdr.DataReader(code6, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+        if df is None or df.empty:
+            return pd.DataFrame()
+        # FDR 소스별 컬럼 케이스/명칭 차이 방어
+        col_map = {str(c).lower(): c for c in df.columns}
+        if {"open", "high", "low", "close", "volume"}.issubset(col_map.keys()):
+            df = df[
+                [
+                    col_map["open"],
+                    col_map["high"],
+                    col_map["low"],
+                    col_map["close"],
+                    col_map["volume"],
+                ]
+            ].rename(
+                columns={
+                    col_map["open"]: "Open",
+                    col_map["high"]: "High",
+                    col_map["low"]: "Low",
+                    col_map["close"]: "Close",
+                    col_map["volume"]: "Volume",
+                }
+            )
+        else:
+            df = df.rename(columns={"시가": "Open", "고가": "High", "저가": "Low", "종가": "Close", "거래량": "Volume"})
+            if not {"Open", "High", "Low", "Close", "Volume"}.issubset(df.columns):
+                logger.warning("FDR OHLCV 컬럼 비정상 (%s): %s", code6, list(df.columns))
+                return pd.DataFrame()
         out = df.tail(days)
         _ohlcv_cache[ck] = (now, out.copy())
         return out
     except Exception as e:
-        logger.error("FDR OHLCV 실패 (%s): %s", code, e)
+        logger.error("FDR OHLCV 실패 (%s): %s", code6, e)
         try:
             import traceback
             from telegram_bot.sender import send_error_alert
-            send_error_alert(f"data.get_ohlcv 최종 실패 ({code})", e, traceback.format_exc())
+            send_error_alert(f"data.get_ohlcv 최종 실패 ({code6})", e, traceback.format_exc())
         except Exception:
             pass
         return pd.DataFrame()
+
+
+def _norm_stk_cd(code: str) -> str:
+    c = (code or "").strip()
+    if "_" in c:
+        c = c.split("_")[0]
+    return c
 
 
 # ─────────────────────────────────────────

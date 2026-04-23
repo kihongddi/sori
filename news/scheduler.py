@@ -199,7 +199,12 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
     """
     logger.info("[로컬] job_noon_feedback 시작")
     try:
-        from stock.backtest import evaluate_yesterday, get_report, generate_learning_report
+        from stock.backtest import (
+            evaluate_yesterday,
+            get_report,
+            generate_learning_report,
+            diagnose_noon_feedback_empty,
+        )
 
         now = datetime.now(tz=_KST)
         is_monday = now.weekday() == 0
@@ -212,10 +217,8 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         days_back = 3 if is_monday else 1
         results = await _run_sync(evaluate_yesterday, days_back)
         if not results:
-            await _run_sync(send_message,
-                f"📋 <b>[피드백]</b> {day_label} 추천 기록이 없습니다.\n"
-                "어제 15:00 추천이 실행됐는지 확인하세요."
-            )
+            detail = await _run_sync(diagnose_noon_feedback_empty, days_back)
+            await _run_sync(send_message, detail)
             _record_job_run("job_noon_feedback")
             return
 
@@ -462,6 +465,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         from news.news_db import search_news
         from stock.backtest import record_recommendation
         _analysis_cache: dict[str, str] = {}
+        held_reports: list[dict] = []
 
         def _extract_reject_reason(report: str) -> str:
             """
@@ -604,14 +608,28 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     # 보류 이유를 정확하고 구체적으로 추출해서 전송
                     reason = _extract_reject_reason(report)
                     compact_reason = _compact_reject_reason(reason)
+                    held_reports.append(
+                        {
+                            "name": stock_name,
+                            "code": stock.get("stock_code", ""),
+                            "bucket": "고위험" if is_high_risk else "메인",
+                            "reason": compact_reason,
+                        }
+                    )
                     await dispatch(
                         f"🚫 <b>{label_prefix} {stock_name}</b> — AI 판정 보류\n\n"
                         f"<b>보류 근거:</b>\n{compact_reason}"
                     )
                     return False
 
-                # 승인 → 백테스트 기록 + 리포트 전송
-                await _run_sync(record_recommendation, stock)
+                # 승인 → 백테스트 기록 + 리포트 전송 (DB 실패 시 승인 취소 — JSON만 있고 DB 비는 현상 방지)
+                rec_ok = await _run_sync(record_recommendation, stock)
+                if not rec_ok:
+                    await dispatch(
+                        f"⚠️ <b>{label_prefix} {stock_name}</b> — 추천 DB 기록에 실패했습니다. "
+                        "(진입가 없음 또는 DB 오류) 12:00 피드백에 반영되지 않을 수 있어요."
+                    )
+                    return False
 
                 # 고위험이면 경고 딱지 추가
                 warning_tag = ""
@@ -688,9 +706,41 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
         total_approved = approved_main + approved_risk
         if total_approved == 0:
+            brief_lines: list[str] = []
+            for i, h in enumerate(held_reports[:4], 1):
+                reason_lines = [ln.strip() for ln in str(h.get("reason") or "").splitlines() if ln.strip()]
+                reason_head = reason_lines[0] if reason_lines else "보류 사유 요약 없음"
+                reason_head = re.sub(r"\s+", " ", reason_head)
+                if len(reason_head) > 72:
+                    reason_head = reason_head[:69] + "..."
+                detail_points: list[str] = []
+                for ln in reason_lines[1:]:
+                    t = re.sub(r"\s+", " ", ln.lstrip("-• ").strip())
+                    if not t:
+                        continue
+                    if len(t) > 68:
+                        t = t[:65] + "..."
+                    detail_points.append(f"   - {t}")
+                    if len(detail_points) >= 2:
+                        break
+                if not detail_points:
+                    detail_points = ["   - 세부 근거: 변동성/수급/오버나이트 적합성 점검에서 보수 판정"]
+                brief_lines.append(
+                    f"{i}) [{h.get('bucket','?')}] <b>{h.get('name','?')}({h.get('code','')})</b>\n"
+                    f"   - 요약: {reason_head}\n"
+                    + "\n".join(detail_points)
+                )
+            hold_report = (
+                "\n\n🧾 <b>AI 보류 요약 보고서</b>\n"
+                f"- 검토: {len(main_stocks) + len(high_risk)}종목\n"
+                f"- 보류: {len(held_reports)}종목\n"
+                + ("\n".join(brief_lines) if brief_lines else "1) 보류 상세 사유 수집 실패")
+                + "\n\n※ 공통적으로 리스크/변동성/오버나이트 적합성 기준 미충족으로 판단되었습니다."
+            )
             await _run_sync(send_message,
                 "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
                 "오늘은 쉬어가는 날!"
+                + hold_report
             )
         else:
             await _run_sync(send_message,
