@@ -318,7 +318,9 @@ def diagnose_noon_feedback_empty(days_back: int) -> str:
 
 def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -> dict | None:
     """
-    T+1 일봉 시가 기준으로 수익·장중 max/min. 실패 시 None.
+    T+1 09:00~10:00 구간 기준으로 수익·장중 max/min 계산. 실패 시 None.
+    - 1분봉 우선, 실패 시 60분봉(09시 봉) fallback
+    - 청산 판정: 시작가 대비 저점 -5% 터치 시 우선 청산
     """
     from stock.data import get_ohlcv
 
@@ -352,17 +354,51 @@ def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -
     if entry <= 0:
         return None
 
-    mark_price = day_open
-    mark_method = "day_open"
-    mh, mmc = 9, 0
-    mnote = "T+1 시가 기준"
+    intraday = _get_t1_intraday_window(rec.stock_code, eval_date)
+    if intraday:
+        day_open = intraday["start_price"]
+        t1_high = intraday["window_high"]
+        t1_low = intraday["window_low"]
+        t1_close = intraday["window_close"]
+        mnote = f"T+1 09:00~10:00 {intraday['source_note']}"
+    else:
+        mnote = "T+1 일봉 fallback"
 
-    t1_return = round((mark_price - entry) / entry * 100, 2)
+    # 승/패/청산 수익률 기준은 "전날 추천 진입가(entry)"로 고정한다.
+    close_vs_entry = round((t1_close - entry) / entry * 100, 2)
     t1_max = round((t1_high - entry) / entry * 100, 2)
     t1_min = round((t1_low - entry) / entry * 100, 2)
     hit_t1 = 1 if t1_max >= 3.0 else 0
     hit_t2 = 1 if t1_max >= 5.0 else 0
     hit_stop = 1 if t1_min <= -5.0 else 0
+
+    if hit_stop:
+        mark_price = round(entry * 0.95, 2)
+        mark_method = "window_low_liquidation"
+        if intraday:
+            mh, mmc = intraday.get("low_hh", 9), intraday.get("low_mm", 0)
+        else:
+            mh, mmc = 9, 0
+        t1_return = -5.0
+        outcome = "청산"
+    elif close_vs_entry >= 0:
+        mark_price = t1_high
+        mark_method = "window_high_win"
+        if intraday:
+            mh, mmc = intraday.get("high_hh", 9), intraday.get("high_mm", 0)
+        else:
+            mh, mmc = 9, 0
+        t1_return = t1_max
+        outcome = "승"
+    else:
+        mark_price = t1_low
+        mark_method = "window_low_loss"
+        if intraday:
+            mh, mmc = intraday.get("low_hh", 9), intraday.get("low_mm", 0)
+        else:
+            mh, mmc = 9, 0
+        t1_return = t1_min
+        outcome = "패"
 
     return {
         "day_open": day_open,
@@ -380,9 +416,98 @@ def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -
         "hit_t1": hit_t1,
         "hit_t2": hit_t2,
         "hit_stop": hit_stop,
+        "outcome": outcome,
         "entry": entry,
         "rec_date": target,
     }
+
+
+def _get_t1_intraday_window(stock_code: str, eval_date: date) -> dict | None:
+    """T+1 09:00~10:00 구간 가격(시작가/고점/저점/종가) 조회."""
+    try:
+        from stock import kiwoom_api as kw
+    except Exception:
+        return None
+
+    base_dt = eval_date.strftime("%Y%m%d")
+    for unit in ("1", "60"):
+        try:
+            rows = kw.get_minute_chart(stock_code, min_unit=unit, base_dt=base_dt)
+        except Exception as e:
+            logger.info("분봉 조회 실패 (%s, unit=%s): %s", stock_code, unit, e)
+            continue
+        parsed = _parse_intraday_window_rows(rows, base_dt=base_dt)
+        if not parsed:
+            continue
+        parsed["source_note"] = "1분봉 기준" if unit == "1" else "60분봉 fallback"
+        return parsed
+    return None
+
+
+def _parse_intraday_window_rows(rows: list[dict], base_dt: str) -> dict | None:
+    """09:00~10:00 구간으로 필터링해 시작가/고저종 값을 만든다."""
+    candles = []
+    for item in rows or []:
+        d_yyyymmdd, hhmm = _extract_date_hhmm(item.get("time"))
+        if hhmm is None:
+            continue
+        # 분봉 응답에 여러 날짜가 섞일 수 있어 평가일(base_dt)만 사용한다.
+        if d_yyyymmdd and d_yyyymmdd != base_dt:
+            continue
+        if hhmm < 900 or hhmm > 1000:
+            continue
+        o = float(item.get("open") or 0)
+        h = float(item.get("high") or 0)
+        l = float(item.get("low") or 0)
+        c = float(item.get("close") or 0)
+        if o <= 0 or h <= 0 or l <= 0 or c <= 0:
+            continue
+        candles.append((hhmm, o, h, l, c))
+
+    if not candles:
+        return None
+
+    candles.sort(key=lambda x: x[0])
+    start_candle = next((x for x in candles if x[0] >= 900), candles[0])
+    high_candle = max(candles, key=lambda x: x[2])
+    low_candle = min(candles, key=lambda x: x[3])
+    close_candle = candles[-1]
+
+    high_hh, high_mm = divmod(high_candle[0], 100)
+    low_hh, low_mm = divmod(low_candle[0], 100)
+    return {
+        "start_price": start_candle[1],
+        "window_high": high_candle[2],
+        "window_low": low_candle[3],
+        "window_close": close_candle[4],
+        "high_hh": high_hh,
+        "high_mm": high_mm,
+        "low_hh": low_hh,
+        "low_mm": low_mm,
+    }
+
+
+def _extract_date_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
+    s = str(time_str or "").strip()
+    if len(s) >= 12 and s.isdigit():
+        try:
+            return s[:8], int(s[8:10]) * 100 + int(s[10:12])
+        except Exception:
+            return None, None
+    if len(s) >= 4 and s.isdigit():
+        try:
+            return None, int(s[:2]) * 100 + int(s[2:4])
+        except Exception:
+            return None, None
+    return None, None
+
+
+def _result_outcome(return_pct: float | None, hit_stop: int | None) -> str:
+    if int(hit_stop or 0) == 1:
+        return "청산"
+    if (return_pct or 0) > 0:
+        return "승"
+    return "패"
 
 
 def reprice_evaluated_recommendations(since_rec_date_iso: str | None = None) -> int:
@@ -422,6 +547,7 @@ def reprice_evaluated_recommendations(since_rec_date_iso: str | None = None) -> 
             rec.t1_close = out["t1_close"]
             rec.t1_marks_price = out["mark_price"]
             rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
+            rec.t1_marks_method = out.get("mark_method")
             rec.t1_return_pct = out["t1_return"]
             rec.t1_max_pct = out["t1_max"]
             rec.t1_hit_target1 = out["hit_t1"]
@@ -474,6 +600,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                 rec.t1_close = out["t1_close"]
                 rec.t1_marks_price = out["mark_price"]
                 rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
+                rec.t1_marks_method = out.get("mark_method")
                 rec.t1_return_pct = out["t1_return"]
                 rec.t1_max_pct = out["t1_max"]
                 rec.t1_hit_target1 = out["hit_t1"]
@@ -493,6 +620,7 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
                         "t1_marks": out["mark_price"],
                         "t1_marks_hhmm": f"{out['mh']:02d}:{out['mmc']:02d}",
                         "t1_marks_note": out["mnote"],
+                        "outcome": out.get("outcome", _result_outcome(out.get("t1_return"), out.get("hit_stop"))),
                         "t1_high": out["t1_high"],
                         "t1_low": out["t1_low"],
                         "t1_close": out["t1_close"],
@@ -549,18 +677,19 @@ def generate_learning_report(results: list[dict]) -> str | None:
     # 결과 데이터를 텍스트로 정리
     stock_details = []
     for r in results:
-        icon = "O" if r["return_pct"] > 0 else "X"
+        outcome = r.get("outcome") or _result_outcome(r.get("return_pct"), r.get("hit_stop"))
+        icon = {"승": "O", "패": "X", "청산": "!"}.get(outcome, "X")
         warnings = r.get("risk_warnings", [])
         warnings_str = ", ".join(warnings) if warnings else "없음"
         issues = r.get("news_issues", [])
         issues_str = ", ".join(issues) if issues else "없음"
-        mk = r.get("t1_marks", r.get("t1_open"))
+        mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         hh_s = f" [{hh} 봉]" if hh else ""
         stock_details.append(
             f"[{icon}] {r.get('market_tag','[KRX]')} {r['name']} ({r['theme']}) [{r['bucket']}]\n"
-            f"  진입가 {r['entry']:,.0f} -> T+1 기준가{hh_s} {mk:,.0f} ({r['return_pct']:+.2f}%)\n"
-            f"  T+1 일봉 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
+            f"  진입가 {r['entry']:,.0f} | T+1 시작가 {(r.get('t1_open') or 0):,.0f} -> 기준가{hh_s} {mk:,.0f} ({(r.get('return_pct') or 0):+.2f}%) [{outcome}]\n"
+            f"  T+1 09:00~10:00 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
             f"  스크리너: score={r['screen_score']}, RSI={r['rsi']}, "
             f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
@@ -570,8 +699,10 @@ def generate_learning_report(results: list[dict]) -> str | None:
         )
 
     total = len(results)
-    wins = sum(1 for r in results if r["return_pct"] > 0)
-    avg_ret = sum(r["return_pct"] for r in results) / total
+    wins = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
+    liquidations = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "청산")
+    losses = total - wins - liquidations
+    avg_ret = sum((r.get("return_pct") or 0) for r in results) / total
 
     # 최근 학습 보고서 가져와서 AI에게 같이 줌 (연속 학습)
     prev_lessons = get_recent_learnings(days=7)
@@ -583,7 +714,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
 (수익률은 다음날 시가 기준이며, +3% 등은 당일 고가 기준이다.)
 
 ## 성적 요약
-전체 {total}건 | 승 {wins} | 패 {total - wins} | 승률 {wins/total*100:.0f}% | 평균수익률 {avg_ret:+.2f}%
+전체 {total}건 | 승 {wins} | 패 {losses} | 청산 {liquidations} | 승률 {wins/total*100:.0f}% | 평균수익률 {avg_ret:+.2f}%
 
 ## 종목별 상세 (스크리너 데이터 포함)
 {chr(10).join(stock_details)}
@@ -648,7 +779,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         if existing:
             existing.total = total
             existing.wins = wins
-            existing.losses = total - wins
+            existing.losses = losses + liquidations
             existing.avg_return = round(avg_ret, 2)
             existing.win_rate = round(wins / total * 100, 1)
             existing.report_text = report
@@ -659,7 +790,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
                 report_date=report_date,
                 total=total,
                 wins=wins,
-                losses=total - wins,
+                losses=losses + liquidations,
                 avg_return=round(avg_ret, 2),
                 win_rate=round(wins / total * 100, 1),
                 report_text=report,
@@ -690,11 +821,13 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         return ""
 
     total = len(results)
-    wins = sum(1 for r in results if (r.get("return_pct") or 0) > 0)
+    wins = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
+    liquidations = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "청산")
+    losses = total - wins - liquidations
     avg_ret = sum((r.get("return_pct") or 0) for r in results) / total if total else 0.0
     lines = [
         "🧾 <b>[12:00 종목별 상세 피드백]</b>",
-        f"요약: 전체 {total}건 | 수익 {wins}건 | 손실 {total - wins}건 | 평균 {avg_ret:+.2f}%",
+        f"요약: 전체 {total}건 | 승 {wins}건 | 패 {losses}건 | 청산 {liquidations}건 | 평균 {avg_ret:+.2f}%",
     ]
     for i, r in enumerate(results, 1):
         pnl = r.get("return_pct", 0.0)
@@ -709,20 +842,21 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         warnings = r.get("risk_warnings", []) or []
         issues_str = ", ".join(issues[:4]) if issues else "없음"
         warnings_str = ", ".join(warnings[:4]) if warnings else "없음"
-        pnl_icon = "✅" if pnl > 0 else "❌"
+        outcome = r.get("outcome") or _result_outcome(r.get("return_pct"), r.get("hit_stop"))
+        pnl_icon = {"승": "✅", "패": "❌", "청산": "🧯"}.get(outcome, "❌")
 
         lines.append(
             f"\n{pnl_icon} <b>{i}. {r.get('market_tag','[KRX]')} {r.get('name','?')} ({r.get('code','')})</b> [{bucket_label}]"
             + (f" | 테마: {theme}" if theme else "")
         )
-        mk = r.get("t1_marks", r.get("t1_open"))
+        mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         lines.append(
-            f"- 가격: {r.get('entry',0):,.0f} → 기준({hh or '—'}) {mk:,.0f} | 일봉 시가 {r.get('t1_open',0):,.0f} / 고가 {r.get('t1_high',0):,.0f} / "
+            f"- 가격: 진입 {r.get('entry',0):,.0f} | 시작가 {r.get('t1_open',0):,.0f} → 기준({hh or '—'}) {mk:,.0f} | 09~10 고가 {r.get('t1_high',0):,.0f} / "
             f"저가 {r.get('t1_low',0):,.0f} / 종가 {r.get('t1_close',0):,.0f}"
         )
         lines.append(
-            f"- 성과: 기준가 수익률 {pnl:+.2f}% | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
+            f"- 성과: 기준가 수익률 {pnl:+.2f}% | 판정 {outcome} | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
         )
         lines.append(
             f"- 조건체크: +3% {'도달' if r.get('hit_target1') else '미달'} / "
@@ -827,11 +961,12 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
             return f"최근 {days}일 이내에 평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
 
         total = len(rows)
-        wins = sum(1 for r in rows if r.t1_return_pct and r.t1_return_pct > 0)
-        losses = total - wins
+        wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
+        liquidations = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "청산")
+        losses = total - wins - liquidations
         win_rate = (wins / total * 100) if total else 0
         avg_return = (
-            sum(r.t1_return_pct for r in rows if r.t1_return_pct) / total
+            sum((r.t1_return_pct or 0) for r in rows) / total
             if total
             else 0
         )
@@ -840,9 +975,9 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
 
         lines = [
             f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
-            "기준: 추천 시각 진입가 → 다음날 시가\n",
+            "기준: T+1 09:00~10:00 극값, 수익률/청산은 진입가 기준(-5%)\n",
             f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {win_rate:.0f}%",
+            f"전체 {total}건 | 승 {wins} | 패 {losses} | 청산 {liquidations} | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
             f"-5% 손절 터치: {hit_stop}건 ({hit_stop/total*100:.0f}%)",
@@ -851,8 +986,9 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
         ]
 
         for r in rows:
-            ret = r.t1_return_pct
-            icon = "✅" if ret and ret > 0 else "❌"
+            ret = float(r.t1_return_pct or 0)
+            outcome = _result_outcome(ret, r.t1_hit_stop)
+            icon = {"승": "✅", "패": "❌", "청산": "🧯"}.get(outcome, "❌")
             bucket_label = {
                 "main": "메인",
                 "high_risk": "고위험",
@@ -862,7 +998,7 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
             show = float(r.t1_marks_price) if r.t1_marks_price is not None else (r.t1_open or 0)
             lines.append(
                 f"  {icon} {r.rec_date} {tag} {_market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code)} "
-                f"{r.stock_name} | {r.entry_price:,.0f}→{show:,.0f} ({ret:+.1f}%)"
+                f"{r.stock_name} | 진입가 {r.entry_price:,.0f}→{show:,.0f} ({ret:+.1f}%) [{outcome}]"
             )
 
         return "\n".join(lines)
