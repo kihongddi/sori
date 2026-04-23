@@ -19,23 +19,75 @@ from pathlib import Path
 import config
 from config import check_config, TELEGRAM_BOT_TOKEN
 from telegram_bot.bot import run_bot
-from telegram_bot.sender import send_message
+from telegram_bot.sender import send_message, deliver_shutdown_notice
 
 _PID_FILE = Path(".sori.pid")
+_SORI_ROOT = Path(__file__).resolve().parent
 _shutdown_notice_sent = False
+# SetConsoleCtrlHandler 콜백은 GC 되면 안 됨 — 참조 유지
+_WINDOWS_CTRL_HANDLER = None
+
+
+def _shutdown_fallback_deliver(text: str):
+    """
+    인프로세스 전송 실패 시 짧은 자식 프로세스로 재시도(분리 실행).
+    부모가 전원종료 등으로 즉사해도 자식이 더 오래 살아남을 때가 있다(보장은 아님).
+    """
+    try:
+        import tempfile
+
+        fd, tpath = tempfile.mkstemp(prefix="sori_sd_", suffix=".txt")
+        os.write(fd, text.encode("utf-8"))
+        os.close(fd)
+        code = (
+            "import os, sys;"
+            "os.chdir(sys.argv[2]); sys.path.insert(0, sys.argv[2]);"
+            "from pathlib import Path;"
+            "from telegram_bot.sender import deliver_shutdown_notice;"
+            "p=Path(sys.argv[1]);"
+            "t=p.read_text(encoding='utf-8');"
+            "deliver_shutdown_notice(t);"
+            "p.unlink(missing_ok=True)"
+        )
+        cf = 0
+        if os.name == "nt":
+            cf = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200
+            )
+        subprocess.Popen(
+            [sys.executable, "-c", code, tpath, str(_SORI_ROOT)],
+            cwd=str(_SORI_ROOT),
+            creationflags=cf,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        logging.getLogger("sori.main").warning("종료 알림 폴백 프로세스 실패: %s", e)
 
 
 def _send_shutdown_notice(reason: str = ""):
-    """종료 알림을 텔레그램으로 1회만 전송."""
+    """종료 알림 — 강 재시도 + 실패 시 분리 프로세스 폴백. 1회만 본문 시도(전역 플래그)."""
     global _shutdown_notice_sent
     if _shutdown_notice_sent:
         return
     _shutdown_notice_sent = True
+    suffix = f" ({reason})" if reason else ""
+    text = f"🔴 서버가 종료되었습니다{suffix}"
     try:
-        suffix = f" ({reason})" if reason else ""
-        send_message(f"🔴 서버가 종료되었습니다{suffix}")
+        if deliver_shutdown_notice(text):
+            return
+        logging.getLogger("sori.main").error(
+            "종료 알림: 인프로세스 deliver_shutdown_notice 실패 → 폴백 프로세스 실행"
+        )
+        _shutdown_fallback_deliver(text)
     except Exception as e:
         _safe_print(f"⚠️ 종료 알림 전송 실패: {e}")
+        try:
+            _shutdown_fallback_deliver(text)
+        except Exception:
+            pass
 
 
 def _on_exit():
@@ -64,6 +116,45 @@ def _install_shutdown_hooks():
         prev_excepthook(exc_type, exc_value, exc_traceback)
 
     sys.excepthook = _excepthook
+
+
+def _install_windows_console_shutdown():
+    """
+    Windows에서 전원(종료/재시작)·로그오프·콘솔 창 닫기(X)시 OS가
+    atexit/정상 finally보다 먼저 콘솔 제어용 핸들러를 호출해 준다.
+    atexit alone은 시스템 전원 끄기에선 대부분 실행되지 않는다.
+    (작업 끝내기·감전 등으로 프로세스가 죽으면 이것도 불릴 수 없음)
+    """
+    global _WINDOWS_CTRL_HANDLER
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        # wincon.h — 콘솔 닫기(2) / 로그오프(5) / 시스템 종료(6)
+        _CLOSE, _LOGOFF, _SHUTDOWN = 2, 5, 6
+
+        kernel32 = ctypes.windll.kernel32
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        def _handler(ctrl_type: int) -> wintypes.BOOL:
+            if int(ctrl_type) in (_CLOSE, _LOGOFF, _SHUTDOWN):
+                if int(ctrl_type) == _SHUTDOWN:
+                    r = "Windows 시스템 전원 끄기(종료/재시작)"
+                elif int(ctrl_type) == _LOGOFF:
+                    r = "Windows 로그오프"
+                else:
+                    r = "콘솔 창 닫기"
+                _send_shutdown_notice(r)
+            # False = 기본/다음 핸들러로 넘겨 OS가 이어서 정리(프로세스 정상·강제 종료)
+            return wintypes.BOOL(False)
+
+        _WINDOWS_CTRL_HANDLER = _handler
+        if not kernel32.SetConsoleCtrlHandler(_WINDOWS_CTRL_HANDLER, True):
+            logging.getLogger("sori.main").warning("SetConsoleCtrlHandler 등록 실패")
+    except Exception as e:
+        logging.getLogger("sori.main").debug("SetConsoleCtrlHandler 생략: %s", e)
 
 
 def _kill_previous_sori():
@@ -177,6 +268,7 @@ def main():
     _configure_console_encoding()
     _setup_logging()
     _install_shutdown_hooks()
+    _install_windows_console_shutdown()
 
     active_token = TELEGRAM_BOT_TOKEN
     bot_label = "소리"

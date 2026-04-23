@@ -103,6 +103,61 @@ def _tg_url():
     return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 
+def _post_send_message_chunks(
+    text: str, *, max_attempts: int = 3, timeout_sec: float = 10
+) -> bool:
+    """청크별 전송. 모든 청크가 성공하면 True (일부 실패 시 False)."""
+    import time
+
+    ok_all = True
+    for chunk in split_and_balance_html(text):
+        chunk_ok = False
+        for attempt in range(max_attempts):
+            try:
+                resp = requests.post(
+                    f"{_tg_url()}/sendMessage",
+                    json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"},
+                    timeout=timeout_sec,
+                )
+                if resp.status_code == 200:
+                    logger.info("메시지 전송 성공: %s...", chunk[:50])
+                    chunk_ok = True
+                    break
+                if resp.status_code == 429:
+                    wait = 5
+                    try:
+                        body = resp.json()
+                        wait = int(body.get("parameters", {}).get("retry_after", 5))
+                    except Exception:
+                        pass
+                    logger.warning("Rate limit(send_message) — %s초 후 재시도", wait)
+                    if attempt < max_attempts - 1:
+                        time.sleep(wait)
+                        continue
+                logger.error("메시지 전송 실패 (%s): %s", resp.status_code, resp.text)
+                break
+            except Exception as e:
+                logger.error("메시지 전송 오류 (%s/%s): %s", attempt + 1, max_attempts, e)
+                if attempt < max_attempts - 1:
+                    time.sleep(min(2 * (attempt + 1), 10))
+        if not chunk_ok:
+            ok_all = False
+    return ok_all
+
+
+def send_message_ok(text: str) -> bool:
+    """텔레그램 전송 성공 여부(재시도 포함). job_state 등 ‘실제 도착’ 판별용."""
+    return _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
+
+
+def deliver_shutdown_notice(text: str) -> bool:
+    """
+    프로세스 종료 직전 전송 — 네트워크/OS 지연에 대비해 재시도·타임아웃 여유.
+    (여전히 작업 끝내기·즉시 전원 등으로 프로세스가 즉사하면 불가능할 수 있음)
+    """
+    return _post_send_message_chunks(text, max_attempts=18, timeout_sec=15)
+
+
 _ERROR_COOLDOWN_SECONDS = 60
 _error_last_sent: dict[str, float] = {}
 
@@ -156,36 +211,7 @@ def send_message(text: str):
     사용법:
         send_message("공시 알림: 삼성전자 대규모 수주 발표")
     """
-    for chunk in split_and_balance_html(text):
-        for attempt in range(3):
-            try:
-                resp = requests.post(
-                    f"{_tg_url()}/sendMessage",
-                    json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"},
-                    timeout=10,
-                )
-                if resp.status_code == 200:
-                    logger.info("메시지 전송 성공: %s...", chunk[:50])
-                    break
-                if resp.status_code == 429:
-                    wait = 5
-                    try:
-                        body = resp.json()
-                        wait = int(body.get("parameters", {}).get("retry_after", 5))
-                    except Exception:
-                        pass
-                    logger.warning("Rate limit(send_message) — %s초 후 재시도", wait)
-                    if attempt < 2:
-                        import time
-                        time.sleep(wait)
-                        continue
-                logger.error("메시지 전송 실패 (%s): %s", resp.status_code, resp.text)
-                break
-            except Exception as e:
-                logger.error("메시지 전송 오류 (%s/%s): %s", attempt + 1, 3, e)
-                if attempt < 2:
-                    import time
-                    time.sleep(2)
+    _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
 
 
 async def send_message_async(text: str):

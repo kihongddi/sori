@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
-from telegram_bot.sender import send_message, _split_message
+from telegram_bot.sender import send_message, send_message_ok, _split_message
 from utils.market_calendar import is_market_day
 import pytz
 
@@ -109,7 +109,9 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
         return
     logger.info("[로컬] job_morning_review 시작")
     try:
-        await _run_sync(send_message, "🌅 아침 브리핑")
+        if not await _run_sync(send_message_ok, "🌅 아침 브리핑"):
+            logger.error("🌅 아침 브리핑 미전달 — job_state 미기록(이후 catch-up에서 재시도)")
+            return
 
         from news.news_db import get_news_since
 
@@ -130,13 +132,17 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
             if texts:
                 summary = await _run_sync(summarize_catchup, texts)
                 if summary:
-                    await _run_sync(send_message,
-                        f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}"
-                    )
+                    if not await _run_sync(
+                        send_message_ok,
+                        f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}",
+                    ):
+                        logger.error("아침 뉴스 본문 미전달 — job_state 미기록")
+                        return
                 else:
                     from telegram_bot.sender import send_error_alert
                     await _run_sync(send_error_alert, "아침 뉴스 AI 요약 실패",
                                     Exception("summarize_catchup 반환값 없음"))
+                    return
 
                 # 전날 추천 종목이 뉴스에 언급되었는지 체크
                 try:
@@ -153,22 +159,36 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
                                     matched.append(f"• {name}" + (f" (테마: {theme})" if theme else ""))
                                     break
                         if matched:
-                            await _run_sync(send_message,
-                                f"🔔 <b>[전날 추천 종목 뉴스 언급]</b>\n" + "\n".join(matched)
-                            )
+                            if not await _run_sync(
+                                send_message_ok,
+                                f"🔔 <b>[전날 추천 종목 뉴스 언급]</b>\n" + "\n".join(matched),
+                            ):
+                                logger.error("추천 언급 안내 미전달 — job_state 미기록")
+                                return
                 except Exception:
                     pass
+            else:
+                if not await _run_sync(
+                    send_message_ok,
+                    "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"
+                    "채널 리더(channel_reader.py)가 실행 중인지 확인 필요",
+                ):
+                    logger.error("뉴스 없음 안내 미전달 — job_state 미기록")
+                    return
         else:
-            await _run_sync(send_message,
+            if not await _run_sync(
+                send_message_ok,
                 "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"
-                "채널 리더(channel_reader.py)가 실행 중인지 확인 필요"
-            )
+                "채널 리더(channel_reader.py)가 실행 중인지 확인 필요",
+            ):
+                logger.error("뉴스 없음 안내 미전달 — job_state 미기록")
+                return
+
+        _record_job_run("job_morning_review")
     except Exception as e:
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "07:00 아침 뉴스 요약 오류", e, traceback.format_exc()[-600:])
-    finally:
-        _record_job_run("job_morning_review")
 
 
 async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
@@ -196,6 +216,7 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
                 f"📋 <b>[피드백]</b> {day_label} 추천 기록이 없습니다.\n"
                 "어제 15:00 추천이 실행됐는지 확인하세요."
             )
+            _record_job_run("job_noon_feedback")
             return
 
         # 성적표
@@ -285,12 +306,12 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         except Exception as _te:
             logger.warning("정오 테마 캐치업 분석 실패 (계속 진행): %s", _te)
 
+        _record_job_run("job_noon_feedback")
+
     except Exception as e:
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "12:00 피드백 오류", e, traceback.format_exc()[-600:])
-    finally:
-        _record_job_run("job_noon_feedback")
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
@@ -790,6 +811,7 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
     payload = store.get(key, {})
     items = payload.get("items", [])
     if not items:
+        _record_job_run("job_close_issue_check")
         return
 
     medium_kw = {"유상증자", "실적", "공시", "수주", "소송", "조사", "압수수색", "감사의견", "배임", "횡령", "신규계약", "정정"}
@@ -845,6 +867,7 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
         f"요약: 이슈 감지 {issue_cnt}종목 / 언급 증가(중립) {neutral_cnt}종목 / 무이슈 {len(items)-issue_cnt-neutral_cnt}종목"
     )
     await _run_sync(send_message, "\n".join(lines))
+    _record_job_run("job_close_issue_check")
 
 
 def _get_today_str() -> str:
@@ -1020,6 +1043,7 @@ async def job_holiday_notice(context: ContextTypes.DEFAULT_TYPE):
     try:
         from utils.market_calendar import is_tomorrow_market_day
         if is_tomorrow_market_day():
+            _record_job_run("job_holiday_notice")
             return
         tomorrow = datetime.now(tz=_KST) + timedelta(days=1)
         date_str = tomorrow.strftime("%m월 %d일")
@@ -1029,6 +1053,7 @@ async def job_holiday_notice(context: ContextTypes.DEFAULT_TYPE):
             f"아침 브리핑과 실시간 알림은 발송되지 않습니다.\n\n"
             f"편안한 밤 되세요 🌙"
         )
+        _record_job_run("job_holiday_notice")
     except Exception as e:
         logger.error("휴장 안내 오류: %s", e, exc_info=True)
 

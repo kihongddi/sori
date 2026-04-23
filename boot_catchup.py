@@ -27,6 +27,7 @@ _JOBS = [
     ("job_news_digest", time(14, 50), "뉴스 다이제스트"),
     ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
     ("job_swing_recommendation_evening", time(19, 30), "야간 추천"),
+    ("job_close_issue_check", time(20, 0), "장마감 재점검"),
     ("job_holiday_notice", time(20, 0), "휴장 안내"),
 ]
 
@@ -59,23 +60,39 @@ def _is_market_day() -> bool:
     return is_market_day(datetime.now(tz=_KST))
 
 
+def _parse_state_ts(s: str) -> datetime | None:
+    """job_state.json 값 -> KST aware datetime. 파싱 실패 시 None."""
+    s = (s or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            return _KST.localize(dt)
+        except ValueError:
+            continue
+    return None
+
+
 def _should_run(job_name: str, scheduled: time, state: dict) -> bool:
-    """오늘 아직 실행 안 했고, scheduled time이 이미 지났으면 True"""
+    """
+    오늘의 해당 슬롯 시각(예: 12:00)이 이미 지났고,
+    job_state에 '그 시각 이후'로 기록된 성공 이력이 없으면 True.
+
+    (버그 대응) 날짜만 맞고 시각이 12:00 이전(예: 새벽 테스트 01:07)이면
+    date prefix만 보던旧 로직은 놓친 걸 '완료'로 취급했음.
+    """
     now = datetime.now(tz=_KST)
-    today = _today_str()
-
-    # 오늘 이미 실행됐는지
-    last_run = state.get(job_name, "")
-    if last_run.startswith(today):
-        return False
-
-    # scheduled time이 지났는지
-    scheduled_dt = now.replace(
-        hour=scheduled.hour, minute=scheduled.minute, second=0, microsecond=0
+    scheduled_today = _KST.localize(
+        datetime.combine(now.date(), scheduled)
     )
-    if now < scheduled_dt:
+    if now < scheduled_today:
         return False
 
+    last = state.get(job_name) or ""
+    last_dt = _parse_state_ts(last)
+    if last_dt is not None and last_dt >= scheduled_today:
+        return False
     return True
 
 
@@ -108,7 +125,7 @@ def run_catchup():
 
     state = _load_state()
     now = datetime.now(tz=_KST)
-    logger.info("Boot catch-up 시작 — 현재: %s", now.strftime("%H:%M"))
+    logger.info("Boot catch-up 시작 - 현재: %s", now.strftime("%H:%M"))
 
     updated = False
     for job_name, scheduled, desc in _JOBS:
@@ -127,4 +144,4 @@ def run_catchup():
         _save_state(state)
         logger.info("Boot catch-up 완료 — state 저장됨")
     else:
-        logger.info("Boot catch-up — missed job 없음")
+        logger.info("Boot catch-up - missed job 없음")
