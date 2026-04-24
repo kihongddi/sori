@@ -136,12 +136,17 @@ def analyze_fear_index(code: str) -> dict:
     }
 
 
+# 스케줄러 실시간 알림: 하루 1~2회 목표로 기준 강화
+_SHORT_SQ_MIN_RISE = 7.0
+_SHORT_SQ_MIN_VOL_X = 3.5
+
+
 def get_short_squeeze_candidates(market: str = "001", top_n: int = 10) -> list[dict]:
     """
     쇼트 스퀴즈 후보 — 3조건 교집합.
     A) 대차거래 상위 50개 (잠재력)
-    B) 당일 주가 +5% 이상 (트리거)
-    C) 당일 거래량 >= 5일 평균 * 300% (확인)
+    B) 당일 주가 +4% 이상 (트리거, 모듈 상수로 조절)
+    C) 당일 거래량 >= 5일 평균 * 220% (확인, 모듈 상수로 조절)
     """
     loan_stocks = get_securities_loan_by_stock(market=market)
     if not loan_stocks:
@@ -155,7 +160,7 @@ def get_short_squeeze_candidates(market: str = "001", top_n: int = 10) -> list[d
     for s in top50:
         code = s["code"]
 
-        # 조건 B: 당일 등락률 >= +5%
+        # 조건 B: 당일 등락률 (기본 +4%)
         try:
             price_info = get_realtime_price(code)
             change_pct = price_info.get("change_pct")
@@ -165,19 +170,19 @@ def get_short_squeeze_candidates(market: str = "001", top_n: int = 10) -> list[d
                     change_pct = (df.iloc[-1]["Close"] - df.iloc[-2]["Close"]) / df.iloc[-2]["Close"] * 100
                 else:
                     continue
-            if change_pct < 5.0:
+            if change_pct < _SHORT_SQ_MIN_RISE:
                 continue
         except Exception:
             continue
 
-        # 조건 C: 거래량 >= 5일 평균 * 300%
+        # 조건 C: 거래량 >= 5일 평균 * 배수 (기본 2.2배)
         try:
             df = get_ohlcv(code, days=7)
             if len(df) < 6:
                 continue
             avg_vol = df.iloc[-6:-1]["Volume"].mean()
             today_vol = df.iloc[-1]["Volume"]
-            if today_vol < avg_vol * 3.0:
+            if today_vol < avg_vol * _SHORT_SQ_MIN_VOL_X:
                 continue
         except Exception:
             continue

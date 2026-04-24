@@ -23,6 +23,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base
 from pathlib import Path
 
+from stock.data import _norm_stk_cd
+
 Base = declarative_base()
 
 
@@ -160,7 +162,8 @@ def _market_tag_from_trading_hours_json(trading_hours_json: str | None, code: st
 def record_recommendation(stock: dict, rec_date: str = None) -> bool:
     """
     추천 종목 기록. scheduler.py에서 추천 시 호출.
-    stock: screener.py가 반환한 enriched dict — 스크리너 컨텍스트 전체 저장.
+    stock: screener enriched dict — 15:00 경로는 전송 직전 실시간으로 갱신된 current_price 사용.
+    종목코드는 항상 KRX 6자리로 저장(키움 _AL 접미사 제거).
     성공 시 True. 진입가 없음/DB 오류 시 False (호출측에서 승인·JSON 저장과 일치시킬 것).
     """
     _ensure_tables()
@@ -168,22 +171,26 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
     try:
         if not rec_date:
             rec_date = _kst_today().isoformat()
-        code = str(stock.get("stock_code", "") or "")
-        if code:
-            existing = (
-                session.query(Recommendation)
-                .filter(
-                    Recommendation.rec_date == rec_date,
-                    Recommendation.stock_code == code,
-                )
-                .first()
-            )
-            if existing is not None:
-                return True
+        code = _norm_stk_cd(str(stock.get("stock_code", "") or ""))
+        if not code:
+            logger.warning("추천 기록 스킵 (코드 없음): %s", stock.get("stock_code"))
+            return False
 
-        entry_price = stock.get("current_price") or stock.get("close_price", 0)
+        existing_rows = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == rec_date)
+            .all()
+        )
+        if any(_norm_stk_cd(r.stock_code) == code for r in existing_rows):
+            return True
+
+        entry_price = (
+            stock.get("entry_price_locked")
+            or stock.get("current_price")
+            or stock.get("close_price", 0)
+        )
         if not entry_price or float(entry_price) <= 0:
-            logger.warning("추천 기록 스킵 (진입가 없음): %s", stock.get("stock_code"))
+            logger.warning("추천 기록 스킵 (진입가 없음): %s", code)
             return False
 
         rec = Recommendation(
@@ -213,7 +220,7 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
         session.commit()
         return True
     except Exception as e:
-        logger.error("추천 기록 실패 (%s): %s", stock.get("stock_code"), e)
+        logger.error("추천 기록 실패 (%s): %s", code, e)
         session.rollback()
         return False
     finally:
@@ -242,6 +249,204 @@ def sync_recommendations_from_json_for_date(iso: str) -> int:
     if n:
         logger.info("daily_recommendations.json → DB 백필: %s %d건", iso, n)
     return n
+
+
+def _json_code_set_for_rec_date(iso: str) -> set[str]:
+    """daily_recommendations.json 해당일의 종목코드(6자리) 집합."""
+    if not _DAILY_RECOMM_PATH.exists():
+        return set()
+    try:
+        store = json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for stock in (store.get(iso) or {}).get("items") or []:
+        if not isinstance(stock, dict):
+            continue
+        code6 = _norm_stk_cd(str(stock.get("stock_code") or ""))
+        if code6:
+            out.add(code6)
+    return out
+
+
+def merge_json_into_db_recommendations(iso: str) -> dict:
+    """
+    daily_recommendations.json 해당일의 current_price·종목명 등을 DB에 맞춘다.
+    기존 행의 stock_code 를 6자리로 통일하고, JSON 진입가로 entry_price 를 갱신한다.
+    JSON에만 있는 종목은 record_recommendation 으로 삽입한다.
+    """
+    n_ins = n_upd = n_code = 0
+    out: dict = {"rec_date": iso, "inserted": 0, "updated": 0, "code_normalized": 0}
+    if not _DAILY_RECOMM_PATH.exists():
+        return out
+    try:
+        store = json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("daily_recommendations.json 읽기 실패: %s", e)
+        out["error"] = str(e)
+        return out
+
+    items = [x for x in (store.get(iso) or {}).get("items") or [] if isinstance(x, dict)]
+    if not items:
+        return out
+
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        rows = list(
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == iso)
+            .all()
+        )
+        by_n: dict[str, Recommendation] = {}
+        for r in rows:
+            k = _norm_stk_cd(r.stock_code)
+            if k and k not in by_n:
+                by_n[k] = r
+
+        for stock in items:
+            code6 = _norm_stk_cd(str(stock.get("stock_code") or ""))
+            if not code6:
+                continue
+            try:
+                ep = float(stock.get("current_price") or stock.get("close_price") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ep <= 0:
+                continue
+            rec = by_n.get(code6)
+            if rec is None:
+                continue
+            if (rec.stock_code or "") != code6:
+                rec.stock_code = code6
+                n_code += 1
+            if abs((rec.entry_price or 0) - ep) > 0.01:
+                rec.entry_price = ep
+                n_upd += 1
+            if stock.get("name"):
+                rec.stock_name = str(stock.get("name", ""))[:200]
+            if stock.get("stock_diff") is not None:
+                try:
+                    rec.stock_diff = float(stock.get("stock_diff") or 0)
+                except (TypeError, ValueError):
+                    pass
+
+        session.commit()
+    except Exception as e:
+        logger.error("merge_json_into_db_recommendations 실패: %s", e)
+        session.rollback()
+        out["error"] = str(e)
+        return out
+    finally:
+        session.close()
+
+    for stock in items:
+        code6 = _norm_stk_cd(str(stock.get("stock_code") or ""))
+        if not code6:
+            continue
+        try:
+            ep = float(stock.get("current_price") or stock.get("close_price") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ep <= 0:
+            continue
+        s2 = SessionLocal()
+        try:
+            exists = any(
+                _norm_stk_cd(r.stock_code) == code6
+                for r in s2.query(Recommendation)
+                .filter(Recommendation.rec_date == iso)
+                .all()
+            )
+        finally:
+            s2.close()
+        if exists:
+            continue
+        st2 = {**stock, "stock_code": code6}
+        if record_recommendation(st2, rec_date=iso):
+            n_ins += 1
+
+    out["inserted"] = n_ins
+    out["updated"] = n_upd
+    out["code_normalized"] = n_code
+    if n_ins or n_upd or n_code:
+        logger.info(
+            "merge_json_into_db: %s inserted=%d updated=%d code_norm=%d",
+            iso,
+            n_ins,
+            n_upd,
+            n_code,
+        )
+    return out
+
+
+def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
+    """evaluate_yesterday() 결과 list[dict] 와 동일 키 — DB에 저장된 T+1 값 사용."""
+    e = float(rec.entry_price or 0)
+    min_pct = (
+        round(((rec.t1_low or 0) - e) / e * 100, 2) if e > 0 else 0.0
+    )
+    t1m = f"참고: {rec.t1_marks_method}" if rec.t1_marks_method else "T+1 (DB)"
+    code_disp = _norm_stk_cd(str(rec.stock_code or "")) or str(rec.stock_code or "")
+    return {
+        "code": code_disp,
+        "name": rec.stock_name,
+        "bucket": rec.bucket,
+        "theme": rec.theme,
+        "entry": e,
+        "t1_open": rec.t1_open,
+        "t1_marks": rec.t1_marks_price,
+        "t1_marks_hhmm": (rec.t1_marks_hhmm or "").strip(),
+        "t1_marks_note": t1m,
+        "outcome": _result_outcome(rec.t1_return_pct, rec.t1_hit_stop),
+        "t1_high": rec.t1_high,
+        "t1_low": rec.t1_low,
+        "t1_close": rec.t1_close,
+        "return_pct": rec.t1_return_pct,
+        "max_pct": rec.t1_max_pct,
+        "min_pct": min_pct,
+        "hit_target1": rec.t1_hit_target1,
+        "hit_target2": rec.t1_hit_target2,
+        "hit_stop": rec.t1_hit_stop,
+        "screen_score": rec.screen_score,
+        "catchup_gap": rec.catchup_gap,
+        "rsi": rec.rsi,
+        "volume_ratio": rec.volume_ratio,
+        "inv_foreign": rec.inv_foreign,
+        "inv_inst": rec.inv_inst,
+        "inv_indiv": rec.inv_indiv,
+        "news_issues": json.loads(rec.news_issues) if rec.news_issues else [],
+        "risk_warnings": json.loads(rec.risk_warnings) if rec.risk_warnings else [],
+        "stock_diff": rec.stock_diff,
+        "rec_date": rec.rec_date,
+        "market_tag": _market_tag_from_trading_hours_json(
+            rec.trading_hours_json, rec.stock_code
+        ),
+    }
+
+
+def get_evaluated_feedback_results_for_rec_date(rec_date_iso: str) -> list[dict]:
+    """12:00 정오와 동일한 dict 목록(이미 evaluate 된 행만)."""
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        rows = (
+            session.query(Recommendation)
+            .filter(
+                Recommendation.rec_date == rec_date_iso,
+                Recommendation.evaluated == 1,
+            )
+            .all()
+        )
+        json_codes = _json_code_set_for_rec_date(rec_date_iso)
+        if json_codes:
+            rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
+        return [_recommendation_to_feedback_result_dict(r) for r in rows]
+    except Exception as e:
+        logger.error("get_evaluated_feedback_results_for_rec_date 실패: %s", e)
+        return []
+    finally:
+        session.close()
 
 
 def diagnose_noon_feedback_empty(days_back: int) -> str:
@@ -320,7 +525,7 @@ def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -
     """
     T+1 09:00~10:00 구간 기준으로 수익·장중 max/min 계산. 실패 시 None.
     - 1분봉 우선, 실패 시 60분봉(09시 봉) fallback
-    - 청산 판정: 시작가 대비 저점 -5% 터치 시 우선 청산
+    - 시작가는 진입가로 고정 (요청 반영: 진입가=시작가)
     """
     from stock.data import get_ohlcv
 
@@ -353,10 +558,11 @@ def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -
     entry = rec.entry_price
     if entry <= 0:
         return None
+    # 사용자 정의: 피드백의 '시작가'는 추천 시점 진입가와 동일하게 본다.
+    day_open = float(entry)
 
     intraday = _get_t1_intraday_window(rec.stock_code, eval_date)
     if intraday:
-        day_open = intraday["start_price"]
         t1_high = intraday["window_high"]
         t1_low = intraday["window_low"]
         t1_close = intraday["window_close"]
@@ -510,10 +716,13 @@ def _result_outcome(return_pct: float | None, hit_stop: int | None) -> str:
     return "패"
 
 
-def reprice_evaluated_recommendations(since_rec_date_iso: str | None = None) -> int:
+def reprice_evaluated_recommendations(
+    since_rec_date_iso: str | None = None,
+    rec_date_eq: str | None = None,
+) -> int:
     """
-    이미 evaluated=1인 행의 T+1 수익률을 (다음날 시가 기준) 다시 계산.
-    since_rec_date_iso 이상 rec_date만 (None이면 최근 60일).
+    이미 evaluated=1인 행의 T+1 수익률을 (진입가·일봉·분봉 기준) 다시 계산.
+    rec_date_eq 가 있으면 해당 추천일만; 없으면 since_rec_date_iso 이상 (None이면 최근 60일).
     """
     _ensure_tables()
     kst = _kst_today()
@@ -524,14 +733,15 @@ def reprice_evaluated_recommendations(since_rec_date_iso: str | None = None) -> 
     session = SessionLocal()
     n = 0
     try:
-        rows = (
-            session.query(Recommendation)
-            .filter(
-                Recommendation.evaluated == 1,
-                Recommendation.rec_date >= since,
-            )
-            .all()
-        )
+        q = session.query(Recommendation).filter(Recommendation.evaluated == 1)
+        if rec_date_eq:
+            q = q.filter(Recommendation.rec_date == rec_date_eq)
+        else:
+            q = q.filter(Recommendation.rec_date >= since)
+        rows = q.all()
+        json_codes = _json_code_set_for_rec_date(rec_date_eq) if rec_date_eq else set()
+        if json_codes:
+            rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
         for rec in rows:
             try:
                 td = date.fromisoformat(rec.rec_date)
@@ -555,7 +765,8 @@ def reprice_evaluated_recommendations(since_rec_date_iso: str | None = None) -> 
             rec.t1_hit_stop = out["hit_stop"]
             n += 1
         session.commit()
-        logger.info("reprice_evaluated_recommendations: %d건 갱신 (since %s)", n, since)
+        log_scope = f"rec_date={rec_date_eq}" if rec_date_eq else f"since {since}"
+        logger.info("reprice_evaluated_recommendations: %d건 갱신 (%s)", n, log_scope)
     except Exception as e:
         logger.error("reprice_evaluated_recommendations 실패: %s", e)
         session.rollback()
@@ -582,6 +793,9 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
             .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
             .all()
         )
+        json_codes = _json_code_set_for_rec_date(target)
+        if json_codes:
+            rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
 
         if not rows:
             return []
@@ -688,7 +902,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         hh_s = f" [{hh} 봉]" if hh else ""
         stock_details.append(
             f"[{icon}] {r.get('market_tag','[KRX]')} {r['name']} ({r['theme']}) [{r['bucket']}]\n"
-            f"  진입가 {r['entry']:,.0f} | T+1 시작가 {(r.get('t1_open') or 0):,.0f} -> 기준가{hh_s} {mk:,.0f} ({(r.get('return_pct') or 0):+.2f}%) [{outcome}]\n"
+            f"  진입가(=시작가) {r['entry']:,.0f} | 기준가{hh_s} {mk:,.0f} ({(r.get('return_pct') or 0):+.2f}%) [{outcome}]\n"
             f"  T+1 09:00~10:00 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
             f"  스크리너: score={r['screen_score']}, RSI={r['rsi']}, "
             f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
@@ -815,10 +1029,40 @@ def generate_learning_report(results: list[dict]) -> str | None:
     return report
 
 
+def _bucket_sort_key(item: dict) -> int:
+    b = (item.get("bucket") or "main").strip()
+    return {"main": 0, "high_risk": 1, "ultra_high_risk": 2}.get(b, 9)
+
+
+def _inv_display_for_detail(code: str, r: dict) -> tuple[int, int, int]:
+    """DB 저장값; 전부 0이면 6자리 본장 코드로 투자자동향만 재조회 (NXT _AL 등)."""
+    a = int(r.get("inv_foreign") or 0)
+    b = int(r.get("inv_inst") or 0)
+    c = int(r.get("inv_indiv") or 0)
+    if a or b or c:
+        return a, b, c
+    try:
+        from stock.data import get_investor_trading_raw, _norm_stk_cd
+
+        base = _norm_stk_cd(str(code or ""))
+        if not base:
+            return 0, 0, 0
+        raw = get_investor_trading_raw(base, days=3)
+        return (
+            int(raw.get("foreign") or 0),
+            int(raw.get("inst") or 0),
+            int(raw.get("indiv") or 0),
+        )
+    except Exception:
+        return a, b, c
+
+
 def build_feedback_detail_report(results: list[dict]) -> str:
     """12:00 피드백용 종목별 상세 리포트(복사/재학습용)."""
     if not results:
         return ""
+
+    results = sorted([dict(x) for x in results], key=_bucket_sort_key)
 
     total = len(results)
     wins = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
@@ -852,7 +1096,7 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         lines.append(
-            f"- 가격: 진입 {r.get('entry',0):,.0f} | 시작가 {r.get('t1_open',0):,.0f} → 기준({hh or '—'}) {mk:,.0f} | 09~10 고가 {r.get('t1_high',0):,.0f} / "
+            f"- 가격: 진입가(=시작가) {r.get('entry',0):,.0f} | 기준({hh or '—'}) {mk:,.0f} | 09~10 고가 {r.get('t1_high',0):,.0f} / "
             f"저가 {r.get('t1_low',0):,.0f} / 종가 {r.get('t1_close',0):,.0f}"
         )
         lines.append(
@@ -867,8 +1111,9 @@ def build_feedback_detail_report(results: list[dict]) -> str:
             f"- 스크리너 입력값: score={r.get('screen_score',0)}, RSI={r.get('rsi',0)}, "
             f"거래량배율={r.get('volume_ratio',0)}x, catch-up gap={r.get('catchup_gap',0)}"
         )
+        inv_f, inv_i, inv_j = _inv_display_for_detail(str(r.get("code") or ""), r)
         lines.append(
-            f"- 수급: 외국인 {r.get('inv_foreign',0):+,} / 기관 {r.get('inv_inst',0):+,} / 개인 {r.get('inv_indiv',0):+,}"
+            f"- 수급: 외국인 {inv_f:+,} / 기관 {inv_i:+,} / 개인 {inv_j:+,}"
         )
         lines.append(
             f"- 당일등락: {r.get('stock_diff',0):+.1f}% | 뉴스 이슈: {issues_str}"
@@ -1062,13 +1307,19 @@ def get_adaptive_weight_adjustments(lookback: int = 40) -> dict:
 
 
 def _calc_adaptive_from_rows(rows: list) -> dict:
-    if len(rows) < 10:
+    if len(rows) < 4:
         return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}
 
     wins = [r for r in rows if (r.t1_return_pct or 0) > 0]
     losses = [r for r in rows if (r.t1_return_pct or 0) <= 0]
     if not wins or not losses:
-        return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}
+        # 한쪽 결과만 있는 구간도 학습 가능하도록, 수익률 순위 상/하위 반반으로 의사 라벨링.
+        ranked = sorted(rows, key=lambda x: float(x.t1_return_pct or 0), reverse=True)
+        mid = max(1, len(ranked) // 2)
+        wins = ranked[:mid]
+        losses = ranked[mid:]
+        if not wins or not losses:
+            return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}
 
     def _avg(items, getter):
         vals = [getter(x) for x in items]
@@ -1081,7 +1332,9 @@ def _calc_adaptive_from_rows(rows: list) -> dict:
 
     def _to_factor(delta, scale):
         raw = 1.0 + (delta / scale if scale else 0.0)
-        return max(0.85, min(1.15, raw))
+        # 표본이 적을수록 보정폭을 좁혀 과적합을 방지한다.
+        band = min(0.15, 0.04 + len(rows) * 0.01)  # n=4 -> +-0.08, n>=11 -> +-0.15
+        return max(1.0 - band, min(1.0 + band, raw))
 
     return {
         "news": _to_factor(news_delta, 10.0),

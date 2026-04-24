@@ -26,7 +26,7 @@
 import re
 import logging
 from datetime import datetime
-from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw, get_realtime_price
+from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw, get_realtime_price, _norm_stk_cd
 from news.digest import lookup_stock as lookup_news_digest
 from stock.strategy_score import score_stock, issues_to_news_texts
 
@@ -189,7 +189,8 @@ def _calc_execution_strength_fallback(row) -> float:
 
 def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     """키움 API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
-    code     = stock["stock_code"]
+    code = stock["stock_code"]
+    code6 = _norm_stk_cd(str(code))
     enriched = dict(stock)
     enriched["snapshot_ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     enriched["price_source"] = "unknown"
@@ -201,7 +202,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
         from stock import kiwoom_api as kw
         from config import KIWOOM_APP_KEY
         if KIWOOM_APP_KEY:
-            info = kw.get_stock_info(code)
+            info = kw.get_stock_info(code6)
             if info.get("price"):
                 tv = info.get("value", 0)
                 enriched["trading_value"]     = tv
@@ -230,7 +231,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
 
     if not _kiwoom_ok:
         try:
-            naver = _get_naver_integration(code)
+            naver = _get_naver_integration(code6)
             infos = {item["code"]: item["value"] for item in naver.get("totalInfos", [])}
 
             tv = _parse_trading_value(infos.get("accumulatedTradingValue", "0"))
@@ -264,7 +265,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     # ── 실시간 스냅샷(추천 시점 기준 현재가/거래량/체결강도) ──
     # 핵심: 15:00 추천은 "그 시각" 데이터를 써야 하므로 현재가를 우선 덮어쓴다.
     try:
-        rt = get_realtime_price(code)
+        rt = get_realtime_price(code6)
         rt_price = int(rt.get("price", 0) or 0)
         rt_volume = int(rt.get("volume", 0) or 0)
         rt_strength = rt.get("strength")
@@ -278,7 +279,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             enriched["execution_strength"] = round(float(rt_strength), 1)  # 체결강도(거래체결 기반)
             enriched["execution_strength_source"] = "trade_strength"
         else:
-            enriched["execution_strength"] = _get_buy_ratio(code)  # 0~100 매수잔량비율(호가 기반)
+            enriched["execution_strength"] = _get_buy_ratio(code6)  # 0~100 매수잔량비율(호가 기반)
             enriched["execution_strength_source"] = "buy_ratio"
     except Exception as e:
         try:
@@ -287,16 +288,16 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             send_error_alert(f"screener 실시간 스냅샷 실패 ({code})", e, traceback.format_exc())
         except Exception:
             pass
-        enriched["execution_strength"] = _get_buy_ratio(code)
+        enriched["execution_strength"] = _get_buy_ratio(code6)
         enriched["execution_strength_source"] = "buy_ratio"
 
     # ── 투자자 수급 (외국인/기관/개인 raw int) ──
     # investor_cache가 있으면 API 재호출 없이 캐시 사용 (rate limit 방지)
     try:
-        if investor_cache is not None and code in investor_cache:
-            inv_raw = investor_cache[code]
+        if investor_cache is not None and code6 in investor_cache:
+            inv_raw = investor_cache[code6]
         else:
-            inv_raw = get_investor_trading_raw(code, days=3)
+            inv_raw = get_investor_trading_raw(code6, days=3)
         enriched["inv_foreign"] = inv_raw.get("foreign", 0)
         enriched["inv_inst"]    = inv_raw.get("inst", 0)
         enriched["inv_indiv"]   = inv_raw.get("indiv", 0)
@@ -314,7 +315,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     # ── 프로그램매매 수급 (ka90004) ──
     try:
         from stock import kiwoom_api as kw
-        prog = kw.get_program_trading_for_code(code)
+        prog = kw.get_program_trading_for_code(code6)
         if prog:
             enriched["program_net"] = prog.get("net_amt", 0)
             enriched["program_ratio"] = prog.get("total_ratio", 0)
@@ -327,7 +328,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
 
     # ── OHLCV — 거래량비율 + RSI + MA5 ────────
     try:
-        df = get_ohlcv(code, days=30)
+        df = get_ohlcv(code6, days=30)
         if not df.empty:
             latest = df.iloc[-1]
             # 체결강도/호가비율 모두 중립값일 때 OHLCV 폴백
@@ -399,7 +400,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     )
 
     # ── 매매 가능 시간 ───────────────────────
-    enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code)
+    enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
 
     logger.info(
         "snapshot %s(%s) at %s | price=%s (%s) volume=%s (%s) value=%s strength=%s (%s)",

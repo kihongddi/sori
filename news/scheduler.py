@@ -4,7 +4,7 @@
 # 타임라인 (월~금):
 #   07:00 — 아침 뉴스 요약 (밤새 텔레그램 채널 뉴스 요약, raw 전송 없음)
 #            ※ 월요일은 금~일 주말 뉴스 포함
-#   12:00 — 어제 추천 피드백 (T+1 백테스트 + 학습 보고서)
+#   12:00 — 어제 추천 피드백 (종목별 상세 + 학습; 성적표 /report 는 수동)
 #            ※ 월요일은 금요일 추천 기준 (주말 건너뜀)
 #   14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음, 15:00 스크리너에서 활용)
 #   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from datetime import time, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Callable
 from telegram.ext import ContextTypes
@@ -224,7 +224,6 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
     try:
         from stock.backtest import (
             evaluate_yesterday,
-            get_report,
             generate_learning_report,
             diagnose_noon_feedback_empty,
         )
@@ -245,10 +244,7 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             _record_job_run("job_noon_feedback")
             return
 
-        # 성적표
-        report = await _run_sync(get_report, 7)
-        if report:
-            await _run_sync(send_message, report)
+        # 성적표(get_report)는 /report 로만 보냄 (12:00에 자동 전송하지 않음)
 
         # 종목별 상세 피드백 (복사/재학습용)
         try:
@@ -285,27 +281,30 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             def _fmt_delta(now_v: float, past_v: float) -> str:
                 return f"{(float(now_v) - float(past_v)) * 100:+.1f}%p"
 
-            nw = normalize_weights(w)
-            await _run_sync(
-                send_message,
-                "🧠 <b>[점수표 적응 가중치]</b>\n"
-                f"- 뉴스: {_fmt_factor(w.get('news', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('news', 1.0), w7.get('news', 1.0))}\n"
-                f"- 수급: {_fmt_factor(w.get('flow', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('flow', 1.0), w7.get('flow', 1.0))}\n"
-                f"- 퀀트: {_fmt_factor(w.get('quant', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('quant', 1.0), w7.get('quant', 1.0))}\n"
-                f"- 테마: {_fmt_factor(w.get('theme', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('theme', 1.0), w7.get('theme', 1.0))}\n"
-                f"- 학습 표본: 전체 {int(w.get('sample', 0))}건 / 최근7일 {int(w7.get('sample', 0))}건\n\n"
-                "<b>[오늘 반영 정규화 가중치]</b>\n"
-                f"- 뉴스 {nw.get('news', 0):.1f} / 수급 {nw.get('flow', 0):.1f} / "
-                f"퀀트 {nw.get('quant', 0):.1f} / 테마 {nw.get('theme', 0):.1f}\n\n"
-                "※ 1.000이 기준값, +는 비중 강화 / -는 비중 축소",
-            )
+            if _is_adaptive_weight_meaningful(w, w7):
+                nw = normalize_weights(w)
+                await _run_sync(
+                    send_message,
+                    "🧠 <b>[점수표 적응 가중치]</b>\n"
+                    f"- 뉴스: {_fmt_factor(w.get('news', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('news', 1.0), w7.get('news', 1.0))}\n"
+                    f"- 수급: {_fmt_factor(w.get('flow', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('flow', 1.0), w7.get('flow', 1.0))}\n"
+                    f"- 퀀트: {_fmt_factor(w.get('quant', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('quant', 1.0), w7.get('quant', 1.0))}\n"
+                    f"- 테마: {_fmt_factor(w.get('theme', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('theme', 1.0), w7.get('theme', 1.0))}\n"
+                    f"- 학습 표본: 전체 {int(w.get('sample', 0))}건 / 최근7일 {int(w7.get('sample', 0))}건\n\n"
+                    "<b>[오늘 반영 정규화 가중치]</b>\n"
+                    f"- 뉴스 {nw.get('news', 0):.1f} / 수급 {nw.get('flow', 0):.1f} / "
+                    f"퀀트 {nw.get('quant', 0):.1f} / 테마 {nw.get('theme', 0):.1f}\n\n"
+                    "※ 1.000이 기준값, +는 비중 강화 / -는 비중 축소",
+                )
+            else:
+                logger.info("적응 가중치 변화 없음/표본 부족 — 전송 생략")
         except Exception as _we:
             logger.warning("적응 가중치 리포트 전송 실패 (계속 진행): %s", _we)
 
         # 오늘 상승 테마 + 캐치업 후보 (top 3 테마, 각 top 3 종목)
         try:
             from stock.theme_mapper import get_rising_themes, find_catch_up_stocks
-            rising = await _run_sync(get_rising_themes, min_diff=3.0, limit=3)
+            rising = await _run_sync(get_rising_themes, 3.0, 3)
             if rising:
                 lines = ["\n🔥 <b>[오늘 상승 테마 & 캐치업 후보]</b>"]
                 for theme in rising:
@@ -315,7 +314,7 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
                     lines.append(f"\n#{theme['rank']} {theme_name} <b>{theme_diff:+.1f}%</b>")
 
                     if theme_code:
-                        catch = await _run_sync(find_catch_up_stocks, theme_code, threshold_gap=10.0)
+                        catch = await _run_sync(find_catch_up_stocks, theme_code, 10.0)
                         catch_up = catch.get("catch_up", [])[:3]
                         if catch_up:
                             for s in catch_up:
@@ -339,6 +338,123 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "12:00 피드백 오류", e, traceback.format_exc()[-600:])
+
+
+async def resend_noon_feedback_for_rec_date(
+    rec_date_iso: str,
+    *,
+    include_extras: bool = True,
+    intro_prefix: str = "🔄 <b>[12:00 피드백 재전송]</b>",
+) -> bool:
+    """
+    이미 평가된 추천일(rec_date)에 대해 상세·학습(및 선택적으로 가중치·테마)만 다시 보낸다.
+    DB의 entry·T+1 값은 사전에 merge_json / reprice 로 맞춰 둘 것.
+    """
+    from stock.backtest import (
+        build_feedback_detail_report,
+        generate_learning_report,
+        get_evaluated_feedback_results_for_rec_date,
+    )
+
+    label = f"추천일 {rec_date_iso}"
+    await _run_sync(
+        send_message,
+        f"{intro_prefix} {label} 기준 종목별 상세·학습을 다시 보냅니다…",
+    )
+    results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date_iso)
+    if not results:
+        await _run_sync(
+            send_message,
+            f"⚠️ {label} 에 evaluated=1 인 추천이 없습니다. DB·날짜를 확인하세요.",
+        )
+        return False
+
+    try:
+        detail_report = await _run_sync(build_feedback_detail_report, results)
+        if detail_report:
+            for chunk in _split_message(detail_report):
+                await _run_sync(send_message, chunk)
+    except Exception as _de:
+        logger.warning("정오 상세 재전송 실패: %s", _de)
+
+    learning = await _run_sync(generate_learning_report, results)
+    if learning:
+        full = f"🎓 <b>[학습 보고서]</b> {label} 분석 (재전송)\n\n" + learning
+        for chunk in _split_message(full):
+            await _run_sync(send_message, chunk)
+
+    if not include_extras:
+        return True
+
+    try:
+        from stock.backtest import (
+            get_adaptive_weight_adjustments,
+            get_adaptive_weight_adjustments_by_days,
+        )
+        from stock.strategy_score import normalize_weights
+
+        w = await _run_sync(get_adaptive_weight_adjustments)
+        w7 = await _run_sync(get_adaptive_weight_adjustments_by_days, 7)
+
+        def _fmt_factor(v: float) -> str:
+            pct = (float(v) - 1.0) * 100.0
+            return f"{float(v):.3f} ({pct:+.1f}%)"
+
+        def _fmt_delta(now_v: float, past_v: float) -> str:
+            return f"{(float(now_v) - float(past_v)) * 100:+.1f}%p"
+
+        if _is_adaptive_weight_meaningful(w, w7):
+            nw = normalize_weights(w)
+            await _run_sync(
+                send_message,
+                "🧠 <b>[점수표 적응 가중치]</b> (재전송)\n"
+                f"- 뉴스: {_fmt_factor(w.get('news', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('news', 1.0), w7.get('news', 1.0))}\n"
+                f"- 수급: {_fmt_factor(w.get('flow', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('flow', 1.0), w7.get('flow', 1.0))}\n"
+                f"- 퀀트: {_fmt_factor(w.get('quant', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('quant', 1.0), w7.get('quant', 1.0))}\n"
+                f"- 테마: {_fmt_factor(w.get('theme', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('theme', 1.0), w7.get('theme', 1.0))}\n"
+                f"- 학습 표본: 전체 {int(w.get('sample', 0))}건 / 최근7일 {int(w7.get('sample', 0))}건\n\n"
+                "<b>[오늘 반영 정규화 가중치]</b>\n"
+                f"- 뉴스 {nw.get('news', 0):.1f} / 수급 {nw.get('flow', 0):.1f} / "
+                f"퀀트 {nw.get('quant', 0):.1f} / 테마 {nw.get('theme', 0):.1f}\n\n"
+                "※ 1.000이 기준값, +는 비중 강화 / -는 비중 축소",
+            )
+        else:
+            logger.info("적응 가중치 변화 없음/표본 부족(재전송) — 전송 생략")
+    except Exception as _we:
+        logger.warning("적응 가중치 재전송 실패: %s", _we)
+
+    try:
+        from stock.theme_mapper import get_rising_themes, find_catch_up_stocks
+
+        rising = await _run_sync(get_rising_themes, 3.0, 3)
+        if rising:
+            lines = ["\n🔥 <b>[오늘 상승 테마 & 캐치업 후보]</b> (재전송)"]
+            for theme in rising:
+                theme_name = theme.get("keyword", "")
+                theme_diff = theme.get("diff", 0)
+                theme_code = theme.get("keyword_idx", "")
+                lines.append(f"\n#{theme['rank']} {theme_name} <b>{theme_diff:+.1f}%</b>")
+
+                if theme_code:
+                    catch = await _run_sync(find_catch_up_stocks, theme_code, 10.0)
+                    catch_up = catch.get("catch_up", [])[:3]
+                    if catch_up:
+                        for s in catch_up:
+                            tag = _market_tag(s.get("name", ""), s.get("code", ""), s)
+                            lines.append(
+                                f"  ↳ {tag} {s['name']}({s['code']}) | "
+                                f"캐치업갭 {s['catch_up_gap']}% | 현재 {s['change_pct']:+.1f}%"
+                            )
+                    else:
+                        lines.append("  ↳ 캐치업 후보 없음")
+                else:
+                    lines.append("  ↳ 테마 코드 없음")
+
+            await _run_sync(send_message, "\n".join(lines))
+    except Exception as _te:
+        logger.warning("정오 테마·캐치업 재전송 실패: %s", _te)
+
+    return True
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
@@ -379,6 +495,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         return
     logger.info("[로컬] job_swing_recommendation 시작")
     loop = asyncio.get_event_loop()
+    recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
 
     await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
 
@@ -591,6 +708,17 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 return f"{head}\n{body}"
 
             try:
+                # DM/AI/DB가 같은 숫자를 쓰도록: 당일 15:00 가격으로 고정 갱신
+                from stock.data import refresh_stock_price_snapshot_for_dispatch
+
+                await loop.run_in_executor(
+                    None,
+                    partial(
+                        refresh_stock_price_snapshot_for_dispatch,
+                        stock,
+                        lock_dt=recommend_anchor_kst,
+                    ),
+                )
                 # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
                 theme_name = stock.get("theme", "")
                 news_by_stock = await loop.run_in_executor(
@@ -648,6 +776,17 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     )
                     return False
 
+                # 승인 직전 가격을 잠근다: DM 표기값과 DB entry_price를 동일하게 고정.
+                locked_price = int(stock.get("current_price") or 0)
+                if locked_price <= 0:
+                    await dispatch(
+                        f"⚠️ <b>{label_prefix} {tagged_stock_name}</b> — 실시간 가격 잠금에 실패했습니다. "
+                        "(current_price 없음) 추천을 건너뜁니다."
+                    )
+                    return False
+                stock["entry_price_locked"] = locked_price
+                stock["current_price"] = locked_price
+
                 # 승인 → 백테스트 기록 + 리포트 전송 (DB 실패 시 승인 취소 — JSON만 있고 DB 비는 현상 방지)
                 rec_ok = await _run_sync(record_recommendation, stock)
                 if not rec_ok:
@@ -663,7 +802,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
                 compact = _compact_report(report)
-                full = f"<b>{label_prefix}</b> {warning_tag}{compact}"
+                price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
+                full = f"<b>{label_prefix}</b> {warning_tag}{price_lock_line}{compact}"
                 for chunk in _split_message(full):
                     await dispatch(chunk)
                 return True
@@ -977,7 +1117,18 @@ def _get_today_str() -> str:
 # 실시간 알림 (ETF 괴리율 / 공포지수 / 쇼트스퀴즈)
 # ─────────────────────────────────────────
 
+# ETF: 여전히 잦은 편 → 상위 1개만, 약한 괴리(info)는 알림 생략, 쿨다운 연장
+_REALTIME_ETF_TOP_N = 1
+_REALTIME_ETF_COOLDOWN_MULT = 6.0
+_REALTIME_ETF_MIN_GAP_PCT_ABS = 3.0
+_REALTIME_ETF_MAX_ALERTS_PER_DAY = 2
+# 공포: 대차 상위만 보면 Z가 잘 안 터짐 → 후보를 넓히고, Z 임계는 약간 낮춤.
+_REALTIME_FEAR_LOAN_N = 50
+_REALTIME_FEAR_Z_MIN = 2.5
+_REALTIME_FEAR_MAX_PER_TICK = 5
+
 _alert_last_sent: dict[str, datetime] = {}
+_alert_daily_count: dict[str, dict[str, int]] = {}
 
 # 신호 중요도별 쿨다운(분)
 _COOLDOWN_BY_IMPORTANCE = {
@@ -1019,12 +1170,41 @@ def _should_alert(key: str, now: datetime, cooldown_minutes: int) -> bool:
     return (now - last) > timedelta(minutes=cooldown_minutes)
 
 
+def _today_key(now: datetime) -> str:
+    return now.strftime("%Y-%m-%d")
+
+
+def _daily_count(bucket: str, now: datetime) -> int:
+    return int(_alert_daily_count.get(bucket, {}).get(_today_key(now), 0))
+
+
+def _inc_daily_count(bucket: str, now: datetime) -> None:
+    day = _today_key(now)
+    box = _alert_daily_count.setdefault(bucket, {})
+    box[day] = int(box.get(day, 0)) + 1
+
+
+def _is_adaptive_weight_meaningful(w: dict, w7: dict) -> bool:
+    """학습 신호가 없으면(전부 1.0) 가중치 메시지를 생략한다."""
+    keys = ("news", "flow", "quant", "theme")
+    if int(w.get("sample", 0) or 0) < 4:
+        return False
+    for k in keys:
+        now_v = float(w.get(k, 1.0) or 1.0)
+        prev_v = float(w7.get(k, 1.0) or 1.0)
+        if abs(now_v - 1.0) >= 0.005:
+            return True
+        if abs(now_v - prev_v) >= 0.005:
+            return True
+    return False
+
+
 async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
     """
     2분마다 실행 — 장중(08:00~20:00) 평일에만 동작.
-    1) ETF NAV 괴리율 >= 0.3%
-    2) 공포지수 >= 75 (공매도 세력 급증)
-    3) 쇼트 스퀴즈 후보 등장
+    1) ETF NAV: 괴리 강도 normal/strong만, 2분 주기당 최대 1종·쿨다운 연장
+    2) 공포지수: 대차 상위 N종 Z-Score (기본 2.5 이상)
+    3) 쇼트 스퀴즈: short_squeeze 3조건(대차+등락+거래량) — 상세는 해당 모듈
     """
     logger.info("[로컬] job_realtime_alerts 시작")
     now = datetime.now(tz=_KST)
@@ -1035,16 +1215,26 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
     if not (time(8, 0) <= now.time() <= time(20, 0)):
         return
 
-    # 1. ETF NAV 괴리율 (국내 1.0% / 테마·해외 2.0%)
+    # 1. ETF NAV 괴리율 (스캔은 etf_nav — 텔레그램은 normal/strong만, 2분×N번 중 1건만)
     try:
         from stock.etf_nav import scan_etf_arbitrage
         etfs = await _run_sync(scan_etf_arbitrage)
-        for etf in etfs[:5]:
+        for etf in etfs[:_REALTIME_ETF_TOP_N]:
             key = f"etf:{etf['code']}"
             gap_abs = abs(float(etf.get("gap_pct", 0) or 0))
             threshold = float(etf.get("threshold", 1.0) or 1.0)
             level = _get_importance_by_etf_gap(gap_abs, threshold)
-            cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+            # 알림 과다 방지: ETF는 strongest 신호만 보낸다.
+            if level != "strong":
+                continue
+            if gap_abs < _REALTIME_ETF_MIN_GAP_PCT_ABS:
+                continue
+            if _daily_count("etf", now) >= _REALTIME_ETF_MAX_ALERTS_PER_DAY:
+                break
+            cooldown = max(
+                180,
+                int(_COOLDOWN_BY_IMPORTANCE[level] * _REALTIME_ETF_COOLDOWN_MULT + 0.5),
+            )
             if _should_alert(key, now, cooldown):
                 await _run_sync(send_message,
                     f"[알림] ETF NAV 괴리율 ({etf['threshold']:.1f}% 기준, {level}, {cooldown}분 쿨다운)\n"
@@ -1052,45 +1242,54 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                     f"현재가: {etf['price']:,}원 | NAV: {etf['nav']:,}원 | 괴리율: {etf['gap_pct']:+.2f}%"
                 )
                 _alert_last_sent[key] = now
+                _inc_daily_count("etf", now)
     except Exception as e:
         logger.warning("ETF 알림 오류: %s", e)
 
-    # 2. 공포지수 급등 (Z-Score >= 3.0)
+    # 2. 공포지수 (변동성 Z-Score, 대차 상위 종목을 넓게 스캔)
     try:
         from stock.short_squeeze import get_securities_loan_by_stock, analyze_fear_index
         loans = await _run_sync(get_securities_loan_by_stock)
         alerted = 0
-        for s in loans[:20]:
+        for s in loans[:_REALTIME_FEAR_LOAN_N]:
             analysis = await _run_sync(analyze_fear_index, s["code"])
-            if analysis.get("z_score", 0) >= 3.0:
-                key = f"fear:{s['code']}"
-                z = float(analysis.get("z_score", 0) or 0)
-                level = _get_importance_by_fear_z(z)
-                cooldown = _COOLDOWN_BY_IMPORTANCE[level]
-                if _should_alert(key, now, cooldown):
-                    await _run_sync(send_message,
-                        f"[알림] 공포지수 폭발 (Z-Score, {level}, {cooldown}분 쿨다운)\n"
-                        f"{_market_tag(s.get('name',''), s.get('code',''), s)} {s['name']}({s['code']}) | Z-Score: {analysis['z_score']}\n"
-                        f"ATR(20): {analysis['atr_20']:,}원 | 당일TR: {analysis['today_tr']:,}원\n"
-                        f"신호: {analysis['signal']}"
-                    )
-                    _alert_last_sent[key] = now
-                    alerted += 1
-                    if alerted >= 3:
-                        break
+            if analysis.get("z_score", 0) < _REALTIME_FEAR_Z_MIN:
+                continue
+            key = f"fear:{s['code']}"
+            z = float(analysis.get("z_score", 0) or 0)
+            level = _get_importance_by_fear_z(z)
+            cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+            if _should_alert(key, now, cooldown):
+                label = "폭발" if z >= 3.0 else "주의"
+                await _run_sync(send_message,
+                    f"[알림] 공포/변동성 {label} (Z-Score, {level}, {cooldown}분 쿨다운)\n"
+                    f"{_market_tag(s.get('name',''), s.get('code',''), s)} {s['name']}({s['code']}) | Z-Score: {analysis['z_score']}\n"
+                    f"ATR(20): {analysis['atr_20']:,}원 | 당일TR: {analysis['today_tr']:,}원\n"
+                    f"신호: {analysis['signal']}"
+                )
+                _alert_last_sent[key] = now
+                alerted += 1
+                if alerted >= _REALTIME_FEAR_MAX_PER_TICK:
+                    break
     except Exception as e:
         logger.warning("공포지수 알림 오류: %s", e)
 
     # 3. 쇼트 스퀴즈 후보 (3조건 교집합)
     try:
         from stock.short_squeeze import get_short_squeeze_candidates
-        candidates = await _run_sync(get_short_squeeze_candidates, top_n=5)
+        candidates = await _run_sync(partial(get_short_squeeze_candidates, top_n=3))
         for c in candidates:
+            if _daily_count("sq", now) >= 2:
+                break
             key = f"sq:{c['code']}"
             change_pct = float(c.get("change_pct", 0) or 0)
             volume_ratio = float(c.get("volume_ratio", 0) or 0)
             level = _get_importance_by_squeeze(change_pct, volume_ratio)
-            cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+            if level != "strong":
+                continue
+            if change_pct < 8.0 or volume_ratio < 4.0:
+                continue
+            cooldown = max(180, _COOLDOWN_BY_IMPORTANCE[level] * 4)
             if _should_alert(key, now, cooldown):
                 await _run_sync(send_message,
                     f"[알림] 쇼트 스퀴즈 후보 (3조건, {level}, {cooldown}분 쿨다운)\n"
@@ -1098,6 +1297,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                     f"대차잔고: {c['balance_qty']:,}주 | 공매도: {c.get('shorts_qty', 0):,}주"
                 )
                 _alert_last_sent[key] = now
+                _inc_daily_count("sq", now)
     except Exception as e:
         logger.warning("숏스퀴즈 알림 오류: %s", e)
 

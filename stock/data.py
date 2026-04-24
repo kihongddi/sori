@@ -10,6 +10,7 @@ import requests
 import pandas as pd
 from datetime import date, datetime, timedelta
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 import time
 
 logger = logging.getLogger("sori.stock.data")
@@ -345,6 +346,9 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     """최근 N일 외국인/기관/개인 순매수 수량 (정수 반환).
     반환: {"foreign": int, "inst": int, "indiv": int} 또는 빈 dict
     """
+    code = _norm_stk_cd(code)
+    if not code:
+        return {}
     ck = (code, days)
     now = time.time()
     cached = _investor_cache.get(ck)
@@ -439,20 +443,129 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
 # 실시간 현재가
 # ─────────────────────────────────────────
 
+
+def _extract_ymd_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
+    s = str(time_str or "").strip()
+    if len(s) >= 12 and s.isdigit():
+        try:
+            return s[:8], int(s[8:10]) * 100 + int(s[10:12])
+        except Exception:
+            return None, None
+    if len(s) >= 4 and s.isdigit():
+        try:
+            return None, int(s[:2]) * 100 + int(s[2:4])
+        except Exception:
+            return None, None
+    return None, None
+
+
+def get_price_at_kst_hhmm(code: str, target_dt: datetime) -> int | None:
+    """지정 KST 시각의 직전 1분봉 종가(예: 15:00) 조회."""
+    code6 = _norm_stk_cd(code)
+    if not code6 or not _KIWOOM:
+        return None
+    try:
+        base_dt = target_dt.strftime("%Y%m%d")
+        target_hhmm = target_dt.hour * 100 + target_dt.minute
+        rows = kw.get_minute_chart(code6, min_unit="1", base_dt=base_dt)
+        best_hhmm = -1
+        best_price = None
+        for item in rows or []:
+            ymd, hhmm = _extract_ymd_hhmm(item.get("time"))
+            if hhmm is None:
+                continue
+            if ymd and ymd != base_dt:
+                continue
+            if hhmm > target_hhmm:
+                continue
+            close = int(item.get("close") or 0)
+            if close <= 0:
+                continue
+            if hhmm >= best_hhmm:
+                best_hhmm = hhmm
+                best_price = close
+        return best_price
+    except Exception as e:
+        logger.warning("HHMM 가격 조회 실패 (%s): %s", code6, e)
+        return None
+
+
+def refresh_stock_price_snapshot_for_dispatch(stock: dict, lock_dt: datetime | None = None) -> None:
+    """
+    추천 직전 현재가 스냅샷 갱신.
+    - lock_dt가 있으면 해당 시각(요구: 15:00) 분봉 가격을 우선 잠근다.
+    - 실패 시 기존 실시간 현재가로 폴백.
+    """
+    code = str(stock.get("stock_code") or "").strip()
+    if not code:
+        return
+
+    if lock_dt is not None:
+        p_lock = get_price_at_kst_hhmm(code, lock_dt)
+        if p_lock and p_lock > 0:
+            stock["current_price"] = int(p_lock)
+            stock["price_source"] = f"minute_{lock_dt.strftime('%H:%M')}"
+            stock["snapshot_ts"] = lock_dt.strftime("%Y-%m-%d %H:%M:%S")
+            return
+
+    try:
+        rt = get_realtime_price(code)
+    except Exception:
+        return
+    p = rt.get("price")
+    if p is not None:
+        try:
+            pi = int(p)
+            if pi > 0:
+                stock["current_price"] = pi
+                stock["price_source"] = "realtime_dispatch"
+        except (TypeError, ValueError):
+            pass
+    cp = rt.get("change_pct")
+    if cp is not None:
+        try:
+            stock["stock_diff"] = float(cp)
+        except (TypeError, ValueError):
+            pass
+    vol = rt.get("volume")
+    if vol is not None:
+        try:
+            vi = int(vol)
+            if vi > 0:
+                stock["volume"] = vi
+                stock["volume_source"] = "realtime_dispatch"
+        except (TypeError, ValueError):
+            pass
+    st = rt.get("strength")
+    if st is not None and isinstance(st, (int, float)) and float(st) > 0:
+        stock["execution_strength"] = round(float(st), 1)
+        stock["execution_strength_source"] = "trade_strength"
+    stock["snapshot_ts"] = datetime.now(ZoneInfo("Asia/Seoul")).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
 def get_realtime_price(code: str) -> dict:
-    """실시간 현재가 조회."""
-    # 키움 API 우선
+    """실시간 현재가 조회. 키움 통합코드(예: 042660_AL)는 KRX 6자리로 정규화한다."""
+    code6 = _norm_stk_cd(code)
+    if not code6:
+        return {}
+    raw = (str(code) or "").strip()
+    if raw and raw != code6:
+        logger.debug("get_realtime_price: %s → %s (KRX 6자리)", code, code6)
+
+    # 키움 API 우선 (본장 6자리 — 네이버/사용자 HTS 가격과 일치)
     if _KIWOOM:
         try:
-            result = kw.get_current_price(code)
+            result = kw.get_current_price(code6)
             if result.get("price"):
                 return result
         except Exception as e:
-            logger.warning("키움 현재가 실패 (%s): %s — fallback", code, e)
+            logger.warning("키움 현재가 실패 (%s): %s — fallback", code6, e)
 
     # 네이버 fallback
     try:
-        url = f"https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
+        url = f"https://polling.finance.naver.com/api/realtime/domestic/stock/{code6}"
         headers = {"User-Agent": "Mozilla/5.0"}
         res = requests.get(url, headers=headers, timeout=5)
         data = res.json().get("datas", [{}])[0]
@@ -474,11 +587,11 @@ def get_realtime_price(code: str) -> dict:
             "signal": "상승" if change_rt_f and change_rt_f > 0 else "하락" if change_rt_f and change_rt_f < 0 else "보합",
         }
     except Exception as e:
-        logger.warning("네이버 실시간 현재가 실패 (%s): %s", code, e)
+        logger.warning("네이버 실시간 현재가 실패 (%s): %s", code6, e)
 
     # ── 장마감 종가 fallback ─────────────────
     try:
-        df = get_ohlcv(code, days=1)
+        df = get_ohlcv(code6, days=1)
         if not df.empty:
             close = int(df["Close"].iloc[-1])
             return {
@@ -488,13 +601,17 @@ def get_realtime_price(code: str) -> dict:
                 "signal": "보합",
             }
     except Exception as e2:
-        logger.warning("OHLCV 종가 fallback 실패 (%s): %s", code, e2)
+        logger.warning("OHLCV 종가 fallback 실패 (%s): %s", code6, e2)
 
     # 최종 실패 알림
     try:
         import traceback
         from telegram_bot.sender import send_error_alert
-        send_error_alert(f"data.get_realtime_price 최종 실패 ({code})", e, traceback.format_exc())
+        send_error_alert(
+            f"data.get_realtime_price 최종 실패 ({code6})",
+            e,
+            traceback.format_exc(),
+        )
     except Exception:
         pass
     return {}
