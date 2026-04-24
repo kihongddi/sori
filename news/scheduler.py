@@ -1156,11 +1156,52 @@ async def job_holiday_notice(context: ContextTypes.DEFAULT_TYPE):
         logger.error("휴장 안내 오류: %s", e, exc_info=True)
 
 
+async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
+    """
+    절전/슬립 등으로 `run_daily` 틱이 사라질 때 12:00 정오 피드백 등이 통째로 빠질 수 있다.
+    `main.py` 부팅 시 `boot_catchup`은 재시작할 때만 돌기 때문에, **이미 봇이 켜진 채**로 낮잠만 잔 경우
+    복구되지 않는다. `boot_catchup`과 동일한 `_should_run` 판정으로 주기적으로 누락을 메운다.
+    (async job을 `await`하므로 `asyncio.run` 중첩이 없다.)
+    """
+    try:
+        from boot_catchup import _load_state, _should_run, _JOBS, _is_market_day
+    except Exception as e:
+        logger.error("missed catch-up import 실패: %s", e)
+        return
+    if not _is_market_day():
+        return
+    state = _load_state()
+    for job_name, scheduled, desc in _JOBS:
+        if not _should_run(job_name, scheduled, state):
+            continue
+        func = globals().get(job_name)
+        if not callable(func):
+            logger.error("missed catch-up: unknown job %s", job_name)
+            continue
+        logger.info(
+            "[로컬] missed schedule catch-up: %s (%s, %s)",
+            job_name,
+            desc,
+            scheduled.strftime("%H:%M"),
+        )
+        try:
+            await func(context)
+        except Exception as e:
+            logger.error("missed catch-up 실패 %s: %s", job_name, e, exc_info=True)
+        state = _load_state()
+
+
 def setup_jobs(application):
     job_queue = application.job_queue
 
     # v2.0: 단일 로컬 인스턴스 — 전체 기능 등록
     job_queue.run_repeating(job_realtime_alerts, interval=_REALTIME_INTERVAL_SECONDS, first=10, name="실시간알림")
+    job_queue.run_repeating(
+        job_missed_schedule_catchup,
+        interval=600,
+        first=120,
+        name="놓친스케줄복구",
+    )
     job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
@@ -1180,5 +1221,6 @@ def setup_jobs(application):
     logger.info(" - 19:30 야간 시그널 탐지 (뉴스/지표/수급 종합 점수)")
     logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
     logger.info(" - 08:00~20:00 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 2분간격)")
+    logger.info(" - 10분마다 누락 스케줄 점검(절전/슬립 복구, boot_catchup와 동일 판정)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")
     logger.info(" - 매일 20:00 휴장일 안내")
