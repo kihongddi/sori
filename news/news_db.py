@@ -16,6 +16,39 @@ from sqlalchemy.orm import declarative_base, Session
 logger = logging.getLogger("sori.news.news_db")
 
 Base = declarative_base()
+_KST = timezone(timedelta(hours=9))
+
+
+def _utc_naive_now() -> datetime:
+    """UTC aware now를 DB 비교용 naive UTC로 변환."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _to_utc_naive(dt: datetime) -> datetime:
+    """
+    datetime을 DB 기준(naive UTC)으로 통일한다.
+    - aware: UTC 변환 후 tz 제거
+    - naive: KST로 간주해 UTC naive로 변환
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_KST)
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _kst_day_start_utc_naive() -> datetime:
+    """KST 오늘 00:00 경계를 UTC naive로 반환."""
+    now_kst = datetime.now(timezone.utc).astimezone(_KST)
+    start_kst = now_kst.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_kst.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _kst_since_utc_naive(days_back: int, since_hour: int) -> datetime:
+    """KST 기준 N일 전 since_hour 경계를 UTC naive로 반환."""
+    now_kst = datetime.now(timezone.utc).astimezone(_KST)
+    base_kst = (now_kst - timedelta(days=days_back)).replace(
+        hour=since_hour, minute=0, second=0, microsecond=0
+    )
+    return base_kst.astimezone(timezone.utc).replace(tzinfo=None)
 
 # ─────────────────────────────────────────
 # 모델
@@ -83,7 +116,7 @@ def save_news(title: str, body: str = "", source: str = "", url: str = "", keywo
     _init_db()
     engine = _get_engine()
     kw_str = json.dumps(keywords or [], ensure_ascii=False)
-    now = datetime.utcnow()
+    now = _utc_naive_now()
 
     with Session(engine) as session:
         try:
@@ -127,7 +160,7 @@ def save_news_batch(items: list[dict]) -> int:
 
     _init_db()
     engine = _get_engine()
-    now = datetime.utcnow()
+    now = _utc_naive_now()
 
     with Session(engine) as session:
         try:
@@ -185,9 +218,7 @@ def search_news(query: str, limit: int = 5, until_dt: datetime | None = None) ->
 
     cutoff = None
     if until_dt is not None:
-        # DB에는 UTC naive로 저장됨(datetime.utcnow).
-        # aware datetime이면 UTC로 변환 후 naive로 맞춘다.
-        cutoff = until_dt.astimezone(timezone.utc).replace(tzinfo=None) if until_dt.tzinfo else until_dt
+        cutoff = _to_utc_naive(until_dt)
 
     with Session(engine) as session:
         try:
@@ -274,15 +305,15 @@ def get_today_news(limit: int = 100) -> list[dict]:
     """오늘 수집된 뉴스."""
     _init_db()
     engine = _get_engine()
-    today = datetime.now().strftime("%Y-%m-%d")
+    since = _kst_day_start_utc_naive()
     with Session(engine) as session:
         rows = session.execute(
             text("""
                 SELECT title, body, source, keywords, collected_at
-                FROM news WHERE collected_at >= :today
+                FROM news WHERE collected_at >= :since
                 ORDER BY collected_at DESC LIMIT :limit
             """),
-            {"today": today, "limit": limit},
+            {"since": since, "limit": limit},
         ).fetchall()
         return [{"title": r[0], "body": r[1], "source": r[2], "keywords": r[3], "at": str(r[4])} for r in rows]
 
@@ -291,8 +322,7 @@ def get_news_since(days_back: int = 1, limit: int = 200, since_hour: int = 0) ->
     """N일 전부터 현재까지 수집된 뉴스."""
     _init_db()
     engine = _get_engine()
-    base = datetime.now() - timedelta(days=days_back)
-    since = base.replace(hour=since_hour, minute=0, second=0, microsecond=0)
+    since = _kst_since_utc_naive(days_back, since_hour)
     with Session(engine) as session:
         rows = session.execute(
             text("""

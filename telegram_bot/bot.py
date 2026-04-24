@@ -7,6 +7,8 @@ import html
 import re
 import os
 import sys
+import subprocess
+from pathlib import Path
 from datetime import datetime, timezone
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
@@ -16,6 +18,7 @@ from telegram_bot.sender import send_message
 # 한국 종목코드 패턴 (6자리 숫자)
 _STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _escape_telegram_html(text: str) -> str:
@@ -57,6 +60,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/ping — 봇 상태 확인\n"
         "/restart — 봇 재시작(관리자)\n"
         "/test — 텔레그램/AI 연결 테스트\n"
+        "/runtestsquick — 빠른 테스트\n"
+        "/runtestsfull — 전체 테스트\n"
         "/report — 백테스트 성적표(최근 7일)\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
         "/token — AI 토큰 사용량\n"
@@ -128,6 +133,87 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("♻️ 소리 봇 재시작 중... (약 3~10초)")
     await asyncio.sleep(1)
     os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+async def _run_tests_with_mode(update: Update, mode: str):
+    """mode: quick | full"""
+    from telegram_bot.sender import split_and_balance_html
+
+    mode = (mode or "full").strip().lower()
+    if mode not in ("quick", "full"):
+        mode = "full"
+
+    msg = await update.message.reply_text(
+        "🧪 테스트 실행 중... (quick 약 10~30초 / full 약 1~3분)"
+    )
+    loop = asyncio.get_event_loop()
+
+    def _run_cmd(cmd: list[str], timeout_sec: int = 240) -> tuple[int, str]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            return proc.returncode, out.strip()
+        except subprocess.TimeoutExpired:
+            return 124, f"timeout after {timeout_sec}s"
+        except Exception as e:
+            return 1, f"{type(e).__name__}: {e}"
+
+    steps = [
+        ("compileall", [sys.executable, "-m", "compileall", "-q", "."]),
+        ("news_smoke", [sys.executable, "-c", "from main import run_news_test; run_news_test()"]),
+    ]
+    if mode == "full":
+        steps.append(("pytest", [sys.executable, "-m", "pytest"]))
+
+    results: list[tuple[str, int, str]] = []
+    for name, cmd in steps:
+        code, output = await loop.run_in_executor(None, lambda c=cmd: _run_cmd(c))
+        results.append((name, code, output))
+
+    ok_all = all(code == 0 for _, code, _ in results)
+    icon = "✅" if ok_all else "❌"
+    summary_lines = [f"{icon} <b>테스트 실행 결과 ({mode})</b>"]
+    for name, code, _ in results:
+        summary_lines.append(f"- {name}: {'OK' if code == 0 else f'FAIL({code})'}")
+    await msg.edit_text("\n".join(summary_lines), parse_mode="HTML")
+
+    detail_lines = [f"🧾 <b>테스트 상세 리포트 ({mode})</b>"]
+    for name, code, output in results:
+        body = output if output else "(no output)"
+        if len(body) > 2500:
+            body = body[:2500] + "\n...(truncated)"
+        detail_lines.append(
+            f"\n<b>[{html.escape(name)}]</b> code={code}\n<pre>{html.escape(body)}</pre>"
+        )
+
+    chunks = split_and_balance_html("\n".join(detail_lines))
+    for chunk in chunks:
+        await update.message.reply_text(chunk, parse_mode="HTML")
+
+
+async def runtests_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /runtests — 운영 스모크 + pytest 실행, 결과 리포트 전송 (관리자 전용)
+    """
+    # 기존 /runtests는 full과 동일 동작 유지
+    await _run_tests_with_mode(update, "full")
+
+
+async def runtests_quick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ /runtestsquick — compileall + news_smoke """
+    await _run_tests_with_mode(update, "quick")
+
+
+async def runtests_full_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ /runtestsfull — compileall + news_smoke + pytest """
+    await _run_tests_with_mode(update, "full")
 
 
 async def _run_analysis(update: Update, query: str):
@@ -465,6 +551,9 @@ def run_bot(token=None):
         app.add_handler(CommandHandler("ping", ping_command))
         app.add_handler(CommandHandler("restart", restart_command))
         app.add_handler(CommandHandler("test", test_command))
+        app.add_handler(CommandHandler("runtests", runtests_command))
+        app.add_handler(CommandHandler("runtestsquick", runtests_quick_command))
+        app.add_handler(CommandHandler("runtestsfull", runtests_full_command))
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("theme", theme_command))
         app.add_handler(CommandHandler("token", token_command))
@@ -487,6 +576,8 @@ def run_bot(token=None):
             await app.bot.set_my_commands([
                 BotCommand("ping", "봇 상태 확인"),
                 BotCommand("test", "텔레그램/AI 연결 테스트"),
+                BotCommand("runtestsquick", "빠른 테스트"),
+                BotCommand("runtestsfull", "전체 테스트"),
                 BotCommand("restart", "봇 재시작(관리자)"),
                 BotCommand("report", "백테스트 성적표(최근 7일)"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),

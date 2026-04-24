@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 from telegram.ext import ContextTypes
 from news.summarizer import summarize_catchup
-from telegram_bot.sender import send_message, send_message_ok, _split_message
+from telegram_bot.sender import send_message, send_message_ok, send_status_alert, _split_message
 from utils.market_calendar import is_market_day
 import pytz
 
@@ -30,6 +30,32 @@ _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 _REALTIME_INTERVAL_SECONDS = 120  # 로컬 운영 기준: 2분 간격
 _DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
+_REALTIME_ALERT_STATE_PATH = Path("data/realtime_alert_state.json")
+_ops_counters: dict[str, dict[str, int]] = {}
+
+
+def _ops_day_key(now: datetime | None = None) -> str:
+    now = now or datetime.now(tz=_KST)
+    today = now.date()
+    for old in list(_ops_counters.keys()):
+        try:
+            old_date = datetime.strptime(str(old), "%Y-%m-%d").date()
+            if (today - old_date).days > 30:
+                del _ops_counters[old]
+        except Exception:
+            del _ops_counters[old]
+    return now.strftime("%Y-%m-%d")
+
+
+def _ops_inc(counter: str, amount: int = 1) -> None:
+    day = _ops_day_key()
+    box = _ops_counters.setdefault(day, {})
+    box[counter] = int(box.get(counter, 0)) + int(amount)
+
+
+def _ops_get(counter: str, day: str | None = None) -> int:
+    day_key = day or _ops_day_key()
+    return int(_ops_counters.get(day_key, {}).get(counter, 0))
 
 
 def _load_daily_recommendations() -> dict:
@@ -500,8 +526,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
 
     try:
+        DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD = 0.40
+        NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD = 0.35
+        NEWS_STALE_ALERT_SEC = 30 * 60
+
         # 1. 테마 목록 + 구성 종목 수집
         from stock.theme_mapper import get_top_theme_stocks, get_rising_themes
+        from news.digest import get_digest_metrics
         themes = await loop.run_in_executor(
             None, lambda: get_rising_themes(min_diff=3.0, limit=5)
         )
@@ -512,6 +543,35 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         if not candidates:
             await _run_sync(send_message, "⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
             return
+
+        try:
+            dm = await loop.run_in_executor(None, get_digest_metrics)
+            schema_mismatch = int(dm.get("schema_mismatch_count", 0) or 0)
+            if schema_mismatch > 0:
+                _ops_inc("digest_schema_mismatch", schema_mismatch)
+                await _run_sync(
+                    send_status_alert,
+                    "digest_schema_mismatch",
+                    (
+                        f"🧩 <b>[digest 스키마 경고]</b>\n"
+                        f"- 불일치 항목: {schema_mismatch}건\n"
+                        f"- digest 종목: {int(dm.get('digest_stock_count', 0) or 0)}건"
+                    ),
+                )
+            issues_ratio = float(dm.get("issues_nonempty_ratio", 0.0) or 0.0)
+            if issues_ratio < DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD:
+                _ops_inc("digest_empty_issues_alert")
+                await _run_sync(
+                    send_status_alert,
+                    "digest_empty_issues_ratio",
+                    (
+                        f"🧪 <b>[digest 품질 저하]</b>\n"
+                        f"- issues 비어있지 않은 비율: {issues_ratio:.1%}\n"
+                        f"- 임계치: {DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD:.0%}"
+                    ),
+                )
+        except Exception as _dm_e:
+            logger.warning("digest 메트릭 가드 실패 (계속 진행): %s", _dm_e)
 
         # 2. 오늘 상승 테마 뉴스 수집 → news_db 저장 (AI 분석 시 search_news()에서 활용)
         try:
@@ -528,6 +588,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             total_theme_news = sum(c for c in counts if isinstance(c, int))
             logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
         except Exception as _te:
+            _ops_inc("theme_news_collect_fail")
             logger.warning("테마 뉴스 수집 실패 (계속 진행): %s", _te)
 
         # 3. 스크리닝 (메인 + 고위험 + 초고위험)
@@ -545,6 +606,29 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         main_stocks = _dedupe_stocks_by_code(main_stocks)
         high_risk = _dedupe_stocks_by_code(high_risk)
         ultra_high_risk = _dedupe_stocks_by_code(ultra_high_risk)
+
+        try:
+            approved = list(main_stocks) + list(high_risk)
+            if approved:
+                nonempty = 0
+                for s in approved:
+                    issues = s.get("news_issues", [])
+                    if isinstance(issues, list) and len(issues) > 0:
+                        nonempty += 1
+                ratio = nonempty / len(approved)
+                if ratio < NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD:
+                    _ops_inc("news_reflection_alert")
+                    await _run_sync(
+                        send_status_alert,
+                        "news_reflection_low",
+                        (
+                            f"🧭 <b>[뉴스 반영률 경고]</b>\n"
+                            f"- 승인 후보 뉴스 반영률: {ratio:.1%} ({nonempty}/{len(approved)})\n"
+                            f"- 임계치: {NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD:.0%}"
+                        ),
+                    )
+        except Exception as _nr_e:
+            logger.warning("뉴스 반영률 가드 실패 (계속 진행): %s", _nr_e)
 
         if not main_stocks and not high_risk and not ultra_high_risk:
             filter_summary = ""
@@ -577,7 +661,24 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.sleep(0.25)
             logger.info("종목별 뉴스 수집 완료: %d건 → news_db", sum(c for c in stock_counts if isinstance(c, int)))
         except Exception as _e:
+            _ops_inc("stock_news_collect_fail")
             logger.warning("종목별 뉴스 수집 실패 (계속 진행): %s", _e)
+
+        try:
+            latest_age = await loop.run_in_executor(None, _get_latest_news_age_sec)
+            if latest_age is not None and latest_age > NEWS_STALE_ALERT_SEC:
+                _ops_inc("news_stale_alert")
+                await _run_sync(
+                    send_status_alert,
+                    "news_stale_guard",
+                    (
+                        f"⏱️ <b>[뉴스 신선도 경고]</b>\n"
+                        f"- 최신 뉴스 경과: {latest_age // 60}분\n"
+                        f"- 임계치: {NEWS_STALE_ALERT_SEC // 60}분"
+                    ),
+                )
+        except Exception as _age_e:
+            logger.warning("뉴스 신선도 가드 실패 (계속 진행): %s", _age_e)
 
         # 4. 오늘 상승 테마 요약 헤더
         theme_summary = "\n".join(
@@ -932,10 +1033,41 @@ def _parse_at_to_kst(at: str) -> datetime | None:
     for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
         try:
             dt = datetime.strptime(str(at), fmt)
-            return _KST.localize(dt)
+            # news_db의 collected_at은 UTC naive 문자열이므로 UTC로 간주 후 KST 변환.
+            dt_utc = pytz.UTC.localize(dt)
+            return dt_utc.astimezone(_KST)
         except Exception:
             continue
     return None
+
+
+def _get_latest_news_age_sec(limit: int = 1) -> int | None:
+    """news_db 최신 뉴스 시각 기준 경과 초(없으면 None)."""
+    from news.news_db import get_recent_news
+
+    rows = get_recent_news(limit=max(1, limit))
+    if not rows:
+        return None
+    at = str(rows[0].get("at", ""))
+    dt = _parse_at_to_kst(at)
+    if not dt:
+        return None
+    now = datetime.now(tz=_KST)
+    age = int((now - dt).total_seconds())
+    return max(0, age)
+
+
+def _build_ops_summary_text() -> str:
+    day = _ops_day_key()
+    return (
+        f"🧪 <b>[운영 가드레일 요약]</b> {day}\n"
+        f"- digest 스키마 불일치: {_ops_get('digest_schema_mismatch')}\n"
+        f"- digest 빈 issues 경고: {_ops_get('digest_empty_issues_alert')}\n"
+        f"- 뉴스 신선도 경고: {_ops_get('news_stale_alert')}\n"
+        f"- 반영률 경고: {_ops_get('news_reflection_alert')}\n"
+        f"- 테마 뉴스 수집 실패: {_ops_get('theme_news_collect_fail')}\n"
+        f"- 종목 뉴스 수집 실패: {_ops_get('stock_news_collect_fail')}"
+    )
 
 
 def _get_news_after_1530(name: str, theme: str = "", limit: int = 300) -> list[dict]:
@@ -1006,30 +1138,48 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
             return
 
         weight_adj = await loop.run_in_executor(None, get_adaptive_weight_adjustments)
+        cutoff = 70.0
         scored = []
         for s in universe:
             news_items = await loop.run_in_executor(None, lambda n=s.get("name", ""), t=s.get("theme", ""): _get_news_after_1530(n, t))
             score = _score_unusual_stock(s, news_items, weight_adj)
-            if score["total"] >= 70.0:
-                scored.append((s, score))
+            scored.append((s, score))
         scored.sort(key=lambda x: x[1]["total"], reverse=True)
-        top = scored[:3]
-        if not top:
-            await _run_sync(send_message, "🌙 <b>[19:30 야간 시그널]</b> 기준(70점) 이상 종목 없음")
-            return
+        top = [item for item in scored if item[1]["total"] >= cutoff][:3]
+        report_top = scored[:5]
 
         lines = [
             "🌙 <b>[19:30 야간 시그널]</b>",
-            "아래 종목은 내일 시초 갭상 가능성 후보입니다. (참고용)",
-            f"점수표: 뉴스25·수급30·퀀트20·테마15·리스크(-15) / 적응샘플 {weight_adj.get('sample',0)}건",
+            f"선정 기준: 총점 {cutoff:.0f}점 이상 (총점=뉴스+수급+퀀트+테마+리스크)",
+            f"점수 기준: 뉴스25·수급30·퀀트20·테마15·리스크(-15) / 적응샘플 {weight_adj.get('sample',0)}건",
             "",
         ]
-        for i, (s, sc) in enumerate(top, 1):
+        if top:
+            lines.append("✅ 기준 통과 종목 (내일 시초 갭상 가능성 후보, 참고용)")
+            lines.append("")
+            for i, (s, sc) in enumerate(top, 1):
+                tag = _market_tag(s.get("name", ""), s.get("stock_code", ""), s)
+                lines.append(
+                    f"{i}) <b>{tag} {s.get('name','?')}({s.get('stock_code','')})</b> — {sc['total']}점\n"
+                    f"   뉴스 {sc['news']} / 수급 {sc['flow']} / 퀀트 {sc['quant']} / 테마 {sc['theme']} / 리스크 {sc['risk']}\n"
+                    f"   거래량 {s.get('volume_ratio20',0)}배 | RSI {s.get('rsi',0)} | 테마 {s.get('theme','')}({s.get('theme_diff',0):+.1f}%) | 뉴스 {sc.get('news_count',0)}건"
+                )
+        else:
+            lines.append("⚠️ 기준 통과 종목 없음")
+            lines.append("아래는 상위 후보 분석 리포트입니다. (부족 점수 함께 표시)")
+            lines.append("")
+
+        lines.append("")
+        lines.append("📊 상위 후보 분석 리포트 (Top 5)")
+        lines.append("")
+        for i, (s, sc) in enumerate(report_top, 1):
+            gap = round(cutoff - float(sc["total"]), 1)
+            gap_text = "통과" if gap <= 0 else f"{gap}점 부족"
             tag = _market_tag(s.get("name", ""), s.get("stock_code", ""), s)
             lines.append(
-                f"{i}) <b>{tag} {s.get('name','?')}({s.get('stock_code','')})</b> — {sc['total']}점\n"
+                f"{i}) <b>{tag} {s.get('name','?')}({s.get('stock_code','')})</b> — {sc['total']}점 ({gap_text})\n"
                 f"   뉴스 {sc['news']} / 수급 {sc['flow']} / 퀀트 {sc['quant']} / 테마 {sc['theme']} / 리스크 {sc['risk']}\n"
-                f"   거래량 {s.get('volume_ratio20',0)}배 | RSI {s.get('rsi',0)} | 테마 {s.get('theme','')}({s.get('theme_diff',0):+.1f}%)"
+                f"   거래량 {s.get('volume_ratio20',0)}배 | RSI {s.get('rsi',0)} | 테마 {s.get('theme','')}({s.get('theme_diff',0):+.1f}%) | 뉴스 {sc.get('news_count',0)}건"
             )
         await _run_sync(send_message, "\n".join(lines))
     except Exception as e:
@@ -1105,6 +1255,10 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
         f"요약: 이슈 감지 {issue_cnt}종목 / 언급 증가(중립) {neutral_cnt}종목 / 무이슈 {len(items)-issue_cnt-neutral_cnt}종목"
     )
     await _run_sync(send_message, "\n".join(lines))
+    try:
+        await _run_sync(send_message, _build_ops_summary_text())
+    except Exception as _ops_e:
+        logger.warning("운영 가드레일 요약 전송 실패: %s", _ops_e)
     _record_job_run("job_close_issue_check")
 
 
@@ -1129,6 +1283,55 @@ _REALTIME_FEAR_MAX_PER_TICK = 5
 
 _alert_last_sent: dict[str, datetime] = {}
 _alert_daily_count: dict[str, dict[str, int]] = {}
+_alert_state_loaded = False
+
+
+def _load_realtime_alert_state() -> None:
+    global _alert_state_loaded, _alert_last_sent, _alert_daily_count
+    if _alert_state_loaded:
+        return
+    _alert_state_loaded = True
+    if not _REALTIME_ALERT_STATE_PATH.exists():
+        return
+    try:
+        data = json.loads(_REALTIME_ALERT_STATE_PATH.read_text(encoding="utf-8"))
+        raw_last = data.get("last_sent", {}) if isinstance(data, dict) else {}
+        raw_daily = data.get("daily_count", {}) if isinstance(data, dict) else {}
+        if isinstance(raw_daily, dict):
+            for bucket, by_day in raw_daily.items():
+                if isinstance(by_day, dict):
+                    _alert_daily_count[str(bucket)] = {
+                        str(day): int(cnt) for day, cnt in by_day.items()
+                    }
+        if isinstance(raw_last, dict):
+            for key, ts in raw_last.items():
+                try:
+                    dt = datetime.fromisoformat(str(ts))
+                    if dt.tzinfo is None:
+                        dt = _KST.localize(dt)
+                    else:
+                        dt = dt.astimezone(_KST)
+                    _alert_last_sent[str(key)] = dt
+                except Exception:
+                    continue
+    except Exception as e:
+        logger.warning("realtime alert state 로드 실패: %s", e)
+
+
+def _save_realtime_alert_state() -> None:
+    try:
+        _REALTIME_ALERT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "updated_at": datetime.now(tz=_KST).isoformat(),
+            "last_sent": {k: v.isoformat() for k, v in _alert_last_sent.items()},
+            "daily_count": _alert_daily_count,
+        }
+        _REALTIME_ALERT_STATE_PATH.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning("realtime alert state 저장 실패: %s", e)
 
 # 신호 중요도별 쿨다운(분)
 _COOLDOWN_BY_IMPORTANCE = {
@@ -1164,6 +1367,7 @@ def _get_importance_by_squeeze(change_pct: float, volume_ratio: float) -> str:
 
 def _should_alert(key: str, now: datetime, cooldown_minutes: int) -> bool:
     """동일 알림은 쿨다운 시간 동안 중복 전송 방지."""
+    _load_realtime_alert_state()
     last = _alert_last_sent.get(key)
     if not last:
         return True
@@ -1175,13 +1379,16 @@ def _today_key(now: datetime) -> str:
 
 
 def _daily_count(bucket: str, now: datetime) -> int:
+    _load_realtime_alert_state()
     return int(_alert_daily_count.get(bucket, {}).get(_today_key(now), 0))
 
 
 def _inc_daily_count(bucket: str, now: datetime) -> None:
+    _load_realtime_alert_state()
     day = _today_key(now)
     box = _alert_daily_count.setdefault(bucket, {})
     box[day] = int(box.get(day, 0)) + 1
+    _save_realtime_alert_state()
 
 
 def _is_adaptive_weight_meaningful(w: dict, w7: dict) -> bool:
@@ -1243,6 +1450,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                 )
                 _alert_last_sent[key] = now
                 _inc_daily_count("etf", now)
+                _save_realtime_alert_state()
     except Exception as e:
         logger.warning("ETF 알림 오류: %s", e)
 
@@ -1268,6 +1476,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                     f"신호: {analysis['signal']}"
                 )
                 _alert_last_sent[key] = now
+                _save_realtime_alert_state()
                 alerted += 1
                 if alerted >= _REALTIME_FEAR_MAX_PER_TICK:
                     break
@@ -1298,6 +1507,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                 )
                 _alert_last_sent[key] = now
                 _inc_daily_count("sq", now)
+                _save_realtime_alert_state()
     except Exception as e:
         logger.warning("숏스퀴즈 알림 오류: %s", e)
 
@@ -1393,6 +1603,22 @@ async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
 
 def setup_jobs(application):
     job_queue = application.job_queue
+    job_names = [
+        "실시간알림",
+        "놓친스케줄복구",
+        "아침뉴스요약",
+        "정오피드백",
+        "뉴스다이제스트",
+        "오버나이트추천",
+        "야간시그널탐지",
+        "장마감재점검",
+        "공휴일업데이트",
+        "휴장일안내",
+    ]
+    # 재초기화/재연결 시 동일 이름 잡이 누적되지 않도록 선제 제거.
+    for name in job_names:
+        for job in job_queue.get_jobs_by_name(name):
+            job.schedule_removal()
 
     # v2.0: 단일 로컬 인스턴스 — 전체 기능 등록
     job_queue.run_repeating(job_realtime_alerts, interval=_REALTIME_INTERVAL_SECONDS, first=10, name="실시간알림")

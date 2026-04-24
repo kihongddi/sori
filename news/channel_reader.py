@@ -13,13 +13,14 @@ import hashlib
 import json
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from config import TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_SESSION_STRING
 
 logger = logging.getLogger("sori.channel_reader")
+_KST = timezone(timedelta(hours=9))
 
 WATCH_CHANNELS = [
     "@FastStockNews",       # 🔴 최우선 — 국내 주식 속보
@@ -49,7 +50,7 @@ _last_seen_flush_ts = 0.0
 
 # ── 배치 저장 버퍼 ──────────────────────────
 _BUFFER_MAX_SIZE = 50
-_FLUSH_INTERVAL_SEC = 1.0
+_FLUSH_INTERVAL_SEC = 5.0
 
 _news_buffer: list[dict] = []
 _buffer_lock = asyncio.Lock()
@@ -92,7 +93,7 @@ def _save_to_news_db(text: str, topic: str):
 def _check_daily_cap(topic: str) -> bool:
     """해당 토픽이 오늘 상한에 도달했는지 확인. 도달 안 했으면 카운터 +1."""
     global _daily_counts, _daily_cap_date
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).astimezone(_KST).strftime("%Y-%m-%d")
     if today != _daily_cap_date:
         _daily_cap_date = today
         _daily_counts = {}
@@ -202,7 +203,7 @@ async def _periodic_flush():
 
 
 async def start_channel_reader():
-    global _client
+    global _client, _flush_task
 
     _safe_print("📡 텔레그램 채널 리더 시작 중...")
 
@@ -273,6 +274,9 @@ async def start_channel_reader():
     _save_last_seen(datetime.now(timezone.utc))
     _safe_print("✅ 채널 리더 연결 완료!")
 
+    if _flush_task is None or _flush_task.done():
+        _flush_task = asyncio.create_task(_periodic_flush())
+
     @_client.on(events.NewMessage)
     async def on_new_message(event):
         try:
@@ -288,7 +292,17 @@ async def start_channel_reader():
             except Exception:
                 pass
 
-    await _client.run_until_disconnected()
+    try:
+        await _client.run_until_disconnected()
+    finally:
+        if _flush_task and not _flush_task.done():
+            _flush_task.cancel()
+            try:
+                await _flush_task
+            except asyncio.CancelledError:
+                pass
+        _flush_task = None
+        await _flush_buffer()
 
 
 async def _handle_channel_message(event, topic: str):

@@ -498,9 +498,23 @@ def screen_stocks(
         # 뉴스 다이제스트 조회 (이슈/키워드 기반)
         # ════════════════════════════════════
         news_info = lookup_news_digest(name)
-        issues = news_info.get("issues", []) if news_info else []
+        issues = []
+        if news_info:
+            raw_issues = news_info.get("issues", [])
+            if isinstance(raw_issues, list):
+                issues = [str(x).strip() for x in raw_issues if str(x).strip()]
+            elif isinstance(raw_issues, str) and raw_issues.strip():
+                issues = [raw_issues.strip()]
+            # 하위호환: 구형 digest(sentiment/reason)만 있는 경우 최소 이슈를 보강한다.
+            if not issues:
+                reason = str(news_info.get("reason") or "").strip()
+                sentiment = str(news_info.get("sentiment") or "").strip()
+                if reason:
+                    issues = [reason]
+                elif sentiment:
+                    issues = [f"감성:{sentiment}"]
         e["news_issues"] = issues
-        e["news_summary"] = news_info.get("summary", "") if news_info else ""
+        e["news_summary"] = str(news_info.get("summary", "")) if news_info else ""
 
         # 뉴스 기반 리스크 체크
         RISK_KEYWORDS = {
