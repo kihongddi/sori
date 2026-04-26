@@ -38,6 +38,7 @@ _token_count = 0
 _token_date = date.today()
 _provider_health: dict[str, dict[str, str | bool | None]] = {}
 _critical_alert_sent = False
+_fallback_alert_sent = False
 _last_success_provider = ""
 _last_success_model = ""
 _ai_cache: dict[str, dict[str, float | str]] = {}
@@ -307,6 +308,17 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
                 _set_last_success("groq", os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"))
                 _cache_set(cache_key, out)
                 logger.info("Groq fallback 성공")
+
+                # 2순위 fallback 성공 시 알람 (OpenRouter 실패 → Groq 사용 중)
+                if alert_on_fail:
+                    try:
+                        global _fallback_alert_sent
+                        if not _fallback_alert_sent:
+                            from telegram_bot.sender import send_message
+                            send_message("⚠️ AI 폭백: OpenRouter 모두 실패 → Groq fallback 응답 수신.")
+                            _fallback_alert_sent = True
+                    except Exception:
+                        pass
                 return out
             raise ValueError("반환값 비어있음")
         except Exception as e:
@@ -321,6 +333,7 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
             logger.warning("Groq fallback 실패: %s", e)
             break
 
+    # 3순위까지 실패
     if alert_on_fail:
         try:
             global _critical_alert_sent

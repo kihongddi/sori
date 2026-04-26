@@ -2,6 +2,51 @@
 
 ---
 
+## 2026-04-26 (2)
+
+### AI fallback 알림 타이밍 조정 + 테스트 로그 스냅샷 반영
+
+**변경 파일**
+- `news/summarizer.py`
+- `stdout.txt`
+- `stderr.txt`
+
+**변경 이유 (왜)**
+- OpenRouter가 모두 실패하고 Groq 2순위로 떨어지는 순간을 운영자가 빨리 알아야 장애 전조를 놓치지 않음.
+- `/runtestsfull` 실행 결과를 로그 파일에 반영해 당시 상태를 재현 가능하게 유지.
+
+**핵심 수정 내용**
+- `news/summarizer.py`
+  - `_fallback_alert_sent` 플래그 추가.
+  - Groq fallback 성공 시(2순위 응답 수신) 텔레그램 경고 1회 전송.
+  - 3순위까지 실패 시 기존 치명 알림 흐름 유지.
+- `stdout.txt` / `stderr.txt`
+  - 최신 테스트 실행 출력 반영.
+
+**리스크/롤백 포인트**
+- fallback 경고 문구가 잦으면 운영 채팅 노이즈가 늘 수 있음(1회 플래그로 완화).
+- 로그 파일 커밋은 diff가 커질 수 있어 저장소 크기 증가 가능.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -c "from news.summarizer import _call_ai; print('import OK')"
+# -> import OK
+```
+
+**Handoff**
+- **Done**
+  - 2순위 fallback 감지 알림 추가.
+  - 테스트 로그 파일 최신화 반영.
+- **Not done**
+  - 실제 OpenRouter 장애 시나리오에서 알림 1회 동작 E2E 미검증.
+- **Next top 3**
+  1. 장애 모의(키 차단/429)로 알림 횟수 검증
+  2. 필요 시 fallback/critical 알림 문구 분리 템플릿 정리
+  3. 로그 파일을 장기적으로 아티팩트 분리할지 정책 결정
+
+---
+
 ## 2026-04-26
 
 ### `.env` 인코딩 꼬임 → 봇/테스트 import 단계 먹통 /restart 무반응

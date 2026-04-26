@@ -58,3 +58,34 @@ Traceback (most recent call last):
   File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\telegram\request\_baserequest.py", line 375, in _request_wrapper
     raise exception
 telegram.error.BadRequest: Can't parse entities: unsupported start tag "" at byte offset 845
+Traceback (most recent call last):
+  File "C:\Users\k1203\OneDrive\Desktop\sori\main.py", line 19, in <module>
+    import config
+  File "C:\Users\k1203\OneDrive\Desktop\sori\config.py", line 10, in <module>
+    load_dotenv()
+    ~~~~~~~~~~~^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\main.py", line 356, in load_dotenv
+    return dotenv.set_as_environment_variables()
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\main.py", line 92, in set_as_environment_variables
+    if not self.dict():
+           ~~~~~~~~~^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\main.py", line 76, in dict
+    self._dict = OrderedDict(resolve_variables(raw_values, override=self.override))
+                             ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\main.py", line 238, in resolve_variables
+    for (name, value) in values:
+                         ^^^^^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\main.py", line 84, in parse
+    for mapping in with_warn_for_invalid_lines(parse_stream(stream)):
+                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\main.py", line 26, in with_warn_for_invalid_lines
+    for mapping in mappings:
+                   ^^^^^^^^
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\parser.py", line 173, in parse_stream
+    reader = Reader(stream)
+  File "C:\Users\k1203\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\dotenv\parser.py", line 64, in __init__
+    self.string = stream.read()
+                  ~~~~~~~~~~~^^
+  File "<frozen codecs>", line 325, in decode
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xa0 in position 3: invalid start byte
