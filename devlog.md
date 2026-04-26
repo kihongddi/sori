@@ -2,6 +2,40 @@
 
 ---
 
+## 2026-04-26
+
+### `.env` 인코딩 꼬임 → 봇/테스트 import 단계 먹통 /restart 무반응
+
+**변경 파일**
+- `config.py`
+
+**변경 이유 (왜)**
+- Kimi/에이전트 작업 이후(또는 복붙) `.env`에 UTF-8이 아닌 바이트가 끼면 `load_dotenv()`가 **첫 import에서** `UnicodeDecodeError`로 죽음 → `main`·`news_smoke` 실패, `/restart`는 “재시작 중”만 보내고 **새 프로세스가 같은 이유로 즉시 종료**해 텔레그램이 조용해짐.
+- `Path(__file__).parent / ".env"`로 경로 고정, `utf-8-sig`로 시도 후 실패 시 `cp949` / UTF-16 / `latin-1` 보조 디코딩 뒤 `load_dotenv(stream=...)`. 파일이 없을 때는 기존처럼 `load_dotenv()`(상위 경로 탐색).
+
+**리스크/롤백 포인트**
+- 보조 경로의 `errors="replace"`는 극한에서 값 일부가 깨질 수 있음(키/값). 인코딩이 확실하면 `.env`를 UTF-8로 다시 저장하는 편이 안전.
+- 이전 동작(작업 폴더의 `.env`만)과 달리 **프로젝트 폰의 `.env`를 우선**함.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -c "import config; import main; print('OK')"
+# -> OK
+```
+
+**Handoff**
+- **Done**
+  - `config` 견고 로드로 import 단계 `UnicodeDecodeError` 회피.
+- **Not done**
+  - 운영 `main.py` 실제 가동(텔레그램) E2E는 PC에서 `py main.py`로 확인.
+- **Next top 3**
+  1. `.env`를 에디터에서 UTF-8로 정리(근본)
+  2. `news_smoke` / `/runtestsfull` 재확인
+  3. Kimi가 건드린 `summarizer` 등 부작용이 있으면 diff 점검
+
+---
+
 ## 2026-04-24
 
 ### 절전/슬립 시 12:00 정오 피드백 누락 — 런타임 스케줄 복구

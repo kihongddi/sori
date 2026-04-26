@@ -2,12 +2,32 @@
 # .env 파일에서 설정값을 불러오는 파일
 # 봇 토큰, 채팅 ID 같은 중요한 값들을 여기서 관리해요
 
+import io
 import os
 import sys
+from pathlib import Path
+
 from dotenv import load_dotenv
 
-# .env 파일을 읽어서 환경변수로 등록
-load_dotenv()
+# .env — UTF-8 꼬임(BOM/복붙/CP949)에도 import 단계에서 죽지 않게 (python-dotenv + 보조 디코딩)
+_env_path = Path(__file__).resolve().parent / ".env"
+if _env_path.is_file():
+    try:
+        load_dotenv(_env_path, encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        _raw = _env_path.read_bytes()
+        _text = None
+        for _enc in ("cp949", "utf-16", "utf-16-le", "utf-16-be", "latin-1"):
+            try:
+                _text = _raw.decode(_enc)
+                break
+            except (UnicodeDecodeError, UnicodeError):
+                continue
+        if _text is None:
+            _text = _raw.decode("utf-8", errors="replace")
+        load_dotenv(stream=io.StringIO(_text))
+else:
+    load_dotenv()
 
 # 텔레그램 봇 토큰 (BotFather에서 받은 것)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -22,26 +42,11 @@ DART_API_KEY = os.getenv("DART_API_KEY")
 TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
-# Gemini API 키 (aistudio.google.com에서 발급)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-# OpenAI API 키 (platform.openai.com)
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-
 # OpenRouter API 키 (openrouter.ai)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 # Groq API 키 (console.groq.com에서 발급) — fallback 전용
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-# DeepSeek API 키 (platform.deepseek.com에서 발급)
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-
-# Anthropic (Claude) API 키 (console.anthropic.com에서 발급)
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
-
-# Cerebras API 키 (cloud.cerebras.ai)
-CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY")
 
 # Telethon StringSession 문자열 (generate_session.py로 생성, 로컬 영구 세션용)
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
