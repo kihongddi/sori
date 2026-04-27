@@ -2,6 +2,75 @@
 
 ---
 
+## 2026-04-27
+
+### 12:00/15:00 품질 이슈 수정 + 월말 자동 리포트 + 백테스트 기준 리셋
+
+**변경 파일**
+- `stock/backtest.py`
+- `stock/screener.py`
+- `news/scheduler.py`
+- `news/theme_news.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 12:00 피드백에서 금요일 추천 평가가 누락되는 문제(주말 날짜 계산 오류)가 있었음.
+- 15:00 추천에서 중복 메시지/뉴스 반영률 0%/digest 경고 과다 노출이 반복되어 운영 신뢰도가 떨어졌음.
+- 승/패/청산 기준이 바뀌었는데 기존 과거 데이터가 섞이면 지표 해석이 왜곡되므로 오늘 기준으로 새 장부 시작이 필요했음.
+- 월말 성과 보고를 수동이 아닌 자동으로 받고 싶다는 운영 요구를 반영해야 했음.
+
+**핵심 수정 내용**
+- `stock/backtest.py`
+  - T+1 평가일을 "달력 +1일"에서 "다음 평일" 기준으로 보정.
+  - `+5% 터치 시 무조건 승` 우선 규칙 반영.
+  - 기간 리포트 공통 함수 추가(`get_report_for_period`) 및 월간 통계/AI 월말 보고 함수 추가.
+  - 12:00 상세/`/report`/월간 분석에 버킷별(`메인/고위험/초고위험`) 승/패/청산 집계 라인 추가.
+- `stock/screener.py`
+  - digest 이슈가 비어 있을 때 news DB 검색으로 이슈 자동 보강(fallback) 추가.
+- `news/scheduler.py`
+  - 15:00 추천 동시 실행 잠금 추가(중복 발송 방지).
+  - 뉴스 수집 -> digest 재빌드 -> 반영률 계산 순서로 재배치.
+  - 경고 임계치 완화 및 소표본 경고 억제.
+  - 초고위험 종목도 다음날 12:00 피드백 대상 저장에 포함.
+  - 매달 말일 20:00 자동 월말 리포트 잡 추가(중복 방지 상태파일 포함).
+- `news/theme_news.py`
+  - "뉴스 검색 0건" 경고 문구를 "외부 보강 0건"으로 명확화(내부 DB 뉴스 존재 가능 안내).
+- 데이터 리셋
+  - `recommendations`/`learning_reports`에서 오늘 이전 데이터 삭제, 오늘 데이터만 유지.
+
+**리스크/롤백 포인트**
+- 월말 리포트 AI 메시지는 길이가 길어질 수 있어 텔레그램 분할 전송 의존성이 커짐.
+- 키움/외부 뉴스 소스 지연 시 일부 지표가 빈 값으로 나올 수 있음(기존 fallback 경로로 완화).
+- 기준 리셋으로 과거 누적 성과 비교는 당분간 불가(오늘 이후 데이터부터 신규 기준 누적).
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile stock/backtest.py stock/screener.py news/scheduler.py news/theme_news.py
+# -> 성공
+
+py -c "import asyncio; from news.scheduler import send_month_end_report_now; print(asyncio.run(send_month_end_report_now(force=True)))"
+# -> True (말일 가정 테스트 전송 성공)
+
+py -c "import sqlite3; from datetime import datetime as dt; import pytz; kst=pytz.timezone('Asia/Seoul'); t=dt.now(kst).date().isoformat(); conn=sqlite3.connect('data/backtest.db'); c=conn.cursor(); print(c.execute('select count(*) from recommendations where rec_date < ?', (t,)).fetchone()[0]); conn.close()"
+# -> 0 (오늘 이전 추천 데이터 삭제 확인)
+```
+
+**Handoff**
+- **Done**
+  - 12:00/15:00 주요 운영 이슈 수정 및 재전송 검증.
+  - 월말 자동 리포트(20:00 말일 조건) 구현 및 강제 테스트 전송.
+  - 승/패/청산 버킷별 집계를 일간/월간 공통 리포트에 반영.
+  - 과거 승패 데이터 삭제(오늘 건 유지) 완료.
+- **Not done**
+  - `archive/tools/send_today_recommendation.py`의 import 경로 버그 수정은 미처리(직접 호출로 우회 실행함).
+- **Next top 3**
+  1. 수동 실행 스크립트 경로 버그 수정(`archive/tools/send_today_recommendation.py`)
+  2. 내일 12:00 실제 피드백에서 초고위험 버킷 집계 표시 확인
+  3. 월말 자동 리포트 문구를 "요약형/상세형" 2단계로 다듬기
+
+---
+
 ## 2026-04-26 (3)
 
 ### devlog 누락분 정리 + 원격 main 반영 기준 정리
