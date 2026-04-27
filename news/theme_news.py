@@ -190,8 +190,9 @@ def collect_news_for_theme(theme_name: str, limit: int = 8) -> int:
             from telegram_bot.sender import send_status_alert
             send_status_alert(
                 f"theme_news_empty:{q}",
-                f"📭 <b>[뉴스 검색 0건]</b> 검색: <code>{html.escape(q)}</code>\n"
-                f"네이버 + 구글뉴스(RSS) 모두 결과가 없습니다."
+                f"📭 <b>[외부 보강 뉴스 0건]</b> 검색: <code>{html.escape(q)}</code>\n"
+                f"- 네이버 + 구글뉴스(RSS)에서 새 결과를 찾지 못했습니다.\n"
+                f"- 참고: 텔레그램 채널 기반으로 이미 저장된 내부 뉴스(DB)는 별도로 존재할 수 있습니다."
             )
         except Exception:
             pass

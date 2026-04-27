@@ -10,6 +10,7 @@
 #   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
 
 import asyncio
+import calendar
 import json
 import logging
 import os
@@ -31,7 +32,9 @@ _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 _REALTIME_INTERVAL_SECONDS = 120  # 로컬 운영 기준: 2분 간격
 _DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
 _REALTIME_ALERT_STATE_PATH = Path("data/realtime_alert_state.json")
+_MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
 _ops_counters: dict[str, dict[str, int]] = {}
+_swing_reco_running: bool = False
 
 
 def _ops_day_key(now: datetime | None = None) -> str:
@@ -86,6 +89,31 @@ def _save_today_recommendations(items: list[dict]):
         "items": items,
     }
     _save_daily_recommendations(store)
+
+
+def _load_monthly_report_state() -> dict:
+    try:
+        if _MONTHLY_REPORT_STATE_PATH.exists():
+            return json.loads(_MONTHLY_REPORT_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("monthly_report_state 로드 실패: %s", e)
+    return {}
+
+
+def _save_monthly_report_state(state: dict):
+    try:
+        _MONTHLY_REPORT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _MONTHLY_REPORT_STATE_PATH.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning("monthly_report_state 저장 실패: %s", e)
+
+
+def _is_month_end_kst(now: datetime) -> bool:
+    last_day = calendar.monthrange(now.year, now.month)[1]
+    return now.day == last_day
 
 def _record_job_run(job_name: str):
     """정상 스케줄 실행 후 job_state.json에 기록 (boot catch-up 중복 방지)."""
@@ -519,6 +547,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     if not is_market_day(datetime.now(tz=_KST)):
         logger.info("휴장일 — job_swing_recommendation skip")
         return
+    global _swing_reco_running
+    if _swing_reco_running:
+        logger.warning("job_swing_recommendation 중복 실행 감지 — 이번 호출은 건너뜀")
+        return
+    _swing_reco_running = True
     logger.info("[로컬] job_swing_recommendation 시작")
     loop = asyncio.get_event_loop()
     recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
@@ -526,8 +559,9 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
 
     try:
-        DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD = 0.40
-        NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD = 0.35
+        # 초기 운영에서 과민 경고를 줄이기 위해 임계치를 완화.
+        DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD = 0.15
+        NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD = 0.10
         NEWS_STALE_ALERT_SEC = 30 * 60
 
         # 1. 테마 목록 + 구성 종목 수집
@@ -543,6 +577,27 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         if not candidates:
             await _run_sync(send_message, "⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
             return
+
+        # 2. 오늘 상승 테마 뉴스를 먼저 수집하고 digest를 재생성해야
+        #    15:00 스크리너의 news_issues 반영률이 실제에 가깝게 나온다.
+        try:
+            from news.theme_news import collect_news_for_theme
+            from news.digest import build_daily_digest
+            counts = []
+            # 네이버 차단(403/429) 완화를 위해 동시 호출 대신 순차 수집
+            for t in themes:
+                kw = t.get("keyword", "")
+                if not kw:
+                    continue
+                c = await loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8))
+                counts.append(c)
+                await asyncio.sleep(0.35)
+            total_theme_news = sum(c for c in counts if isinstance(c, int))
+            logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
+            await loop.run_in_executor(None, build_daily_digest)
+        except Exception as _te:
+            _ops_inc("theme_news_collect_fail")
+            logger.warning("테마 뉴스 수집/리빌드 실패 (계속 진행): %s", _te)
 
         try:
             dm = await loop.run_in_executor(None, get_digest_metrics)
@@ -573,24 +628,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         except Exception as _dm_e:
             logger.warning("digest 메트릭 가드 실패 (계속 진행): %s", _dm_e)
 
-        # 2. 오늘 상승 테마 뉴스 수집 → news_db 저장 (AI 분석 시 search_news()에서 활용)
-        try:
-            from news.theme_news import collect_news_for_theme
-            counts = []
-            # 네이버 차단(403/429) 완화를 위해 동시 호출 대신 순차 수집
-            for t in themes:
-                kw = t.get("keyword", "")
-                if not kw:
-                    continue
-                c = await loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8))
-                counts.append(c)
-                await asyncio.sleep(0.35)
-            total_theme_news = sum(c for c in counts if isinstance(c, int))
-            logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
-        except Exception as _te:
-            _ops_inc("theme_news_collect_fail")
-            logger.warning("테마 뉴스 수집 실패 (계속 진행): %s", _te)
-
         # 3. 스크리닝 (메인 + 고위험 + 초고위험)
         from stock.screener import screen_stocks
         buckets = await loop.run_in_executor(
@@ -616,7 +653,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     if isinstance(issues, list) and len(issues) > 0:
                         nonempty += 1
                 ratio = nonempty / len(approved)
-                if ratio < NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD:
+                if len(approved) >= 3 and ratio < NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD:
                     _ops_inc("news_reflection_alert")
                     await _run_sync(
                         send_status_alert,
@@ -916,6 +953,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 return False
 
         approved_items: list[dict] = []
+        ultra_items_for_feedback: list[dict] = []
 
         # ── 메인 추천 (15:00 일괄) ──
         approved_main = 0
@@ -959,6 +997,9 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             )
             for i, stock in enumerate(ultra_high_risk, 1):
                 risks = stock.get("risk_warnings", []) or ["초고위험 사유 없음"]
+                # 사용자 요청: 초고위험도 다음날 12:00 성과 피드백에 포함되도록 저장 대상에 넣는다.
+                stock["bucket"] = stock.get("bucket") or "ultra_high_risk"
+                ultra_items_for_feedback.append(stock)
                 await _run_sync(
                     send_message,
                     f"[초고위험 {i}/{len(ultra_high_risk)}] <b>{_market_tag(stock.get('name','?'), stock.get('stock_code',''), stock)} {stock.get('name','?')}({stock.get('stock_code','')})</b>\n"
@@ -967,9 +1008,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     f"- 사유: {' / '.join(risks[:4])}",
                 )
 
-        # 20:00 재점검용으로 15시 승인 종목 저장
-        if approved_items:
-            _save_today_recommendations(approved_items)
+        # 20:00 재점검/12:00 피드백용으로 15시 추천/관찰 종목 저장
+        to_save_items = approved_items + ultra_items_for_feedback
+        if to_save_items:
+            _save_today_recommendations(to_save_items)
 
         total_approved = approved_main + approved_risk
         if total_approved == 0:
@@ -1024,6 +1066,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "15:00 오버나이트 추천 오류", e, traceback.format_exc()[-600:])
     finally:
+        _swing_reco_running = False
         _record_job_run("job_swing_recommendation")
 
 
@@ -1566,6 +1609,118 @@ async def job_holiday_notice(context: ContextTypes.DEFAULT_TYPE):
         logger.error("휴장 안내 오류: %s", e, exc_info=True)
 
 
+async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> bool:
+    from stock.backtest import (
+        generate_monthly_ai_report,
+        get_period_outcome_stats,
+        get_report_for_period,
+    )
+
+    month_key = now_kst.strftime("%Y-%m")
+    loop = asyncio.get_event_loop()
+    state = _load_monthly_report_state()
+    if not force and state.get("last_sent_month") == month_key:
+        logger.info("월말 리포트 이미 전송됨 (%s)", month_key)
+        return False
+    if not force and not _is_month_end_kst(now_kst):
+        return False
+
+    since_date = now_kst.date().replace(day=1)
+    until_date = now_kst.date()
+    as_of_utc = now_kst.astimezone(pytz.UTC)
+
+    await _run_sync(
+        send_message,
+        f"📆 <b>[월말 자동 리포트]</b> {month_key} 월간 성과를 정리해 보냅니다...",
+    )
+
+    report = await loop.run_in_executor(
+        None,
+        lambda: get_report_for_period(
+            since_date=since_date,
+            until_date=until_date,
+            as_of=as_of_utc,
+            title=f"백테스트 성적표 ({month_key} 월간)",
+        ),
+    )
+    for chunk in _split_message(report):
+        await _run_sync(send_message, chunk)
+
+    stats = await loop.run_in_executor(
+        None,
+        lambda: get_period_outcome_stats(
+            since_date=since_date,
+            until_date=until_date,
+            as_of=as_of_utc,
+        ),
+    )
+    by_bucket = stats.get("by_bucket") or {}
+    bucket_lines: list[str] = []
+    label_map = {
+        "main": "메인",
+        "high_risk": "고위험",
+        "ultra_high_risk": "초고위험",
+    }
+    for key in ("main", "high_risk", "ultra_high_risk"):
+        b = by_bucket.get(key)
+        if not b:
+            continue
+        bucket_lines.append(
+            f"- {label_map.get(key,key)}: {int(b.get('wins',0))}승/{int(b.get('losses',0))}패/{int(b.get('liquidations',0))}청산"
+        )
+    bucket_block = ("\n" + "\n".join(bucket_lines)) if bucket_lines else ""
+    await _run_sync(
+        send_message,
+        (
+            "📈 <b>[월간 확률 분석]</b>\n"
+            f"- 기간: {stats.get('since_date')} ~ {stats.get('until_date')}\n"
+            f"- 평균 수익률: {float(stats.get('avg_return', 0.0)):+.2f}%\n"
+            f"- 승: {int(stats.get('wins', 0))}건 ({float(stats.get('win_rate', 0.0)):.1f}%)\n"
+            f"- 패: {int(stats.get('losses', 0))}건 ({float(stats.get('loss_rate', 0.0)):.1f}%)\n"
+            f"- 청산: {int(stats.get('liquidations', 0))}건 ({float(stats.get('liquidation_rate', 0.0)):.1f}%)"
+            + bucket_block
+        ),
+    )
+
+    ai_report = await loop.run_in_executor(
+        None,
+        lambda: generate_monthly_ai_report(
+            since_date=since_date,
+            until_date=until_date,
+            as_of=as_of_utc,
+        ),
+    )
+    if ai_report:
+        header = (
+            f"🧠 <b>[월말 AI 상세 보고]</b> {month_key}\n"
+            "요청사항: 쉬운 단어로, 끊기지 않게 분할 전송\n\n"
+        )
+        for chunk in _split_message(header + ai_report):
+            await _run_sync(send_message, chunk)
+
+    state["last_sent_month"] = month_key
+    state["last_sent_at"] = now_kst.strftime("%Y-%m-%dT%H:%M:%S")
+    _save_monthly_report_state(state)
+    return True
+
+
+async def job_month_end_report(context: ContextTypes.DEFAULT_TYPE):
+    """매일 20:00 체크. 말일이면 월간 리포트 자동 전송."""
+    try:
+        now = datetime.now(tz=_KST)
+        sent = await _send_month_end_report(now_kst=now, force=False)
+        if sent:
+            _record_job_run("job_month_end_report")
+    except Exception as e:
+        logger.error("월말 리포트 오류: %s", e, exc_info=True)
+
+
+async def send_month_end_report_now(force: bool = True) -> bool:
+    """수동 테스트/재전송용."""
+    now = datetime.now(tz=_KST)
+    return await _send_month_end_report(now_kst=now, force=force)
+
+
 async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
     """
     절전/슬립 등으로 `run_daily` 틱이 사라질 때 12:00 정오 피드백 등이 통째로 빠질 수 있다.
@@ -1612,6 +1767,7 @@ def setup_jobs(application):
         "오버나이트추천",
         "야간시그널탐지",
         "장마감재점검",
+        "월말리포트",
         "공휴일업데이트",
         "휴장일안내",
     ]
@@ -1634,6 +1790,7 @@ def setup_jobs(application):
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
     job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="야간시그널탐지")
     job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="장마감재점검")
+    job_queue.run_daily(job_month_end_report,     time=time(20, 0,  tzinfo=_KST), days=tuple(range(7)), name="월말리포트")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
     job_queue.run_daily(job_holiday_notice,       time=time(20, 0, tzinfo=_KST), days=tuple(range(7)), name="휴장일안내")
@@ -1646,6 +1803,7 @@ def setup_jobs(application):
     logger.info(" - 15:00 오버나이트 스윙 추천 (모든 승인 종목)")
     logger.info(" - 19:30 야간 시그널 탐지 (뉴스/지표/수급 종합 점수)")
     logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
+    logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
     logger.info(" - 08:00~20:00 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 2분간격)")
     logger.info(" - 10분마다 누락 스케줄 점검(절전/슬립 복구, boot_catchup와 동일 판정)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")

@@ -47,6 +47,14 @@ def _kst_today() -> date:
     return datetime.now(tz=_KST).date()
 
 
+def _next_weekday(d: date) -> date:
+    """주말을 건너뛴 다음 평일 날짜를 반환한다."""
+    cur = d + timedelta(days=1)
+    while cur.weekday() >= 5:  # 5=토, 6=일
+        cur += timedelta(days=1)
+    return cur
+
+
 def _ensure_tables():
     """SQLAlchemy 메타데이터로 테이블을 생성/동기화한다."""
     engine = _get_engine()
@@ -578,7 +586,17 @@ def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -
     hit_t2 = 1 if t1_max >= 5.0 else 0
     hit_stop = 1 if t1_min <= -5.0 else 0
 
-    if hit_stop:
+    # 사용자 요청: 09~10시에 +5%를 한 번이라도 닿으면 절대 승리 처리.
+    if hit_t2:
+        mark_price = t1_high
+        mark_method = "window_high_force_win_5pct"
+        if intraday:
+            mh, mmc = intraday.get("high_hh", 9), intraday.get("high_mm", 0)
+        else:
+            mh, mmc = 9, 0
+        t1_return = t1_max
+        outcome = "승"
+    elif hit_stop:
         mark_price = round(entry * 0.95, 2)
         mark_method = "window_low_liquidation"
         if intraday:
@@ -747,7 +765,7 @@ def reprice_evaluated_recommendations(
                 td = date.fromisoformat(rec.rec_date)
             except Exception:
                 continue
-            ed = td + timedelta(days=1)
+            ed = _next_weekday(td)
             out = _eval_t1_prices_for_rec(rec, ed, rec.rec_date)
             if not out:
                 continue
@@ -787,7 +805,8 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     sync_recommendations_from_json_for_date(target)
     session = SessionLocal()
     try:
-        eval_date = target_date + timedelta(days=1)
+        # T+1은 달력 기준 +1일이 아니라, 다음 거래일(평일) 기준으로 평가한다.
+        eval_date = _next_weekday(target_date)
         rows = (
             session.query(Recommendation)
             .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
@@ -1034,6 +1053,50 @@ def _bucket_sort_key(item: dict) -> int:
     return {"main": 0, "high_risk": 1, "ultra_high_risk": 2}.get(b, 9)
 
 
+def _bucket_label(bucket: str | None) -> str:
+    return {
+        "main": "메인",
+        "high_risk": "고위험",
+        "ultra_high_risk": "초고위험",
+    }.get((bucket or "").strip(), (bucket or "").strip() or "기타")
+
+
+def _bucket_outcome_counts(items: list[dict]) -> list[str]:
+    buckets = ["main", "high_risk", "ultra_high_risk"]
+    lines: list[str] = []
+    for b in buckets:
+        rows = [r for r in items if (r.get("bucket") or "main") == b]
+        if not rows:
+            continue
+        wins = sum(1 for r in rows if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
+        liquidations = sum(1 for r in rows if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "청산")
+        losses = len(rows) - wins - liquidations
+        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패/{liquidations}청산")
+    return lines
+
+
+def _bucket_outcome_counts_from_rows(rows) -> tuple[list[str], dict]:
+    buckets = ["main", "high_risk", "ultra_high_risk"]
+    lines: list[str] = []
+    stats: dict = {}
+    for b in buckets:
+        b_rows = [r for r in rows if (r.bucket or "main") == b]
+        if not b_rows:
+            continue
+        wins = sum(1 for r in b_rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
+        liquidations = sum(1 for r in b_rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "청산")
+        losses = len(b_rows) - wins - liquidations
+        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패/{liquidations}청산")
+        stats[b] = {
+            "total": len(b_rows),
+            "wins": wins,
+            "losses": losses,
+            "liquidations": liquidations,
+            "win_rate": round(wins / len(b_rows) * 100, 1) if b_rows else 0.0,
+        }
+    return lines, stats
+
+
 def _inv_display_for_detail(code: str, r: dict) -> tuple[int, int, int]:
     """DB 저장값; 전부 0이면 6자리 본장 코드로 투자자동향만 재조회 (NXT _AL 등)."""
     a = int(r.get("inv_foreign") or 0)
@@ -1073,14 +1136,14 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         "🧾 <b>[12:00 종목별 상세 피드백]</b>",
         f"요약: 전체 {total}건 | 승 {wins}건 | 패 {losses}건 | 청산 {liquidations}건 | 평균 {avg_ret:+.2f}%",
     ]
+    bucket_lines = _bucket_outcome_counts(results)
+    if bucket_lines:
+        lines.append("버킷별 성과:")
+        lines.extend(bucket_lines)
     for i, r in enumerate(results, 1):
         pnl = r.get("return_pct", 0.0)
         bucket = r.get("bucket", "main")
-        bucket_label = {
-            "main": "메인",
-            "high_risk": "고위험",
-            "ultra_high_risk": "초고위험",
-        }.get(bucket, bucket)
+        bucket_label = _bucket_label(bucket)
         theme = r.get("theme", "")
         issues = r.get("news_issues", []) or []
         warnings = r.get("risk_warnings", []) or []
@@ -1165,6 +1228,61 @@ def get_recent_learnings(days: int = 7) -> str:
 
 def get_report(days: int = 7, as_of: datetime | None = None) -> str:
     """기준시각(as_of) 기준 최근 N일 성적표 생성."""
+    if as_of is None:
+        as_of_utc = datetime.now(timezone.utc)
+    elif as_of.tzinfo is None:
+        as_of_utc = as_of.replace(tzinfo=timezone.utc)
+    else:
+        as_of_utc = as_of.astimezone(timezone.utc)
+    since_utc = as_of_utc - timedelta(days=days)
+    return get_report_for_period(
+        since_date=since_utc.date(),
+        until_date=as_of_utc.date(),
+        as_of=as_of_utc,
+        title=f"백테스트 성적표 (최근 {days}일 이내 평가 완료)",
+    )
+
+
+def _fetch_evaluated_rows_in_period(
+    session,
+    since_date: date,
+    until_date: date,
+    as_of_utc: datetime,
+):
+    since_iso = datetime.combine(since_date, datetime.min.time(), tzinfo=timezone.utc).isoformat()
+    as_of_iso = as_of_utc.isoformat()
+    since_date_iso = since_date.isoformat()
+    until_date_iso = until_date.isoformat()
+    return (
+        session.query(Recommendation)
+        .filter(Recommendation.evaluated == 1)
+        .filter(
+            or_(
+                and_(
+                    Recommendation.evaluated_at.isnot(None),
+                    Recommendation.evaluated_at >= since_iso,
+                    Recommendation.evaluated_at <= as_of_iso,
+                ),
+                and_(
+                    Recommendation.evaluated_at.is_(None),
+                    Recommendation.rec_date >= since_date_iso,
+                    Recommendation.rec_date <= until_date_iso,
+                ),
+            )
+        )
+        .order_by(Recommendation.rec_date.desc(), Recommendation.id.desc())
+        .all()
+    )
+
+
+def get_report_for_period(
+    since_date: date,
+    until_date: date,
+    *,
+    as_of: datetime | None = None,
+    title: str = "백테스트 성적표",
+) -> str:
+    """지정 기간(추천일 기준) 평가 완료 성적표 생성."""
     _ensure_tables()
     session = SessionLocal()
     try:
@@ -1175,35 +1293,13 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
         else:
             as_of_utc = as_of.astimezone(timezone.utc)
 
-        since_utc = as_of_utc - timedelta(days=days)
-        since_iso = since_utc.isoformat()
-        as_of_iso = as_of_utc.isoformat()
-        since_date = since_utc.date().isoformat()
-        as_of_date = as_of_utc.date().isoformat()
-
-        rows = (
-            session.query(Recommendation)
-            .filter(Recommendation.evaluated == 1)
-            .filter(
-                or_(
-                    and_(
-                        Recommendation.evaluated_at.isnot(None),
-                        Recommendation.evaluated_at >= since_iso,
-                        Recommendation.evaluated_at <= as_of_iso,
-                    ),
-                    and_(
-                        Recommendation.evaluated_at.is_(None),
-                        Recommendation.rec_date >= since_date,
-                        Recommendation.rec_date <= as_of_date,
-                    ),
-                )
-            )
-            .order_by(Recommendation.rec_date.desc(), Recommendation.id.desc())
-            .all()
-        )
+        rows = _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
 
         if not rows:
-            return f"최근 {days}일 이내에 평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
+            return (
+                f"{since_date.isoformat()} ~ {until_date.isoformat()} 구간에 "
+                "평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
+            )
 
         total = len(rows)
         wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
@@ -1219,26 +1315,29 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
         hit_stop = sum(1 for r in rows if r.t1_hit_stop)
 
         lines = [
-            f"📊 <b>백테스트 성적표 (최근 {days}일 이내 평가 완료)</b>\n",
+            f"📊 <b>{title}</b>\n",
             "기준: T+1 09:00~10:00 극값, 수익률/청산은 진입가 기준(-5%)\n",
+            f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
             f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
             f"전체 {total}건 | 승 {wins} | 패 {losses} | 청산 {liquidations} | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
             f"-5% 손절 터치: {hit_stop}건 ({hit_stop/total*100:.0f}%)",
+        ]
+        bucket_lines, _ = _bucket_outcome_counts_from_rows(rows)
+        if bucket_lines:
+            lines.append("버킷별 성과:")
+            lines.extend(bucket_lines)
+        lines.extend([
             "",
             "<b>종목별 상세:</b>",
-        ]
+        ])
 
         for r in rows:
             ret = float(r.t1_return_pct or 0)
             outcome = _result_outcome(ret, r.t1_hit_stop)
             icon = {"승": "✅", "패": "❌", "청산": "🧯"}.get(outcome, "❌")
-            bucket_label = {
-                "main": "메인",
-                "high_risk": "고위험",
-                "ultra_high_risk": "초고위험",
-            }.get(r.bucket or "", r.bucket or "")
+            bucket_label = _bucket_label(r.bucket)
             tag = f"[{bucket_label}]" if bucket_label else ""
             show = float(r.t1_marks_price) if r.t1_marks_price is not None else (r.t1_open or 0)
             lines.append(
@@ -1251,6 +1350,141 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
     except Exception as e:
         logger.error("성적표 생성 실패: %s", e)
         return "성적표 생성 중 오류 발생"
+    finally:
+        session.close()
+
+
+def get_period_outcome_stats(
+    since_date: date,
+    until_date: date,
+    *,
+    as_of: datetime | None = None,
+) -> dict:
+    """지정 기간의 승/패/청산 확률 및 평균 수익률 통계."""
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        if as_of is None:
+            as_of_utc = datetime.now(timezone.utc)
+        elif as_of.tzinfo is None:
+            as_of_utc = as_of.replace(tzinfo=timezone.utc)
+        else:
+            as_of_utc = as_of.astimezone(timezone.utc)
+        rows = _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
+        total = len(rows)
+        if total == 0:
+            return {
+                "since_date": since_date.isoformat(),
+                "until_date": until_date.isoformat(),
+                "total": 0,
+                "wins": 0,
+                "losses": 0,
+                "liquidations": 0,
+                "avg_return": 0.0,
+                "win_rate": 0.0,
+                "loss_rate": 0.0,
+                "liquidation_rate": 0.0,
+                "by_bucket": {},
+            }
+        wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
+        liquidations = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "청산")
+        losses = total - wins - liquidations
+        avg_return = sum((r.t1_return_pct or 0) for r in rows) / total
+        _, by_bucket = _bucket_outcome_counts_from_rows(rows)
+        return {
+            "since_date": since_date.isoformat(),
+            "until_date": until_date.isoformat(),
+            "total": total,
+            "wins": wins,
+            "losses": losses,
+            "liquidations": liquidations,
+            "avg_return": round(avg_return, 2),
+            "win_rate": round(wins / total * 100, 1),
+            "loss_rate": round(losses / total * 100, 1),
+            "liquidation_rate": round(liquidations / total * 100, 1),
+            "by_bucket": by_bucket,
+        }
+    except Exception as e:
+        logger.error("get_period_outcome_stats 실패: %s", e)
+        return {
+            "since_date": since_date.isoformat(),
+            "until_date": until_date.isoformat(),
+            "total": 0,
+            "wins": 0,
+            "losses": 0,
+            "liquidations": 0,
+            "avg_return": 0.0,
+            "win_rate": 0.0,
+            "loss_rate": 0.0,
+            "liquidation_rate": 0.0,
+            "by_bucket": {},
+        }
+    finally:
+        session.close()
+
+
+def generate_monthly_ai_report(
+    since_date: date,
+    until_date: date,
+    *,
+    as_of: datetime | None = None,
+) -> str | None:
+    """월간 성과를 쉬운 말로 설명하는 AI 보고서 생성."""
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        if as_of is None:
+            as_of_utc = datetime.now(timezone.utc)
+        elif as_of.tzinfo is None:
+            as_of_utc = as_of.replace(tzinfo=timezone.utc)
+        else:
+            as_of_utc = as_of.astimezone(timezone.utc)
+        rows = _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
+        if not rows:
+            return None
+        stats = get_period_outcome_stats(since_date, until_date, as_of=as_of_utc)
+        sample_lines = []
+        for r in rows[:25]:
+            ret = float(r.t1_return_pct or 0)
+            outcome = _result_outcome(ret, r.t1_hit_stop)
+            sample_lines.append(
+                f"- {r.rec_date} {r.stock_name} [{r.bucket}] {ret:+.2f}% ({outcome}) "
+                f"| RSI {float(r.rsi or 0):.1f} | 거래량배율 {float(r.volume_ratio or 0):.2f}"
+            )
+
+        from news.summarizer import call_ai
+
+        prompt = f"""아래는 SORI 월간 성과 데이터다.
+기간: {since_date.isoformat()} ~ {until_date.isoformat()}
+총 {stats['total']}건, 승 {stats['wins']}건, 패 {stats['losses']}건, 청산 {stats['liquidations']}건
+평균 수익률 {stats['avg_return']:+.2f}%
+승률 {stats['win_rate']:.1f}%, 패 비율 {stats['loss_rate']:.1f}%, 청산 비율 {stats['liquidation_rate']:.1f}%
+버킷별 집계: {json.dumps(stats.get('by_bucket', {}), ensure_ascii=False)}
+
+샘플 종목 성과:
+{chr(10).join(sample_lines)}
+
+요청:
+1) 비전문가가 읽어도 이해되게 쉬운 단어로 설명.
+2) 아래 형식을 꼭 지켜 작성.
+   - 월간 한줄 요약
+   - 잘된 점 3가지
+   - 아쉬운 점 3가지
+   - 다음 달 개선안 5가지(숫자 기준 포함)
+   - 종목 추천 알고리즘 피드백(아주 자세히)
+   - 리스크 체크리스트 5가지
+3) 어려운 용어를 쓰면 바로 옆에 쉬운 뜻을 붙여라.
+4) 과장하지 말고 데이터 기반으로만 작성."""
+
+        report = call_ai(
+            "너는 초보 투자자에게 월간 리포트를 쉽게 설명하는 분석가다. 한국어로만 답해.",
+            prompt,
+            max_tokens=2600,
+        )
+        return report or None
+    except Exception as e:
+        logger.error("generate_monthly_ai_report 실패: %s", e)
+        return None
     finally:
         session.close()
 

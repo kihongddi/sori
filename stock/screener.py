@@ -28,6 +28,7 @@ import logging
 from datetime import datetime
 from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw, get_realtime_price, _norm_stk_cd
 from news.digest import lookup_stock as lookup_news_digest
+from news.news_db import search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
 
 logger = logging.getLogger("sori.stock.screener")
@@ -41,9 +42,54 @@ HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위�
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
 
+_FALLBACK_ISSUE_STOPWORDS = {
+    "오늘", "관련", "기자", "시장", "증시", "주가", "종목", "뉴스", "속보", "단독",
+    "공시", "발표", "확인", "전망", "실적", "상승", "하락", "투자", "분석",
+}
+
 
 def _is_etf(name: str) -> bool:
     return any(kw in name.upper() for kw in _ETF_KEYWORDS)
+
+
+def _fallback_issues_from_news_search(name: str, theme: str = "", limit: int = 3) -> list[str]:
+    """
+    digest 이슈가 비었을 때 news_db 검색 결과에서 짧은 이슈 키워드를 뽑아 보강한다.
+    """
+    query = f"{name} {theme}".strip() if theme else str(name or "").strip()
+    rows = search_news(query, limit=max(1, limit))
+    issues: list[str] = []
+    seen: set[str] = set()
+
+    for row in rows:
+        text = str(row or "")
+        # "[YYYY-MM-DD] 제목 — 본문스니펫" 형식에서 제목 우선 추출
+        if "—" in text:
+            text = text.split("—", 1)[0]
+        text = re.sub(r"^\[[^\]]+\]\s*", "", text).strip()
+        if not text:
+            continue
+
+        # 종목명 제거 + 짧은 한글 토큰 추출
+        text = text.replace(name, " ").replace(theme, " ")
+        tokens = re.findall(r"[가-힣A-Za-z0-9]{2,16}", text)
+        token = next(
+            (
+                t for t in tokens
+                if t not in _FALLBACK_ISSUE_STOPWORDS
+            ),
+            None,
+        )
+        issue = token or text[:24]
+        issue = issue.strip()
+        if not issue or issue in seen:
+            continue
+        seen.add(issue)
+        issues.append(issue)
+        if len(issues) >= 3:
+            break
+
+    return issues
 
 
 def _get_trading_hours(name: str, code: str = "") -> dict:
@@ -513,6 +559,8 @@ def screen_stocks(
                     issues = [reason]
                 elif sentiment:
                     issues = [f"감성:{sentiment}"]
+        if not issues:
+            issues = _fallback_issues_from_news_search(name, stock.get("theme", ""), limit=3)
         e["news_issues"] = issues
         e["news_summary"] = str(news_info.get("summary", "")) if news_info else ""
 
