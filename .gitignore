@@ -8,6 +8,13 @@
 # 로그
 sori.log
 sori.log.*
+stdout*.txt
+stderr*.txt
+stdout*.log
+stderr*.log
+debug.txt
+test_run*.log
+sori_test*.log
 
 # Python 캐시
 __pycache__/
@@ -24,6 +31,8 @@ last_seen.json
 .claude/
 
 # 기타
+*_test.json
+test_write.txt
 *.pdf
 목차/
 .DS_Store

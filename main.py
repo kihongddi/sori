@@ -9,6 +9,7 @@
 import os
 import sys
 import logging
+import re
 import subprocess
 import threading
 import signal
@@ -23,6 +24,39 @@ from telegram_bot.sender import send_message, deliver_shutdown_notice
 
 _PID_FILE = Path(".sori.pid")
 _SORI_ROOT = Path(__file__).resolve().parent
+_SENSITIVE_LOG_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+_SENSITIVE_CONFIG_NAMES = (
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_API_HASH",
+    "TELEGRAM_SESSION_STRING",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DART_API_KEY",
+    "KIWOOM_APP_KEY",
+    "KIWOOM_SECRET_KEY",
+)
+
+
+def _redact_sensitive_log_text(text: str) -> str:
+    """로그에 토큰/키가 섞여 들어와도 저장 전에 가린다."""
+    if not text:
+        return text
+
+    safe = str(text)
+    for name in _SENSITIVE_CONFIG_NAMES:
+        value = getattr(config, name, "") or ""
+        if isinstance(value, str) and len(value) >= 8:
+            safe = safe.replace(value, f"<{name}_REDACTED>")
+    return _SENSITIVE_LOG_PATTERN.sub("bot<TELEGRAM_BOT_TOKEN_REDACTED>", safe)
+
+
+class _SensitiveLogFilter(logging.Filter):
+    """외부 라이브러리(httpx 등)가 URL 전체를 찍어도 시크릿을 남기지 않게 한다."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _redact_sensitive_log_text(record.getMessage())
+        record.args = ()
+        return True
 _shutdown_notice_sent = False
 # SetConsoleCtrlHandler 콜백은 GC 되면 안 됨 — 참조 유지
 _WINDOWS_CTRL_HANDLER = None
@@ -245,22 +279,30 @@ def _setup_logging():
     sori.log → 5MB 초과 시 자동 교체, 최대 3개 파일 보관.
     """
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    secret_filter = _SensitiveLogFilter()
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
+    root.addFilter(secret_filter)
 
     # 콘솔 출력
     ch = logging.StreamHandler(sys.stdout)
     ch.setFormatter(fmt)
+    ch.addFilter(secret_filter)
     root.addHandler(ch)
 
     # 파일 출력 (5MB × 3개 보관) — 서버 환경에서 실패해도 콘솔 로그로 계속 실행
     try:
         fh = RotatingFileHandler("sori.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
         fh.setFormatter(fmt)
+        fh.addFilter(secret_filter)
         root.addHandler(fh)
     except OSError:
         pass
+
+    # httpx의 INFO 로그는 Telegram API URL 전체를 찍을 수 있어 운영 로그에서는 숨긴다.
+    for logger_name in ("httpx", "httpcore", "urllib3", "telegram", "telegram.ext"):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
 def main():

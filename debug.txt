@@ -1,3 +1,0 @@
-after kill, pid=5976
-stdout is None: False
-stderr is None: False

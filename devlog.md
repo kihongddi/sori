@@ -2,6 +2,78 @@
 
 ---
 
+## 2026-04-29 (2)
+
+### 로그 토큰 마스킹 + 운영 산출물 git 추적 해제
+
+**변경 파일**
+- `main.py`
+- `.gitignore`
+- `devlog.md`
+- git 추적 해제: `stdout*.txt`, `stderr*.txt`, `stderr*.log`, `debug.txt`, `sori_test*.log`, `test_run*.log`, `*_test.json`, `test_write.txt`
+
+**변경 이유 (왜)**
+- Telegram/httpx 요청 로그가 Telegram API URL 전체를 찍을 경우 봇 토큰이 로그에 남을 수 있었음.
+- `stdout.txt`, `stderr.txt` 같은 운영 로그와 AI 테스트 산출물이 이미 git에 추적되어 저장소에 계속 섞일 위험이 있었음.
+- 로그 파일은 로컬 운영 기록으로 남아야 하지만, 저장소 이력에는 들어가지 않는 편이 안전함.
+
+**핵심 수정 내용**
+- `main.py`
+  - 로그 레코드 저장 전 `TELEGRAM_BOT_TOKEN`, Telethon 세션/해시, AI/키움/DART 키를 자동 마스킹하는 필터 추가.
+  - `bot123:ABC...` 형태의 Telegram URL 토큰도 패턴 기반으로 마스킹.
+  - `httpx`, `httpcore`, `urllib3`, `telegram`, `telegram.ext`의 INFO 로그를 숨겨 API URL 전체가 운영 로그에 남지 않도록 조정.
+- `.gitignore`
+  - `stdout*.txt`, `stderr*.txt`, `stdout*.log`, `stderr*.log`, `debug.txt`, `test_run*.log`, `sori_test*.log`, `*_test.json`, `test_write.txt` 추가.
+- git index
+  - 이미 추적 중이던 운영 로그/테스트 산출물은 `git rm --cached`로 추적만 해제.
+  - 실제 로컬 파일은 삭제하지 않음.
+
+**리스크/롤백 포인트**
+- `httpx` INFO 로그를 숨기므로 Telegram getUpdates 같은 정상 요청 로그는 줄어듦.
+- 외부 라이브러리 요청 상세가 필요할 때는 일시적으로 해당 logger 레벨을 낮춰 디버깅해야 함.
+- 마스킹 필터는 로그 문자열만 바꾸며 실제 설정값이나 API 호출에는 영향 없음.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile main.py
+# -> 성공
+
+@'
+import main
+from config import TELEGRAM_BOT_TOKEN
+fake = 'HTTP Request: POST https://api.telegram.org/bot123456:ABC_def-ghi/getUpdates'
+redacted_fake = main._redact_sensitive_log_text(fake)
+assert '123456:ABC_def-ghi' not in redacted_fake
+if TELEGRAM_BOT_TOKEN:
+    redacted_real = main._redact_sensitive_log_text(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage')
+    assert TELEGRAM_BOT_TOKEN not in redacted_real
+print('redaction ok')
+'@ | py -
+# -> redaction ok
+
+py -m pytest -q
+# -> 12 passed
+
+git ls-files | Where-Object { $_ -match '(^|/)(stdout.*\\.txt|stderr.*\\.(txt|log)|debug\\.txt|test_run.*\\.log|sori_test.*\\.log|test_write\\.txt|.*_test\\.json)$' }
+# -> 출력 없음(해당 산출물 추적 해제 확인)
+```
+
+**Handoff**
+- **Done**
+  - 운영 로그에 Telegram/API 토큰이 남지 않도록 마스킹 필터와 logger 레벨 조정 적용.
+  - 이미 추적 중이던 운영 로그/테스트 산출물을 저장소 추적에서 제거.
+  - 로컬 로그 파일은 삭제하지 않고 유지.
+- **Not done**
+  - 과거 git 이력에 이미 들어간 토큰/로그 제거 작업은 하지 않음.
+  - 실행 중인 봇 프로세스 재시작은 하지 않음. 새 마스킹 로직은 다음 실행부터 적용됨.
+- **Next top 3**
+  1. 필요 시 과거 git 이력에 민감정보가 남았는지 별도 점검
+  2. 현재 실행 중인 봇 재시작으로 새 로그 마스킹 로직 반영
+  3. 다음 안정화 항목인 실시간 알림 과부하 개선 진행
+
+---
+
 ## 2026-04-29
 
 ### AGENTS.md 로드맵/운영 상태 최신화
