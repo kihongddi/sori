@@ -35,6 +35,7 @@ _REALTIME_ALERT_STATE_PATH = Path("data/realtime_alert_state.json")
 _MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
 _ops_counters: dict[str, dict[str, int]] = {}
 _swing_reco_running: bool = False
+_evening_signal_running: bool = False
 
 
 def _ops_day_key(now: datetime | None = None) -> str:
@@ -208,12 +209,11 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
             if texts:
                 summary = await _run_sync(summarize_catchup, texts)
                 if summary:
-                    if not await _run_sync(
-                        send_message_ok,
-                        f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}",
-                    ):
-                        logger.error("아침 뉴스 본문 미전달 — job_state 미기록")
-                        return
+                    chunks = _split_message(f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}")
+                    for chunk in chunks:
+                        if not await _run_sync(send_message_ok, chunk):
+                            logger.error("아침 뉴스 본문 미전달 — job_state 미기록")
+                            return
                 else:
                     from telegram_bot.sender import send_error_alert
                     await _run_sync(send_error_alert, "아침 뉴스 AI 요약 실패",
@@ -1143,9 +1143,14 @@ def _score_unusual_stock(stock: dict, news_items: list[dict], weight_adj: dict) 
 
 async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
     """19:30 — 야간 시그널(갭상 가능성) 종목 탐지 알림."""
+    global _evening_signal_running
     now = datetime.now(tz=_KST)
     if now.weekday() not in _WEEKDAYS or not is_market_day(now):
         return
+    if _evening_signal_running:
+        logger.warning("job_swing_recommendation_evening 중복 실행 감지 — 이번 호출은 건너뜀")
+        return
+    _evening_signal_running = True
     logger.info("[로컬] job_swing_recommendation_evening 시작")
     loop = asyncio.get_event_loop()
     try:
@@ -1228,6 +1233,7 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.warning("19:30 야간 시그널 탐지 실패: %s", e, exc_info=True)
     finally:
+        _evening_signal_running = False
         _record_job_run("job_swing_recommendation_evening")
 
 
@@ -1434,6 +1440,15 @@ def _inc_daily_count(bucket: str, now: datetime) -> None:
     _save_realtime_alert_state()
 
 
+def _already_alerted_today(key: str, now: datetime) -> bool:
+    """재시작/상태누락 상황에서도 '종목당 하루 1회'를 강제."""
+    _load_realtime_alert_state()
+    last = _alert_last_sent.get(key)
+    if not last:
+        return False
+    return last.astimezone(_KST).date() == now.date()
+
+
 def _is_adaptive_weight_meaningful(w: dict, w7: dict) -> bool:
     """학습 신호가 없으면(전부 1.0) 가중치 메시지를 생략한다."""
     keys = ("news", "flow", "quant", "theme")
@@ -1510,6 +1525,8 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
             z = float(analysis.get("z_score", 0) or 0)
             level = _get_importance_by_fear_z(z)
             cooldown = _COOLDOWN_BY_IMPORTANCE[level]
+            if _daily_count(key, now) >= 1 or _already_alerted_today(key, now):
+                continue
             if _should_alert(key, now, cooldown):
                 label = "폭발" if z >= 3.0 else "주의"
                 await _run_sync(send_message,
@@ -1519,6 +1536,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                     f"신호: {analysis['signal']}"
                 )
                 _alert_last_sent[key] = now
+                _inc_daily_count(key, now)
                 _save_realtime_alert_state()
                 alerted += 1
                 if alerted >= _REALTIME_FEAR_MAX_PER_TICK:
