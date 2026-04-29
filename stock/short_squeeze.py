@@ -141,20 +141,27 @@ _SHORT_SQ_MIN_RISE = 7.0
 _SHORT_SQ_MIN_VOL_X = 3.5
 
 
-def get_short_squeeze_candidates(market: str = "001", top_n: int = 10) -> list[dict]:
+def get_short_squeeze_candidates(
+    market: str = "001",
+    top_n: int = 10,
+    loan_stocks: list[dict] | None = None,
+    scan_limit: int = 50,
+) -> list[dict]:
     """
     쇼트 스퀴즈 후보 — 3조건 교집합.
     A) 대차거래 상위 50개 (잠재력)
     B) 당일 주가 +4% 이상 (트리거, 모듈 상수로 조절)
     C) 당일 거래량 >= 5일 평균 * 220% (확인, 모듈 상수로 조절)
     """
-    loan_stocks = get_securities_loan_by_stock(market=market)
+    if loan_stocks is None:
+        loan_stocks = get_securities_loan_by_stock(market=market)
     if not loan_stocks:
         return []
 
     # 조건 A 후보: 대차거래 상위 50개
+    loan_stocks = [dict(s) for s in loan_stocks]
     loan_stocks.sort(key=lambda x: x["balance_qty"], reverse=True)
-    top50 = loan_stocks[:50]
+    top50 = loan_stocks[:max(1, scan_limit)]
 
     candidates = []
     for s in top50:

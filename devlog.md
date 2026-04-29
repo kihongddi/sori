@@ -2,6 +2,70 @@
 
 ---
 
+## 2026-04-29 (3)
+
+### 실시간 알림 과부하 완화
+
+**변경 파일**
+- `news/scheduler.py`
+- `stock/short_squeeze.py`
+- `tests/test_realtime_alerts.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `job_realtime_alerts`가 2분마다 ETF, 공포지수, 쇼트스퀴즈를 한 번에 모두 훑으면서 키움 API 호출량이 과도해질 수 있었음.
+- 특히 공포지수는 대차 상위 50종을 한 틱에서 모두 분석해, 키움 응답이 느린 날에는 다음 2분 틱과 겹치는 문제가 반복될 수 있었음.
+- APScheduler의 `maximum number of running instances reached` 경고가 반복되면 실제 과부하와 단순 스킵이 섞여 운영 상태 판단이 어려워짐.
+
+**핵심 수정 내용**
+- `news/scheduler.py`
+  - 실시간 알림 실행 중복 방지 플래그 추가. 이전 실행이 끝나지 않았으면 다음 실행은 즉시 스킵하고 카운트 기록.
+  - ETF 스캔은 최소 3분 간격으로 제한.
+  - 대차거래 목록은 15분 TTL 캐시로 재사용.
+  - 공포지수 분석은 대차 상위 후보를 한 번에 전부 보지 않고 8종씩 회전 스캔.
+  - 쇼트스퀴즈는 15분 간격으로 제한하고, 대차 캐시를 재사용하며 후보 스캔을 20종으로 제한.
+  - 실시간 느린 틱/겹침 스킵 카운트를 운영 가드레일 요약에 추가.
+  - 스케줄러 `실시간알림` job에 `max_instances=2`, `coalesce=True`, `misfire_grace_time=60`을 적용해 APScheduler 레벨의 스킵 경고를 줄이고 내부 스킵 로직이 처리하도록 변경.
+- `stock/short_squeeze.py`
+  - `get_short_squeeze_candidates()`가 외부에서 주입한 대차 목록을 재사용할 수 있도록 `loan_stocks`, `scan_limit` 인자 추가.
+  - 주입받은 리스트는 복사해서 사용하므로 캐시 원본을 오염시키지 않음.
+- `tests/test_realtime_alerts.py`
+  - 공포지수 회전 배치가 중복 없이 동작하는지 테스트 추가.
+  - 쇼트스퀴즈가 주입된 대차 목록과 스캔 제한을 사용하는지 테스트 추가.
+
+**리스크/롤백 포인트**
+- 공포지수/쇼트스퀴즈는 한 틱에서 보는 종목 수가 줄어들어 아주 짧은 순간의 신호 감지는 늦어질 수 있음.
+- 대신 전체 봇이 막히는 위험과 키움 API 호출량을 크게 줄이는 방향임.
+- 알림 민감도가 너무 낮아지면 `_REALTIME_FEAR_BATCH_SIZE`, `_REALTIME_FEAR_SCAN_INTERVAL_SEC`, `_REALTIME_SHORT_SQ_SCAN_LIMIT` 값을 조정하면 됨.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile news/scheduler.py stock/short_squeeze.py tests/test_realtime_alerts.py
+# -> 성공
+
+py -m pytest -q
+# -> 15 passed
+
+git diff --check
+# -> 출력 없음
+```
+
+**Handoff**
+- **Done**
+  - 실시간 알림의 한 번당 키움 API 호출량을 줄이고, 중복 실행을 내부에서 안전하게 스킵하도록 개선.
+  - 대차 목록 캐시와 쇼트스퀴즈 후보 제한으로 반복 스캔 부하를 완화.
+  - 관련 테스트 추가 및 전체 테스트 통과.
+- **Not done**
+  - 실행 중인 봇 프로세스 재시작은 하지 않음. 새 실시간 알림 로직은 다음 재시작부터 적용됨.
+  - 키움 API 전역 rate limit 락 추가는 다음 항목으로 남김.
+- **Next top 3**
+  1. 봇 재시작 후 `실시간알림` 실행 시간이 2분을 넘는지 운영 로그로 확인
+  2. 키움 API 전역 호출 락/rate limit 보강
+  3. 필요 시 실시간 알림 임계치와 배치 크기 운영값 조정
+
+---
+
 ## 2026-04-29 (2)
 
 ### 로그 토큰 마스킹 + 운영 산출물 git 추적 해제
