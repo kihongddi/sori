@@ -60,6 +60,7 @@
 - `news/digest.py` — 당일 뉴스 종목별 이슈/감성 분류 캐시
 - `news/theme_news.py` — 테마/종목 관련 네이버·구글 뉴스 보강 수집
 - `news/scheduler.py` — 스케줄러 등록부(07:00/12:00/14:50/15:00/19:30/20:00/월말 + 실시간 알림)
+- `news/scheduler_state.py` — 스케줄러 상태 파일 저장/로드(job_state, 추천 JSON, 월말 보고 상태)
 - `news/realtime_alerts.py` — ETF NAV, 공포지수, 쇼트스퀴즈 실시간 알림
 - `news/ops_guardrails.py` — 운영 카운터와 마감 가드레일 요약
 - `news/summarizer.py` — OpenRouter 중심 AI 요약/분석 체인 + Groq fallback
@@ -71,6 +72,7 @@
 - `stock/strategy_score.py` — 뉴스/수급/퀀트/테마/리스크 점수 계산
 - `stock/analyzer.py` — 종목 상세 분석 및 스윙 추천 AI 프롬프트 구성
 - `stock/backtest.py` — 추천 기록, T+1 평가, 정오/월말 피드백, 학습 리포트
+- `stock/trade_review.py` — 실제 체결 기록 저장 골격 + 09~10시 매도 품질 계산
 - `stock/account_monitor.py` — 계좌 감시/자동 매도 함수가 있으나 현재 운영 연결 금지
 - `data/last_seen.json` — 채널 마지막 읽은 시각
 - `data/job_state.json` — 잡 마지막 실행 시각
@@ -110,7 +112,8 @@ OpenRouter 모델 체인 → Groq fallback → 빈 응답/원문 유지
 
 ## 미완료 이슈
 - 실제 체결/주문내역 기반 매매 복기 시스템 미구현
-- 09~10시 실제 매도 품질(고점 이탈률/저점 대비 매도가) 분석 미구현
+- 키움/증권사 체결내역 자동 수집 미구현 (`stock/trade_review.py`의 저장/계산 골격만 준비)
+- 09~10시 실제 매도 품질은 계산 함수만 준비. 실제 체결내역과 분봉 윈도우 자동 매칭은 미구현
 - `news/scheduler.py` 추가 모듈 분리(아침/정오/오후/월말 작업별 가독성 개선)
 - 실제 운영 로그 기준 키움 fallback 품질 점검 필요
 - 단위 테스트 확대 필요

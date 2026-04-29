@@ -306,9 +306,16 @@ def _setup_logging():
 
 
 def main():
-    _kill_previous_sori()
     _configure_console_encoding()
     _setup_logging()
+
+    # 테스트 모드는 운영 봇을 건드리지 않는다.
+    # 예전처럼 PID 정리보다 늦게 검사하면 `py main.py --test`가 실행 중인 봇을 종료할 수 있다.
+    if "--test" in sys.argv:
+        run_news_test()
+        return
+
+    _kill_previous_sori()
     _install_shutdown_hooks()
     _install_windows_console_shutdown()
 
@@ -325,12 +332,6 @@ def main():
     except ValueError as e:
         _safe_print(str(e))
         _safe_print("\n💡 .env 파일을 열어서 값을 입력해주세요!")
-        return
-
-    # ── 테스트 모드 ─────────────────────────
-    # py main.py --test 로 실행하면 뉴스 수집만 테스트하고 종료
-    if "--test" in sys.argv:
-        run_news_test()
         return
 
     # ── 2. 시작 알림 전송 ───────────────────

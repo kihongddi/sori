@@ -18,6 +18,10 @@ from telegram_bot.sender import send_message
 # 한국 종목코드 패턴 (6자리 숫자)
 _STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
+_TESTS_LOCK = asyncio.Lock()
+_COMMAND_LAST_RUN: dict[str, float] = {}
+_DEFAULT_COMMAND_COOLDOWN_SEC = 5.0
+_EXPENSIVE_COMMAND_COOLDOWN_SEC = 30.0
 _ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -44,6 +48,42 @@ def _safe_print(text: str):
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
         print(safe)
+
+
+def _chat_id(update: Update) -> str:
+    return str(update.effective_chat.id) if update and update.effective_chat else ""
+
+
+def _is_admin_chat(update: Update) -> bool:
+    return bool(TELEGRAM_CHAT_ID) and _chat_id(update) == str(TELEGRAM_CHAT_ID)
+
+
+async def _require_admin(update: Update) -> bool:
+    if _is_admin_chat(update):
+        return True
+    if update and update.message:
+        await update.message.reply_text("⛔ 이 봇은 관리자 채팅에서만 사용할 수 있어요.")
+    return False
+
+
+async def _check_command_cooldown(
+    update: Update,
+    name: str,
+    seconds: float = _DEFAULT_COMMAND_COOLDOWN_SEC,
+) -> bool:
+    """같은 채팅에서 같은 명령이 너무 빠르게 반복되는 것을 막는다."""
+    import time
+
+    key = f"{_chat_id(update)}:{name}"
+    now = time.monotonic()
+    last = _COMMAND_LAST_RUN.get(key, 0.0)
+    remain = seconds - (now - last)
+    if remain > 0:
+        if update and update.message:
+            await update.message.reply_text(f"⏳ {name}은 {remain:.0f}초 뒤 다시 실행할 수 있어요.")
+        return False
+    _COMMAND_LAST_RUN[key] = now
+    return True
 
 
 # ─────────────────────────────────────────
@@ -79,6 +119,8 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /ping 명령어를 받으면 실행돼요.
     봇이 정상 작동 중인지 확인할 때 씁니다.
     """
+    if not await _require_admin(update):
+        return
     await update.message.reply_text("🟢 소리가 잘 듣고 있어요! 정상 작동 중입니다.")
 
 
@@ -86,6 +128,11 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /test — 텔레그램 왕복 + AI 간단 호출 테스트
     """
+    if not await _require_admin(update):
+        return
+    if not await _check_command_cooldown(update, "/test", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
+        return
+
     msg = await update.message.reply_text("🧪 테스트 시작... (텔레그램 OK, AI 호출 확인 중)")
     try:
         from news.summarizer import call_ai, get_token_usage
@@ -125,9 +172,9 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /restart — 봇 프로세스 재시작 (관리자 채팅만 허용)
     """
-    chat_id = str(update.effective_chat.id) if update.effective_chat else ""
-    if chat_id != str(TELEGRAM_CHAT_ID):
-        await update.message.reply_text("⛔ 이 명령어는 관리자만 사용할 수 있어요.")
+    if not await _require_admin(update):
+        return
+    if not await _check_command_cooldown(update, "/restart", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
 
     await update.message.reply_text("♻️ 소리 봇 재시작 중... (약 3~10초)")
@@ -139,63 +186,72 @@ async def _run_tests_with_mode(update: Update, mode: str):
     """mode: quick | full"""
     from telegram_bot.sender import split_and_balance_html
 
+    if not await _require_admin(update):
+        return
+    if not await _check_command_cooldown(update, f"/runtests:{mode}", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
+        return
+    if _TESTS_LOCK.locked():
+        await update.message.reply_text("⏳ 이미 테스트가 실행 중이에요. 끝난 뒤 다시 요청해주세요.")
+        return
+
     mode = (mode or "full").strip().lower()
     if mode not in ("quick", "full"):
         mode = "full"
 
-    msg = await update.message.reply_text(
-        "🧪 테스트 실행 중... (quick 약 10~30초 / full 약 1~3분)"
-    )
-    loop = asyncio.get_event_loop()
-
-    def _run_cmd(cmd: list[str], timeout_sec: int = 240) -> tuple[int, str]:
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(_ROOT),
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
-            )
-            out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-            return proc.returncode, out.strip()
-        except subprocess.TimeoutExpired:
-            return 124, f"timeout after {timeout_sec}s"
-        except Exception as e:
-            return 1, f"{type(e).__name__}: {e}"
-
-    steps = [
-        ("compileall", [sys.executable, "-m", "compileall", "-q", "."]),
-        ("news_smoke", [sys.executable, "-c", "from main import run_news_test; run_news_test()"]),
-    ]
-    if mode == "full":
-        steps.append(("pytest", [sys.executable, "-m", "pytest"]))
-
-    results: list[tuple[str, int, str]] = []
-    for name, cmd in steps:
-        code, output = await loop.run_in_executor(None, lambda c=cmd: _run_cmd(c))
-        results.append((name, code, output))
-
-    ok_all = all(code == 0 for _, code, _ in results)
-    icon = "✅" if ok_all else "❌"
-    summary_lines = [f"{icon} <b>테스트 실행 결과 ({mode})</b>"]
-    for name, code, _ in results:
-        summary_lines.append(f"- {name}: {'OK' if code == 0 else f'FAIL({code})'}")
-    await msg.edit_text("\n".join(summary_lines), parse_mode="HTML")
-
-    detail_lines = [f"🧾 <b>테스트 상세 리포트 ({mode})</b>"]
-    for name, code, output in results:
-        body = output if output else "(no output)"
-        if len(body) > 2500:
-            body = body[:2500] + "\n...(truncated)"
-        detail_lines.append(
-            f"\n<b>[{html.escape(name)}]</b> code={code}\n<pre>{html.escape(body)}</pre>"
+    async with _TESTS_LOCK:
+        msg = await update.message.reply_text(
+            "🧪 테스트 실행 중... (quick 약 10~30초 / full 약 1~3분)"
         )
+        loop = asyncio.get_event_loop()
 
-    chunks = split_and_balance_html("\n".join(detail_lines))
-    for chunk in chunks:
-        await update.message.reply_text(chunk, parse_mode="HTML")
+        def _run_cmd(cmd: list[str], timeout_sec: int = 240) -> tuple[int, str]:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                return proc.returncode, out.strip()
+            except subprocess.TimeoutExpired:
+                return 124, f"timeout after {timeout_sec}s"
+            except Exception as e:
+                return 1, f"{type(e).__name__}: {e}"
+
+        steps = [
+            ("compileall", [sys.executable, "-m", "compileall", "-q", "."]),
+            ("news_smoke", [sys.executable, "-c", "from main import run_news_test; run_news_test()"]),
+        ]
+        if mode == "full":
+            steps.append(("pytest", [sys.executable, "-m", "pytest"]))
+
+        results: list[tuple[str, int, str]] = []
+        for name, cmd in steps:
+            code, output = await loop.run_in_executor(None, lambda c=cmd: _run_cmd(c))
+            results.append((name, code, output))
+
+        ok_all = all(code == 0 for _, code, _ in results)
+        icon = "✅" if ok_all else "❌"
+        summary_lines = [f"{icon} <b>테스트 실행 결과 ({mode})</b>"]
+        for name, code, _ in results:
+            summary_lines.append(f"- {name}: {'OK' if code == 0 else f'FAIL({code})'}")
+        await msg.edit_text("\n".join(summary_lines), parse_mode="HTML")
+
+        detail_lines = [f"🧾 <b>테스트 상세 리포트 ({mode})</b>"]
+        for name, code, output in results:
+            body = output if output else "(no output)"
+            if len(body) > 2500:
+                body = body[:2500] + "\n...(truncated)"
+            detail_lines.append(
+                f"\n<b>[{html.escape(name)}]</b> code={code}\n<pre>{html.escape(body)}</pre>"
+            )
+
+        chunks = split_and_balance_html("\n".join(detail_lines))
+        for chunk in chunks:
+            await update.message.reply_text(chunk, parse_mode="HTML")
 
 
 async def runtests_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -257,6 +313,11 @@ async def _run_analysis(update: Update, query: str):
 
 async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/token — AI 토큰 사용량 조회."""
+    if not await _require_admin(update):
+        return
+    if not await _check_command_cooldown(update, "/token"):
+        return
+
     from news.summarizer import get_token_usage
     usage = get_token_usage()
     health = usage.get("health", {})
@@ -364,6 +425,11 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /theme — 키움 급상승 테마 TOP5 + 이유 + 관련 뉴스 1줄
     (요청 시각 기준 데이터 컷오프 적용)
     """
+    if not await _require_admin(update):
+        return
+    if not await _check_command_cooldown(update, "/theme", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
+        return
+
     from stock.theme_mapper import (
         get_realtime_rising_themes,
         get_theme_cache_age_sec,
@@ -450,6 +516,11 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /report — 최근 7일 이내 평가 완료된 백테스트 성적표 조회
     (명령어 요청 시각 기준)
     """
+    if not await _require_admin(update):
+        return
+    if not await _check_command_cooldown(update, "/report", _DEFAULT_COMMAND_COOLDOWN_SEC):
+        return
+
     msg = await update.message.reply_text("⏳ 백테스트 성적표 조회 중...")
     try:
         from stock.backtest import get_report
@@ -484,6 +555,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     "삼성전자 분석해줘" → "삼성전자" 추출 후 분석
     "뉴스" → 실시간 뉴스 요약
     """
+    if not await _require_admin(update):
+        return
+
     text = update.message.text.strip()
     user_name = update.effective_user.first_name
     _safe_print(f"📩 '{user_name}'님: {text}")

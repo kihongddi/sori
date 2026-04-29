@@ -10,19 +10,22 @@
 #   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
 
 import asyncio
-import calendar
-import json
 import logging
 import os
 import re
 from datetime import time, datetime, timedelta
 from functools import lru_cache, partial
-from pathlib import Path
 from typing import Callable
 from telegram.ext import ContextTypes
 from news.ops_guardrails import build_ops_summary_text as _build_ops_summary_text
 from news.ops_guardrails import ops_inc as _ops_inc
 from news.realtime_alerts import REALTIME_INTERVAL_SECONDS, job_realtime_alerts
+from news.scheduler_state import is_month_end_kst as _is_month_end_kst
+from news.scheduler_state import load_daily_recommendations as _load_daily_recommendations
+from news.scheduler_state import load_monthly_report_state as _load_monthly_report_state
+from news.scheduler_state import record_job_run as _record_job_run
+from news.scheduler_state import save_monthly_report_state as _save_monthly_report_state
+from news.scheduler_state import save_today_recommendations as _save_today_recommendations
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message, send_message_ok, send_status_alert, _split_message
 from utils.market_calendar import is_market_day
@@ -32,79 +35,8 @@ logger = logging.getLogger("sori.scheduler")
 
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
-_DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
-_MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
 _swing_reco_running: bool = False
 _evening_signal_running: bool = False
-
-
-def _load_daily_recommendations() -> dict:
-    try:
-        if _DAILY_RECOMM_PATH.exists():
-            return json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("daily recommendations 로드 실패: %s", e)
-    return {}
-
-
-def _save_daily_recommendations(payload: dict):
-    try:
-        _DAILY_RECOMM_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _DAILY_RECOMM_PATH.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("daily recommendations 저장 실패: %s", e)
-
-
-def _save_today_recommendations(items: list[dict]):
-    key = datetime.now(tz=_KST).strftime("%Y-%m-%d")
-    store = _load_daily_recommendations()
-    store[key] = {
-        "created_at": datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S"),
-        "items": items,
-    }
-    _save_daily_recommendations(store)
-
-
-def _load_monthly_report_state() -> dict:
-    try:
-        if _MONTHLY_REPORT_STATE_PATH.exists():
-            return json.loads(_MONTHLY_REPORT_STATE_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("monthly_report_state 로드 실패: %s", e)
-    return {}
-
-
-def _save_monthly_report_state(state: dict):
-    try:
-        _MONTHLY_REPORT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _MONTHLY_REPORT_STATE_PATH.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("monthly_report_state 저장 실패: %s", e)
-
-
-def _is_month_end_kst(now: datetime) -> bool:
-    last_day = calendar.monthrange(now.year, now.month)[1]
-    return now.day == last_day
-
-def _record_job_run(job_name: str):
-    """정상 스케줄 실행 후 job_state.json에 기록 (boot catch-up 중복 방지)."""
-    path = Path("data/job_state.json")
-    try:
-        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except Exception:
-        state = {}
-    state[job_name] = datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as e:
-        logger.warning("job_state.json 기록 실패 (%s): %s", job_name, e)
 
 
 def _run_sync(func, *args):

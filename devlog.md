@@ -2,6 +2,85 @@
 
 ---
 
+## 2026-04-29 (7)
+
+### 5~10번 안정화 묶음 처리
+
+**변경 파일**
+- `main.py`
+- `telegram_bot/bot.py`
+- `news/scheduler.py`
+- `news/scheduler_state.py`
+- `stock/trade_review.py`
+- `tests/test_trade_review.py`
+- `AGENTS.md`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `py main.py --test`가 운영 봇 PID 정리보다 늦게 처리되어, 테스트 실행만 해도 실행 중인 봇을 종료할 수 있는 위험이 있었음.
+- 텔레그램 명령어 중 `/runtests*`, `/theme`, `/report`, `/token`, 일반 종목 분석은 비용/시간이 드는 작업인데, 관리자 확인과 반복 실행 방지가 약했음.
+- `news/scheduler.py`에 상태 파일 저장/로드 코드가 아직 남아 있어 스케줄러가 계속 비대해지고 있었음.
+- 실제 매매 기록 복기 계획을 진행하려면, 자동 주문 연결 전에 체결 기록 저장 형식과 09~10시 매도 품질 계산 기준을 먼저 고정해야 함.
+
+**핵심 수정 내용**
+- 5번: `main.py`
+  - `--test` 모드를 PID 정리보다 먼저 처리하도록 변경.
+  - 이제 뉴스 테스트 실행은 운영 중인 봇 프로세스를 건드리지 않음.
+- 6번: `telegram_bot/bot.py`
+  - 관리자 채팅 확인 헬퍼를 추가.
+  - `/ping`, `/test`, `/restart`, `/runtests*`, `/report`, `/theme`, `/token`, 일반 메시지 분석을 관리자 채팅에서만 실행하도록 방어.
+- 7번: `telegram_bot/bot.py`
+  - 명령어별 쿨다운을 추가해 같은 명령을 짧은 시간에 반복 실행하지 못하게 함.
+  - `/runtests*`에는 전역 실행 락을 추가해 테스트가 겹쳐 돌아가지 않게 함.
+- 8번: `news/scheduler_state.py`, `news/scheduler.py`
+  - 추천 JSON, 월말 보고 상태, job_state 저장/로드 로직을 `scheduler_state.py`로 분리.
+  - `scheduler.py`는 스케줄 작업 흐름에 더 집중하도록 정리.
+- 9번: `stock/trade_review.py`
+  - 실제 체결 기록 저장용 `TradeExecution` 모델과 `record_execution()` 골격 추가.
+  - 자동 매매/주문 실행은 연결하지 않고, 복기용 입력 저장 구조만 준비.
+- 10번: `stock/trade_review.py`, `tests/test_trade_review.py`, `AGENTS.md`
+  - 09~10시 매도 품질 계산 함수 추가.
+  - 고점 대비 얼마나 낮게 팔았는지, 저점 대비 얼마나 높게 팔았는지, 구간 안에서 어느 위치에 팔았는지 계산.
+  - 매도 품질 계산/체결 정규화 테스트 추가.
+  - `AGENTS.md`에 새 파일 구조와 남은 복기 과제를 반영.
+
+**리스크/롤백 포인트**
+- 관리자 채팅 제한이 강화되어, `TELEGRAM_CHAT_ID`가 잘못 설정되어 있으면 명령어가 거부될 수 있음.
+- 테스트 명령어 쿨다운 때문에 연속 테스트 실행은 몇 초~30초 기다려야 함.
+- `stock/trade_review.py`는 실제 체결내역 자동 수집까지 연결한 것이 아니라, 다음 단계에서 붙일 데이터 그릇과 계산 기준만 준비한 상태임.
+- 문제가 생기면 이번 커밋을 되돌리면 기존 명령어/스케줄러 상태 처리로 복귀 가능.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile main.py telegram_bot\bot.py news\scheduler.py news\scheduler_state.py stock\trade_review.py tests\test_trade_review.py
+# -> 성공
+
+py -m pytest -q
+# -> 22 passed
+
+git diff --check
+# -> 출력 없음
+```
+
+**Handoff**
+- **Done**
+  - 5~10번 안정화 묶음을 한 커밋 범위로 처리.
+  - 테스트 모드가 운영 봇을 종료하지 않도록 순서 수정.
+  - 텔레그램 명령어 관리자 제한, 쿨다운, 테스트 실행 락 추가.
+  - 스케줄러 상태 저장/로드 모듈 분리.
+  - 실제 체결 기록 복기용 DB 모델과 09~10시 매도 품질 계산 함수 추가.
+- **Not done**
+  - 실행 중인 봇 프로세스 재시작은 하지 않음.
+  - 실제 키움 체결내역/주문내역 자동 수집 API 연결은 아직 하지 않음.
+  - 매도 품질 계산과 실제 분봉 윈도우 자동 매칭은 아직 연결하지 않음.
+- **Next top 3**
+  1. 키움 체결/주문내역 조회 API 후보 확인 후 읽기 전용 수집 함수 추가
+  2. 체결 기록과 09~10시 분봉 윈도우 자동 매칭
+  3. `/trades` 또는 `/review` 텔레그램 복기 명령어 추가
+
+---
+
 ## 2026-04-29 (6)
 
 ### 키움 API 미설정 환경 graceful degradation 보강
