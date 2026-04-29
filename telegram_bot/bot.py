@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+from config import TELEGRAM_BOT_TOKEN
 from telegram_bot.sender import send_message
 
 # 한국 종목코드 패턴 (6자리 숫자)
@@ -54,18 +54,6 @@ def _chat_id(update: Update) -> str:
     return str(update.effective_chat.id) if update and update.effective_chat else ""
 
 
-def _is_admin_chat(update: Update) -> bool:
-    return bool(TELEGRAM_CHAT_ID) and _chat_id(update) == str(TELEGRAM_CHAT_ID)
-
-
-async def _require_admin(update: Update) -> bool:
-    if _is_admin_chat(update):
-        return True
-    if update and update.message:
-        await update.message.reply_text("⛔ 이 봇은 관리자 채팅에서만 사용할 수 있어요.")
-    return False
-
-
 async def _check_command_cooldown(
     update: Update,
     name: str,
@@ -98,7 +86,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🤖 <b>소리(SORI) 명령어 안내</b>\n\n"
         "<b>📌 사용 명령어</b>\n"
         "/ping — 봇 상태 확인\n"
-        "/restart — 봇 재시작(관리자)\n"
+        "/restart — 봇 재시작\n"
         "/test — 텔레그램/AI 연결 테스트\n"
         "/runtestsquick — 빠른 테스트\n"
         "/runtestsfull — 전체 테스트\n"
@@ -119,8 +107,6 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /ping 명령어를 받으면 실행돼요.
     봇이 정상 작동 중인지 확인할 때 씁니다.
     """
-    if not await _require_admin(update):
-        return
     await update.message.reply_text("🟢 소리가 잘 듣고 있어요! 정상 작동 중입니다.")
 
 
@@ -128,8 +114,6 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /test — 텔레그램 왕복 + AI 간단 호출 테스트
     """
-    if not await _require_admin(update):
-        return
     if not await _check_command_cooldown(update, "/test", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
 
@@ -170,10 +154,8 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /restart — 봇 프로세스 재시작 (관리자 채팅만 허용)
+    /restart — 봇 프로세스 재시작
     """
-    if not await _require_admin(update):
-        return
     if not await _check_command_cooldown(update, "/restart", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
 
@@ -186,8 +168,6 @@ async def _run_tests_with_mode(update: Update, mode: str):
     """mode: quick | full"""
     from telegram_bot.sender import split_and_balance_html
 
-    if not await _require_admin(update):
-        return
     if not await _check_command_cooldown(update, f"/runtests:{mode}", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
     if _TESTS_LOCK.locked():
@@ -256,7 +236,7 @@ async def _run_tests_with_mode(update: Update, mode: str):
 
 async def runtests_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /runtests — 운영 스모크 + pytest 실행, 결과 리포트 전송 (관리자 전용)
+    /runtests — 운영 스모크 + pytest 실행, 결과 리포트 전송
     """
     # 기존 /runtests는 full과 동일 동작 유지
     await _run_tests_with_mode(update, "full")
@@ -313,8 +293,6 @@ async def _run_analysis(update: Update, query: str):
 
 async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/token — AI 토큰 사용량 조회."""
-    if not await _require_admin(update):
-        return
     if not await _check_command_cooldown(update, "/token"):
         return
 
@@ -425,8 +403,6 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /theme — 키움 급상승 테마 TOP5 + 이유 + 관련 뉴스 1줄
     (요청 시각 기준 데이터 컷오프 적용)
     """
-    if not await _require_admin(update):
-        return
     if not await _check_command_cooldown(update, "/theme", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
 
@@ -516,8 +492,6 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /report — 최근 7일 이내 평가 완료된 백테스트 성적표 조회
     (명령어 요청 시각 기준)
     """
-    if not await _require_admin(update):
-        return
     if not await _check_command_cooldown(update, "/report", _DEFAULT_COMMAND_COOLDOWN_SEC):
         return
 
@@ -555,9 +529,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     "삼성전자 분석해줘" → "삼성전자" 추출 후 분석
     "뉴스" → 실시간 뉴스 요약
     """
-    if not await _require_admin(update):
-        return
-
     text = update.message.text.strip()
     user_name = update.effective_user.first_name
     _safe_print(f"📩 '{user_name}'님: {text}")
@@ -652,7 +623,7 @@ def run_bot(token=None):
                 BotCommand("test", "텔레그램/AI 연결 테스트"),
                 BotCommand("runtestsquick", "빠른 테스트"),
                 BotCommand("runtestsfull", "전체 테스트"),
-                BotCommand("restart", "봇 재시작(관리자)"),
+                BotCommand("restart", "봇 재시작"),
                 BotCommand("report", "백테스트 성적표(최근 7일)"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
                 BotCommand("token", "AI 토큰 사용량"),
