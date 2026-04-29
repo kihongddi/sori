@@ -2,6 +2,66 @@
 
 ---
 
+## 2026-04-29 (4)
+
+### 키움 API 전역 호출 안정화
+
+**변경 파일**
+- `stock/kiwoom_api.py`
+- `tests/test_kiwoom_api_rate_limit.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 여러 스케줄러/분석 작업이 `run_in_executor`로 동시에 키움 API를 호출하면 `_last_call_ts` 갱신이 서로 겹쳐 전역 호출 간격이 깨질 수 있었음.
+- 토큰 발급/무효화도 여러 스레드가 동시에 들어오면 중복 발급이나 상태 꼬임 가능성이 있었음.
+- 기존 429 처리에서는 3회 모두 429가 나와도 빈 body가 성공처럼 반환될 여지가 있었음.
+- Circuit Breaker 상태값도 락 없이 갱신되어 동시 실패 상황에서 카운터/오픈 상태가 흔들릴 수 있었음.
+
+**핵심 수정 내용**
+- `stock/kiwoom_api.py`
+  - `_REST_CALL_LOCK` 추가로 키움 REST 호출을 전역에서 한 줄로 통과시킴.
+  - `_wait_for_call_slot_locked()`를 추가해 REST 호출 락 안에서 `_CALL_INTERVAL`을 보장.
+  - `_TOKEN_LOCK` 추가로 토큰 조회/발급/무효화를 스레드 안전하게 변경.
+  - `_CIRCUIT_LOCK`과 `KiwoomCircuitOpen` 추가로 Circuit Breaker 확인/성공/실패 기록을 분리.
+  - REST 호출 대기 중 앞선 호출이 Circuit Breaker를 열면, 실제 요청 전 다시 확인하고 빠르게 차단하도록 보강.
+  - 429가 3회 연속 발생하면 빈 응답을 성공 처리하지 않고 `RuntimeError`로 실패 처리.
+- `tests/test_kiwoom_api_rate_limit.py`
+  - 동시 호출이 전역 호출 간격을 지키는지 테스트 추가.
+  - 429 재시도 초과 시 예외가 발생하는지 테스트 추가.
+
+**리스크/롤백 포인트**
+- 키움 REST 호출을 직렬화하므로 순간 처리량은 줄어들 수 있음.
+- 대신 429, 토큰 꼬임, 동시 호출 과부하 가능성을 줄여 운영 안정성을 우선함.
+- 너무 느리면 `_CALL_INTERVAL` 또는 호출 캐시/배치 구조를 추가 조정해야 함.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile stock/kiwoom_api.py tests/test_kiwoom_api_rate_limit.py
+# -> 성공
+
+py -m pytest -q
+# -> 17 passed
+
+git diff --check
+# -> 출력 없음
+```
+
+**Handoff**
+- **Done**
+  - 키움 REST 호출, 토큰 상태, Circuit Breaker 상태에 전역 락을 추가해 동시 호출 안정성을 높임.
+  - 429 재시도 초과를 명확한 실패로 처리.
+  - 동시 호출 간격/429 예외 테스트 추가.
+- **Not done**
+  - 실행 중인 봇 프로세스 재시작은 하지 않음. 새 키움 호출 안정화 로직은 다음 재시작부터 적용됨.
+  - API 호출량 자체를 줄이는 추가 캐시는 이번 범위에서 제외함.
+- **Next top 3**
+  1. 봇 재시작 후 키움 429/시간초과/느린 실시간 틱 로그 확인
+  2. 필요 시 `stock/data.py` 레벨의 OHLCV/수급 단기 캐시 추가
+  3. 다음 항목인 `news/scheduler.py` 모듈 분리 진행
+
+---
+
 ## 2026-04-29 (3)
 
 ### 실시간 알림 과부하 완화

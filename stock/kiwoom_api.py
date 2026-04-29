@@ -34,6 +34,9 @@ from config import KIWOOM_APP_KEY, KIWOOM_SECRET_KEY
 # API 호출 간 최소 간격 (429 방지)
 _CALL_INTERVAL = 0.3   # 초
 _last_call_ts: float = 0.0
+_REST_CALL_LOCK = threading.RLock()
+_TOKEN_LOCK = threading.RLock()
+_CIRCUIT_LOCK = threading.RLock()
 
 # Circuit Breaker — 연쇄 실패 방지
 _CIRCUIT_FAILURE_THRESHOLD = 3
@@ -46,6 +49,10 @@ logger = logging.getLogger("sori.stock.kiwoom_api")
 
 _HOST = "https://api.kiwoom.com"
 
+
+class KiwoomCircuitOpen(RuntimeError):
+    """Circuit Breaker가 열린 동안 호출을 빠르게 차단할 때 사용."""
+
 # ─────────────────────────────────────────
 # 토큰 관리
 # ─────────────────────────────────────────
@@ -57,54 +64,57 @@ _token_expires: datetime | None = None
 def _invalidate_token():
     """메모리 토큰 강제 무효화 (인증 오류 시 재발급 유도)."""
     global _token, _token_expires
-    _token = None
-    _token_expires = None
+    with _TOKEN_LOCK:
+        _token = None
+        _token_expires = None
 
 
 def _issue_token() -> str:
     """접근토큰 발급 (au10001). 24시간 유효."""
     global _token, _token_expires
 
-    if not KIWOOM_APP_KEY or not KIWOOM_SECRET_KEY:
-        raise ValueError(
-            "키움 API 키 미설정: KIWOOM_APP_KEY / KIWOOM_SECRET_KEY를 "
-            ".env 파일에 추가해주세요."
+    with _TOKEN_LOCK:
+        if not KIWOOM_APP_KEY or not KIWOOM_SECRET_KEY:
+            raise ValueError(
+                "키움 API 키 미설정: KIWOOM_APP_KEY / KIWOOM_SECRET_KEY를 "
+                ".env 파일에 추가해주세요."
+            )
+
+        res = requests.post(
+            f"{_HOST}/oauth2/token",
+            headers={"Content-Type": "application/json;charset=UTF-8"},
+            json={
+                "grant_type": "client_credentials",
+                "appkey": KIWOOM_APP_KEY,
+                "secretkey": KIWOOM_SECRET_KEY,
+            },
+            timeout=10,
         )
+        res.raise_for_status()
+        body = res.json()
 
-    res = requests.post(
-        f"{_HOST}/oauth2/token",
-        headers={"Content-Type": "application/json;charset=UTF-8"},
-        json={
-            "grant_type": "client_credentials",
-            "appkey": KIWOOM_APP_KEY,
-            "secretkey": KIWOOM_SECRET_KEY,
-        },
-        timeout=10,
-    )
-    res.raise_for_status()
-    body = res.json()
+        if str(body.get("return_code", "-1")) != "0":
+            raise RuntimeError(f"토큰 발급 실패: {body.get('return_msg', body)}")
 
-    if str(body.get("return_code", "-1")) != "0":
-        raise RuntimeError(f"토큰 발급 실패: {body.get('return_msg', body)}")
+        _token = body["token"]
+        # expires_dt: "YYYYMMDDHHMMSS"
+        exp_str = body.get("expires_dt", "")
+        if exp_str:
+            _token_expires = datetime.strptime(exp_str, "%Y%m%d%H%M%S")
+        else:
+            _token_expires = datetime.now() + timedelta(hours=23)
 
-    _token = body["token"]
-    # expires_dt: "YYYYMMDDHHMMSS"
-    exp_str = body.get("expires_dt", "")
-    if exp_str:
-        _token_expires = datetime.strptime(exp_str, "%Y%m%d%H%M%S")
-    else:
-        _token_expires = datetime.now() + timedelta(hours=23)
-
-    logger.info("키움 토큰 발급 완료 (만료: %s)", _token_expires.strftime("%m/%d %H:%M"))
-    return _token
+        logger.info("키움 토큰 발급 완료 (만료: %s)", _token_expires.strftime("%m/%d %H:%M"))
+        return _token
 
 
 def get_token() -> str:
     """유효한 토큰 반환. 만료 1시간 전이면 자동 갱신."""
     global _token, _token_expires
-    if _token and _token_expires and datetime.now() < _token_expires - timedelta(hours=1):
-        return _token
-    return _issue_token()
+    with _TOKEN_LOCK:
+        if _token and _token_expires and datetime.now() < _token_expires - timedelta(hours=1):
+            return _token
+        return _issue_token()
 
 
 # ─────────────────────────────────────────
@@ -137,6 +147,74 @@ def _parse_float(val) -> float:
         return 0.0
 
 
+def _check_circuit(api_id: str) -> None:
+    """Circuit Breaker 상태를 스레드 안전하게 확인한다."""
+    global _circuit_failure_count, _circuit_open
+    with _CIRCUIT_LOCK:
+        if not _circuit_open:
+            return
+        if _time.time() - _circuit_last_failure > _CIRCUIT_RECOVERY_TIMEOUT:
+            _circuit_open = False
+            _circuit_failure_count = 0
+            logger.info("키움 API Circuit Breaker 복구 — 재시도")
+            return
+
+        remaining = int(_CIRCUIT_RECOVERY_TIMEOUT - (_time.time() - _circuit_last_failure))
+        raise KiwoomCircuitOpen(
+            f"키움 API Circuit Breaker OPEN ({api_id}) — {remaining}초 후 복구"
+        )
+
+
+def _mark_call_success() -> None:
+    """성공 호출 후 Circuit Breaker 카운터를 초기화한다."""
+    global _circuit_failure_count
+    with _CIRCUIT_LOCK:
+        _circuit_failure_count = 0
+
+
+def _mark_call_failure(api_id: str, error: Exception) -> None:
+    """실패 호출을 기록하고 임계치 도달 시 Circuit Breaker를 연다."""
+    global _circuit_failure_count, _circuit_last_failure, _circuit_open
+
+    should_alert = False
+    with _CIRCUIT_LOCK:
+        _circuit_failure_count += 1
+        if _circuit_failure_count >= _CIRCUIT_FAILURE_THRESHOLD and not _circuit_open:
+            _circuit_open = True
+            _circuit_last_failure = _time.time()
+            should_alert = True
+            logger.error(
+                "키움 API Circuit Breaker OPEN (%s) — %d회 연속 실패",
+                api_id, _circuit_failure_count,
+            )
+
+    if not should_alert:
+        return
+
+    try:
+        from telegram_bot.sender import send_error_alert
+        send_error_alert(
+            "키움 API 장애",
+            Exception(
+                f"Circuit Breaker OPEN ({api_id})\n"
+                f"→ 네이버 API fallback으로 자동 전환됩니다.\n"
+                f"연속 실패: {_circuit_failure_count}회 | 원인: {error}"
+            ),
+        )
+    except Exception:
+        pass
+
+
+def _wait_for_call_slot_locked() -> None:
+    """REST 호출 락 안에서 전역 호출 간격을 보장한다."""
+    global _last_call_ts
+    now = _time.monotonic()
+    elapsed = now - _last_call_ts
+    if elapsed < _CALL_INTERVAL:
+        _time.sleep(_CALL_INTERVAL - elapsed)
+    _last_call_ts = _time.monotonic()
+
+
 def _call(api_id: str, endpoint: str, data: dict,
           cont_yn: str = "N", next_key: str = "") -> dict:
     """
@@ -144,96 +222,69 @@ def _call(api_id: str, endpoint: str, data: dict,
     - 호출 간격 보장 (429 방지)
     - Circuit Breaker: 3회 연속 실패 시 5분간 차단 → fallback 유도
     """
-    global _last_call_ts, _circuit_failure_count, _circuit_last_failure, _circuit_open
+    _check_circuit(api_id)
 
-    # ── Circuit Breaker 체크 ──────────────────────
-    if _circuit_open:
-        if _time.time() - _circuit_last_failure > _CIRCUIT_RECOVERY_TIMEOUT:
-            _circuit_open = False
-            _circuit_failure_count = 0
-            logger.info("키움 API Circuit Breaker 복구 — 재시도")
-        else:
-            remaining = int(_CIRCUIT_RECOVERY_TIMEOUT - (_time.time() - _circuit_last_failure))
-            raise RuntimeError(
-                f"키움 API Circuit Breaker OPEN ({api_id}) — {remaining}초 후 복구"
-            )
-
-    # ── Rate Limit 간격 보장 ──────────────────────
-    elapsed = _time.time() - _last_call_ts
-    if elapsed < _CALL_INTERVAL:
-        _time.sleep(_CALL_INTERVAL - elapsed)
-    _last_call_ts = _time.time()
-
-    token = get_token()
-    headers = {
-        "Content-Type": "application/json;charset=UTF-8",
-        "authorization": f"Bearer {token}",
-        "cont-yn": cont_yn,
-        "next-key": next_key,
-        "api-id": api_id,
-    }
     try:
-        for _attempt in range(3):
-            res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
-            if res.status_code == 429:
-                wait = int(res.headers.get("Retry-After", "3"))
-                logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/3]", api_id, wait, _attempt + 1)
-                _time.sleep(min(wait, 10))
-                continue
-            res.raise_for_status()
-            body = res.json()
+        with _REST_CALL_LOCK:
+            _check_circuit(api_id)
+            token = get_token()
+            headers = {
+                "Content-Type": "application/json;charset=UTF-8",
+                "authorization": f"Bearer {token}",
+                "cont-yn": cont_yn,
+                "next-key": next_key,
+                "api-id": api_id,
+            }
+            last_response = None
 
-            rc = str(body.get("return_code"))
-            msg = str(body.get("return_msg", ""))
+            for _attempt in range(3):
+                _wait_for_call_slot_locked()
+                res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
+                last_response = res
+                if res.status_code == 429:
+                    wait = int(res.headers.get("Retry-After", "3"))
+                    logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/3]", api_id, wait, _attempt + 1)
+                    if _attempt >= 2:
+                        raise RuntimeError(f"키움 API 429 Rate Limit 재시도 초과 ({api_id})")
+                    _time.sleep(min(wait, 10))
+                    continue
 
-            # 키움 인증 토큰 만료/무효(8005) 시 1회 이상 즉시 재발급 후 재시도
-            if ("8005" in msg or "Token이 유효하지 않습니다" in msg) and _attempt < 2:
-                logger.warning("키움 토큰 무효 감지 (%s) — 토큰 재발급 후 재시도 [%d/3]", api_id, _attempt + 1)
-                _invalidate_token()
-                token = get_token()
-                headers["authorization"] = f"Bearer {token}"
-                _time.sleep(0.2)
-                continue
+                res.raise_for_status()
+                body = res.json()
 
-            # return_code는 http 200이어도 실패일 수 있으므로 성공/실패 모두 body 유지
-            break
-        # loop 내에서 body가 반드시 세팅되지만, 정적 분석기 호환용 기본값 보강
-        body = locals().get("body", {})
+                rc = str(body.get("return_code"))
+                msg = str(body.get("return_msg", ""))
 
-        rc = body.get("return_code")
-        if str(rc) not in ("0", "None"):
-            logger.warning("키움 API %s 오류: [%s] %s", api_id, rc, body.get("return_msg", ""))
+                # 키움 인증 토큰 만료/무효(8005) 시 1회 이상 즉시 재발급 후 재시도
+                if ("8005" in msg or "Token이 유효하지 않습니다" in msg) and _attempt < 2:
+                    logger.warning("키움 토큰 무효 감지 (%s) — 토큰 재발급 후 재시도 [%d/3]", api_id, _attempt + 1)
+                    _invalidate_token()
+                    token = get_token()
+                    headers["authorization"] = f"Bearer {token}"
+                    _time.sleep(0.2)
+                    continue
 
-        # 연속조회 키를 헤더에서 body로 병합 (편의)
-        for hk in ("cont-yn", "next-key"):
-            if hk in res.headers:
-                body[hk] = res.headers[hk]
+                # return_code는 http 200이어도 실패일 수 있으므로 성공/실패 모두 body 유지
+                break
+            else:
+                raise RuntimeError(f"키움 API 응답 처리 실패 ({api_id})")
 
-        # 성공 → Circuit Breaker 리셋
-        _circuit_failure_count = 0
-        return body
+            rc = body.get("return_code")
+            if str(rc) not in ("0", "None"):
+                logger.warning("키움 API %s 오류: [%s] %s", api_id, rc, body.get("return_msg", ""))
 
+            # 연속조회 키를 헤더에서 body로 병합 (편의)
+            if last_response is not None:
+                for hk in ("cont-yn", "next-key"):
+                    if hk in last_response.headers:
+                        body[hk] = last_response.headers[hk]
+
+            # 성공 → Circuit Breaker 리셋
+            _mark_call_success()
+            return body
     except Exception as e:
-        _circuit_failure_count += 1
-        if _circuit_failure_count >= _CIRCUIT_FAILURE_THRESHOLD:
-            _circuit_open = True
-            _circuit_last_failure = _time.time()
-            logger.error(
-                "키움 API Circuit Breaker OPEN (%s) — %d회 연속 실패",
-                api_id, _circuit_failure_count,
-            )
-            try:
-                from telegram_bot.sender import send_error_alert
-                send_error_alert(
-                    "키움 API 장애",
-                    Exception(
-                        f"Circuit Breaker OPEN ({api_id})\n"
-                        f"→ 네이버 API fallback으로 자동 전환됩니다.\n"
-                        f"연속 실패: {_circuit_failure_count}회 | 원인: {e}"
-                    ),
-                )
-            except Exception:
-                pass
+        if not isinstance(e, KiwoomCircuitOpen):
+            _mark_call_failure(api_id, e)
         raise
 
 
