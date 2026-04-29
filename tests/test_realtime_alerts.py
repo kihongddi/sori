@@ -1,42 +1,42 @@
-from news import scheduler
+from news import realtime_alerts
 from stock import short_squeeze
 
 
 def test_next_realtime_fear_batch_rotates_without_duplicates():
-    old_cursor = scheduler._realtime_fear_cursor
-    old_batch_size = scheduler._REALTIME_FEAR_BATCH_SIZE
-    old_loan_n = scheduler._REALTIME_FEAR_LOAN_N
+    old_cursor = realtime_alerts._realtime_fear_cursor
+    old_batch_size = realtime_alerts._REALTIME_FEAR_BATCH_SIZE
+    old_loan_n = realtime_alerts._REALTIME_FEAR_LOAN_N
     try:
-        scheduler._realtime_fear_cursor = 0
-        scheduler._REALTIME_FEAR_BATCH_SIZE = 3
-        scheduler._REALTIME_FEAR_LOAN_N = 5
+        realtime_alerts._realtime_fear_cursor = 0
+        realtime_alerts._REALTIME_FEAR_BATCH_SIZE = 3
+        realtime_alerts._REALTIME_FEAR_LOAN_N = 5
         loans = [{"code": f"{i:06d}"} for i in range(5)]
 
-        first = scheduler._next_realtime_fear_batch(loans)
-        second = scheduler._next_realtime_fear_batch(loans)
+        first = realtime_alerts._next_realtime_fear_batch(loans)
+        second = realtime_alerts._next_realtime_fear_batch(loans)
 
         assert [x["code"] for x in first] == ["000000", "000001", "000002"]
         assert [x["code"] for x in second] == ["000003", "000004", "000000"]
     finally:
-        scheduler._realtime_fear_cursor = old_cursor
-        scheduler._REALTIME_FEAR_BATCH_SIZE = old_batch_size
-        scheduler._REALTIME_FEAR_LOAN_N = old_loan_n
+        realtime_alerts._realtime_fear_cursor = old_cursor
+        realtime_alerts._REALTIME_FEAR_BATCH_SIZE = old_batch_size
+        realtime_alerts._REALTIME_FEAR_LOAN_N = old_loan_n
 
 
 def test_next_realtime_fear_batch_small_pool_has_no_duplicates():
-    old_cursor = scheduler._realtime_fear_cursor
-    old_batch_size = scheduler._REALTIME_FEAR_BATCH_SIZE
+    old_cursor = realtime_alerts._realtime_fear_cursor
+    old_batch_size = realtime_alerts._REALTIME_FEAR_BATCH_SIZE
     try:
-        scheduler._realtime_fear_cursor = 0
-        scheduler._REALTIME_FEAR_BATCH_SIZE = 8
+        realtime_alerts._realtime_fear_cursor = 0
+        realtime_alerts._REALTIME_FEAR_BATCH_SIZE = 8
         loans = [{"code": "000001"}, {"code": "000002"}]
 
-        batch = scheduler._next_realtime_fear_batch(loans)
+        batch = realtime_alerts._next_realtime_fear_batch(loans)
 
         assert [x["code"] for x in batch] == ["000001", "000002"]
     finally:
-        scheduler._realtime_fear_cursor = old_cursor
-        scheduler._REALTIME_FEAR_BATCH_SIZE = old_batch_size
+        realtime_alerts._realtime_fear_cursor = old_cursor
+        realtime_alerts._REALTIME_FEAR_BATCH_SIZE = old_batch_size
 
 
 def test_short_squeeze_uses_injected_loans_and_scan_limit(monkeypatch):

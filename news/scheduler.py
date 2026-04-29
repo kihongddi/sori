@@ -15,12 +15,14 @@ import json
 import logging
 import os
 import re
-import time as _time_module
 from datetime import time, datetime, timedelta
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Callable
 from telegram.ext import ContextTypes
+from news.ops_guardrails import build_ops_summary_text as _build_ops_summary_text
+from news.ops_guardrails import ops_inc as _ops_inc
+from news.realtime_alerts import REALTIME_INTERVAL_SECONDS, job_realtime_alerts
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message, send_message_ok, send_status_alert, _split_message
 from utils.market_calendar import is_market_day
@@ -30,38 +32,10 @@ logger = logging.getLogger("sori.scheduler")
 
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
-_REALTIME_INTERVAL_SECONDS = 120  # 로컬 운영 기준: 2분 간격
 _DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
-_REALTIME_ALERT_STATE_PATH = Path("data/realtime_alert_state.json")
 _MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
-_ops_counters: dict[str, dict[str, int]] = {}
 _swing_reco_running: bool = False
 _evening_signal_running: bool = False
-_realtime_alert_running: bool = False
-
-
-def _ops_day_key(now: datetime | None = None) -> str:
-    now = now or datetime.now(tz=_KST)
-    today = now.date()
-    for old in list(_ops_counters.keys()):
-        try:
-            old_date = datetime.strptime(str(old), "%Y-%m-%d").date()
-            if (today - old_date).days > 30:
-                del _ops_counters[old]
-        except Exception:
-            del _ops_counters[old]
-    return now.strftime("%Y-%m-%d")
-
-
-def _ops_inc(counter: str, amount: int = 1) -> None:
-    day = _ops_day_key()
-    box = _ops_counters.setdefault(day, {})
-    box[counter] = int(box.get(counter, 0)) + int(amount)
-
-
-def _ops_get(counter: str, day: str | None = None) -> int:
-    day_key = day or _ops_day_key()
-    return int(_ops_counters.get(day_key, {}).get(counter, 0))
 
 
 def _load_daily_recommendations() -> dict:
@@ -1102,21 +1076,6 @@ def _get_latest_news_age_sec(limit: int = 1) -> int | None:
     return max(0, age)
 
 
-def _build_ops_summary_text() -> str:
-    day = _ops_day_key()
-    return (
-        f"🧪 <b>[운영 가드레일 요약]</b> {day}\n"
-        f"- digest 스키마 불일치: {_ops_get('digest_schema_mismatch')}\n"
-        f"- digest 빈 issues 경고: {_ops_get('digest_empty_issues_alert')}\n"
-        f"- 뉴스 신선도 경고: {_ops_get('news_stale_alert')}\n"
-        f"- 반영률 경고: {_ops_get('news_reflection_alert')}\n"
-        f"- 테마 뉴스 수집 실패: {_ops_get('theme_news_collect_fail')}\n"
-        f"- 종목 뉴스 수집 실패: {_ops_get('stock_news_collect_fail')}\n"
-        f"- 실시간 느린 틱: {_ops_get('realtime_slow_tick')}\n"
-        f"- 실시간 겹침 스킵: {_ops_get('realtime_overlap_skip')}"
-    )
-
-
 def _get_news_after_1530(name: str, theme: str = "", limit: int = 300) -> list[dict]:
     """당일 15:30 이후 뉴스 중 종목/테마 관련 기사만 필터."""
     from news.news_db import get_news_since
@@ -1320,194 +1279,6 @@ def _get_today_str() -> str:
     return datetime.now(tz=_KST).strftime("%Y-%m-%d (%a)")
 
 
-# ─────────────────────────────────────────
-# 실시간 알림 (ETF 괴리율 / 공포지수 / 쇼트스퀴즈)
-# ─────────────────────────────────────────
-
-# ETF: 여전히 잦은 편 → 상위 1개만, 약한 괴리(info)는 알림 생략, 쿨다운 연장
-_REALTIME_ETF_TOP_N = 1
-_REALTIME_ETF_COOLDOWN_MULT = 6.0
-_REALTIME_ETF_MIN_GAP_PCT_ABS = 3.0
-_REALTIME_ETF_MAX_ALERTS_PER_DAY = 2
-# 실시간 잡은 2분마다 돌지만, 무거운 키움 스캔은 TTL/분할로 숨을 쉬게 한다.
-_REALTIME_ETF_SCAN_INTERVAL_SEC = 180
-_REALTIME_LOAN_CACHE_TTL_SEC = 900
-_REALTIME_FEAR_SCAN_INTERVAL_SEC = 240
-_REALTIME_SHORT_SQ_SCAN_INTERVAL_SEC = 900
-# 공포: 한 번에 50종을 모두 분석하지 않고 작은 묶음으로 회전 스캔한다.
-_REALTIME_FEAR_LOAN_N = 40
-_REALTIME_FEAR_BATCH_SIZE = 8
-_REALTIME_FEAR_Z_MIN = 2.5
-_REALTIME_FEAR_MAX_PER_TICK = 2
-_REALTIME_SHORT_SQ_SCAN_LIMIT = 20
-
-_alert_last_sent: dict[str, datetime] = {}
-_alert_daily_count: dict[str, dict[str, int]] = {}
-_alert_state_loaded = False
-_realtime_cache: dict[str, tuple[float, object]] = {}
-_realtime_last_scan: dict[str, datetime] = {}
-_realtime_fear_cursor: int = 0
-
-
-async def _run_realtime_cached(cache_key: str, ttl_sec: int, func: Callable, *args):
-    """무거운 실시간 스캔 결과를 짧게 재사용해 키움 API 호출량을 줄인다."""
-    now_mono = _time_module.monotonic()
-    cached = _realtime_cache.get(cache_key)
-    if cached and now_mono - cached[0] < ttl_sec:
-        _ops_inc("realtime_cache_hit")
-        return cached[1]
-
-    value = await _run_sync(func, *args)
-    _realtime_cache[cache_key] = (now_mono, value)
-    _ops_inc("realtime_cache_miss")
-    return value
-
-
-def _is_realtime_scan_due(bucket: str, now: datetime, interval_sec: int) -> bool:
-    """각 실시간 하위 스캔별 최소 간격을 둬 한 틱에 모든 일을 몰지 않는다."""
-    last = _realtime_last_scan.get(bucket)
-    if last and (now - last).total_seconds() < interval_sec:
-        return False
-    _realtime_last_scan[bucket] = now
-    return True
-
-
-def _next_realtime_fear_batch(loans: list[dict]) -> list[dict]:
-    """대차 상위 후보를 작은 묶음으로 나눠 다음 틱에서 이어서 본다."""
-    global _realtime_fear_cursor
-    if not loans:
-        return []
-
-    pool = list(loans[:_REALTIME_FEAR_LOAN_N])
-    if not pool:
-        return []
-    if len(pool) <= _REALTIME_FEAR_BATCH_SIZE:
-        _realtime_fear_cursor = 0
-        return pool
-
-    start = _realtime_fear_cursor % len(pool)
-    end = start + _REALTIME_FEAR_BATCH_SIZE
-    batch = pool[start:end]
-    if len(batch) < _REALTIME_FEAR_BATCH_SIZE:
-        batch.extend(pool[: _REALTIME_FEAR_BATCH_SIZE - len(batch)])
-    _realtime_fear_cursor = (start + _REALTIME_FEAR_BATCH_SIZE) % len(pool)
-    return batch
-
-
-def _load_realtime_alert_state() -> None:
-    global _alert_state_loaded, _alert_last_sent, _alert_daily_count
-    if _alert_state_loaded:
-        return
-    _alert_state_loaded = True
-    if not _REALTIME_ALERT_STATE_PATH.exists():
-        return
-    try:
-        data = json.loads(_REALTIME_ALERT_STATE_PATH.read_text(encoding="utf-8"))
-        raw_last = data.get("last_sent", {}) if isinstance(data, dict) else {}
-        raw_daily = data.get("daily_count", {}) if isinstance(data, dict) else {}
-        if isinstance(raw_daily, dict):
-            for bucket, by_day in raw_daily.items():
-                if isinstance(by_day, dict):
-                    _alert_daily_count[str(bucket)] = {
-                        str(day): int(cnt) for day, cnt in by_day.items()
-                    }
-        if isinstance(raw_last, dict):
-            for key, ts in raw_last.items():
-                try:
-                    dt = datetime.fromisoformat(str(ts))
-                    if dt.tzinfo is None:
-                        dt = _KST.localize(dt)
-                    else:
-                        dt = dt.astimezone(_KST)
-                    _alert_last_sent[str(key)] = dt
-                except Exception:
-                    continue
-    except Exception as e:
-        logger.warning("realtime alert state 로드 실패: %s", e)
-
-
-def _save_realtime_alert_state() -> None:
-    try:
-        _REALTIME_ALERT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "updated_at": datetime.now(tz=_KST).isoformat(),
-            "last_sent": {k: v.isoformat() for k, v in _alert_last_sent.items()},
-            "daily_count": _alert_daily_count,
-        }
-        _REALTIME_ALERT_STATE_PATH.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("realtime alert state 저장 실패: %s", e)
-
-# 신호 중요도별 쿨다운(분)
-_COOLDOWN_BY_IMPORTANCE = {
-    "strong": 7,   # 강신호/급변
-    "normal": 15,  # 일반 신호
-    "info": 30,    # 정보성
-}
-
-
-def _get_importance_by_etf_gap(gap_pct_abs: float, threshold: float) -> str:
-    if gap_pct_abs >= threshold * 2.0:
-        return "strong"
-    if gap_pct_abs >= threshold * 1.3:
-        return "normal"
-    return "info"
-
-
-def _get_importance_by_fear_z(z_score: float) -> str:
-    if z_score >= 4.5:
-        return "strong"
-    if z_score >= 3.5:
-        return "normal"
-    return "info"
-
-
-def _get_importance_by_squeeze(change_pct: float, volume_ratio: float) -> str:
-    if change_pct >= 10 or volume_ratio >= 5:
-        return "strong"
-    if change_pct >= 5 or volume_ratio >= 3:
-        return "normal"
-    return "info"
-
-
-def _should_alert(key: str, now: datetime, cooldown_minutes: int) -> bool:
-    """동일 알림은 쿨다운 시간 동안 중복 전송 방지."""
-    _load_realtime_alert_state()
-    last = _alert_last_sent.get(key)
-    if not last:
-        return True
-    return (now - last) > timedelta(minutes=cooldown_minutes)
-
-
-def _today_key(now: datetime) -> str:
-    return now.strftime("%Y-%m-%d")
-
-
-def _daily_count(bucket: str, now: datetime) -> int:
-    _load_realtime_alert_state()
-    return int(_alert_daily_count.get(bucket, {}).get(_today_key(now), 0))
-
-
-def _inc_daily_count(bucket: str, now: datetime) -> None:
-    _load_realtime_alert_state()
-    day = _today_key(now)
-    box = _alert_daily_count.setdefault(bucket, {})
-    box[day] = int(box.get(day, 0)) + 1
-    _save_realtime_alert_state()
-
-
-def _already_alerted_today(key: str, now: datetime) -> bool:
-    """재시작/상태누락 상황에서도 '종목당 하루 1회'를 강제."""
-    _load_realtime_alert_state()
-    last = _alert_last_sent.get(key)
-    if not last:
-        return False
-    return last.astimezone(_KST).date() == now.date()
-
-
 def _is_adaptive_weight_meaningful(w: dict, w7: dict) -> bool:
     """학습 신호가 없으면(전부 1.0) 가중치 메시지를 생략한다."""
     keys = ("news", "flow", "quant", "theme")
@@ -1521,154 +1292,6 @@ def _is_adaptive_weight_meaningful(w: dict, w7: dict) -> bool:
         if abs(now_v - prev_v) >= 0.005:
             return True
     return False
-
-
-async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
-    """
-    2분마다 실행 — 장중(08:00~20:00) 평일에만 동작.
-    1) ETF NAV: 3분 간격, 괴리 강도 strong만
-    2) 공포지수: 대차 상위 후보를 8종씩 회전 분석
-    3) 쇼트 스퀴즈: 15분 간격, 대차 캐시 재사용 + 후보 수 제한
-    """
-    global _realtime_alert_running
-    if _realtime_alert_running:
-        _ops_inc("realtime_overlap_skip")
-        logger.info("job_realtime_alerts 스킵: 이전 실행이 아직 진행 중")
-        return
-
-    _realtime_alert_running = True
-    started = _time_module.monotonic()
-    now = datetime.now(tz=_KST)
-    try:
-        logger.info("[로컬] job_realtime_alerts 시작")
-        if now.weekday() not in _WEEKDAYS:
-            return
-        if not is_market_day(now):
-            return
-        if not (time(8, 0) <= now.time() <= time(20, 0)):
-            return
-
-        loans: list[dict] | None = None
-
-        # 1. ETF NAV 괴리율: 별도 최소 간격을 두고 스캔한다.
-        if _is_realtime_scan_due("etf", now, _REALTIME_ETF_SCAN_INTERVAL_SEC):
-            try:
-                from stock.etf_nav import scan_etf_arbitrage
-                etfs = await _run_realtime_cached("etf_arbitrage", 60, scan_etf_arbitrage)
-                for etf in list(etfs or [])[:_REALTIME_ETF_TOP_N]:
-                    key = f"etf:{etf['code']}"
-                    gap_abs = abs(float(etf.get("gap_pct", 0) or 0))
-                    threshold = float(etf.get("threshold", 1.0) or 1.0)
-                    level = _get_importance_by_etf_gap(gap_abs, threshold)
-                    if level != "strong":
-                        continue
-                    if gap_abs < _REALTIME_ETF_MIN_GAP_PCT_ABS:
-                        continue
-                    if _daily_count("etf", now) >= _REALTIME_ETF_MAX_ALERTS_PER_DAY:
-                        break
-                    cooldown = max(
-                        180,
-                        int(_COOLDOWN_BY_IMPORTANCE[level] * _REALTIME_ETF_COOLDOWN_MULT + 0.5),
-                    )
-                    if _should_alert(key, now, cooldown):
-                        await _run_sync(send_message,
-                            f"[알림] ETF NAV 괴리율 ({etf['threshold']:.1f}% 기준, {level}, {cooldown}분 쿨다운)\n"
-                            f"{etf['name']}({etf['code']}) | {etf['direction']}\n"
-                            f"현재가: {etf['price']:,}원 | NAV: {etf['nav']:,}원 | 괴리율: {etf['gap_pct']:+.2f}%"
-                        )
-                        _alert_last_sent[key] = now
-                        _inc_daily_count("etf", now)
-                        _save_realtime_alert_state()
-            except Exception as e:
-                logger.warning("ETF 알림 오류: %s", e)
-
-        # 2. 공포지수: 대차 리스트는 15분 캐시, 분석은 8종씩 회전.
-        if _is_realtime_scan_due("fear", now, _REALTIME_FEAR_SCAN_INTERVAL_SEC):
-            try:
-                from stock.short_squeeze import get_securities_loan_by_stock, analyze_fear_index
-                loans = await _run_realtime_cached(
-                    "securities_loan_by_stock",
-                    _REALTIME_LOAN_CACHE_TTL_SEC,
-                    get_securities_loan_by_stock,
-                )
-                alerted = 0
-                for s in _next_realtime_fear_batch(list(loans or [])):
-                    analysis = await _run_sync(analyze_fear_index, s["code"])
-                    if analysis.get("z_score", 0) < _REALTIME_FEAR_Z_MIN:
-                        continue
-                    key = f"fear:{s['code']}"
-                    z = float(analysis.get("z_score", 0) or 0)
-                    level = _get_importance_by_fear_z(z)
-                    cooldown = _COOLDOWN_BY_IMPORTANCE[level]
-                    if _daily_count(key, now) >= 1 or _already_alerted_today(key, now):
-                        continue
-                    if _should_alert(key, now, cooldown):
-                        label = "폭발" if z >= 3.0 else "주의"
-                        await _run_sync(send_message,
-                            f"[알림] 공포/변동성 {label} (Z-Score, {level}, {cooldown}분 쿨다운)\n"
-                            f"{_market_tag(s.get('name',''), s.get('code',''), s)} {s['name']}({s['code']}) | Z-Score: {analysis['z_score']}\n"
-                            f"ATR(20): {analysis['atr_20']:,}원 | 당일TR: {analysis['today_tr']:,}원\n"
-                            f"신호: {analysis['signal']}"
-                        )
-                        _alert_last_sent[key] = now
-                        _inc_daily_count(key, now)
-                        _save_realtime_alert_state()
-                        alerted += 1
-                        if alerted >= _REALTIME_FEAR_MAX_PER_TICK:
-                            break
-            except Exception as e:
-                logger.warning("공포지수 알림 오류: %s", e)
-
-        # 3. 쇼트 스퀴즈 후보: 15분 간격 + 대차 캐시 재사용 + 후보 20종 제한.
-        if _is_realtime_scan_due("short_squeeze", now, _REALTIME_SHORT_SQ_SCAN_INTERVAL_SEC):
-            try:
-                from stock.short_squeeze import get_securities_loan_by_stock, get_short_squeeze_candidates
-                if loans is None:
-                    loans = await _run_realtime_cached(
-                        "securities_loan_by_stock",
-                        _REALTIME_LOAN_CACHE_TTL_SEC,
-                        get_securities_loan_by_stock,
-                    )
-                candidates = await _run_sync(
-                    partial(
-                        get_short_squeeze_candidates,
-                        top_n=3,
-                        loan_stocks=list(loans or []),
-                        scan_limit=_REALTIME_SHORT_SQ_SCAN_LIMIT,
-                    )
-                )
-                for c in candidates:
-                    if _daily_count("sq", now) >= 2:
-                        break
-                    key = f"sq:{c['code']}"
-                    change_pct = float(c.get("change_pct", 0) or 0)
-                    volume_ratio = float(c.get("volume_ratio", 0) or 0)
-                    level = _get_importance_by_squeeze(change_pct, volume_ratio)
-                    if level != "strong":
-                        continue
-                    if change_pct < 8.0 or volume_ratio < 4.0:
-                        continue
-                    cooldown = max(180, _COOLDOWN_BY_IMPORTANCE[level] * 4)
-                    if _should_alert(key, now, cooldown):
-                        await _run_sync(send_message,
-                            f"[알림] 쇼트 스퀴즈 후보 (3조건, {level}, {cooldown}분 쿨다운)\n"
-                            f"{_market_tag(c.get('name',''), c.get('code',''), c)} {c['name']}({c['code']}) | +{c['change_pct']}% | 거래량 {c['volume_ratio']}x\n"
-                            f"대차잔고: {c['balance_qty']:,}주 | 공매도: {c.get('shorts_qty', 0):,}주"
-                        )
-                        _alert_last_sent[key] = now
-                        _inc_daily_count("sq", now)
-                        _save_realtime_alert_state()
-            except Exception as e:
-                logger.warning("숏스퀴즈 알림 오류: %s", e)
-    finally:
-        elapsed = _time_module.monotonic() - started
-        if elapsed > _REALTIME_INTERVAL_SECONDS:
-            _ops_inc("realtime_slow_tick")
-            logger.warning("job_realtime_alerts 느린 실행: %.1f초", elapsed)
-        else:
-            logger.info("job_realtime_alerts 완료: %.1f초", elapsed)
-        _realtime_alert_running = False
-
 
 async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
     """매일 10:00 — (1) 매월 25일 다음 달 공휴일 갱신, (2) 내일 휴장일이면 안내."""
@@ -1894,7 +1517,7 @@ def setup_jobs(application):
     # v2.0: 단일 로컬 인스턴스 — 전체 기능 등록
     job_queue.run_repeating(
         job_realtime_alerts,
-        interval=_REALTIME_INTERVAL_SECONDS,
+        interval=REALTIME_INTERVAL_SECONDS,
         first=10,
         name="실시간알림",
         job_kwargs={"max_instances": 2, "coalesce": True, "misfire_grace_time": 60},

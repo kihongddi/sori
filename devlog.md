@@ -2,6 +2,68 @@
 
 ---
 
+## 2026-04-29 (5)
+
+### 스케줄러 실시간 알림 모듈 분리
+
+**변경 파일**
+- `news/scheduler.py`
+- `news/realtime_alerts.py`
+- `news/ops_guardrails.py`
+- `tests/test_realtime_alerts.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `news/scheduler.py`가 정해진 시간에 일을 등록하는 역할과 실시간 알림 세부 로직을 함께 들고 있어 파일이 지나치게 커졌음.
+- 실시간 알림은 ETF NAV 괴리, 공포지수, 쇼트스퀴즈, 캐시, 중복 방지 상태까지 포함해 변경 위험이 큰 영역이라 별도 모듈로 분리하는 편이 안전함.
+- 운영 가드레일 카운터는 스케줄러 작업과 실시간 알림 작업이 같이 쓰므로 공용 모듈로 빼야 카운트가 한곳에 모임.
+
+**핵심 수정 내용**
+- `news/realtime_alerts.py`
+  - 실시간 알림 실행 함수와 관련 상수/캐시/쿨다운/상태 저장 로직을 `scheduler.py`에서 분리.
+  - 기존 2분 간격 알림, ETF/공포지수/쇼트스퀴즈 제한, 중복 알림 방지 동작은 유지.
+- `news/ops_guardrails.py`
+  - 운영 카운터 증가/조회와 요약 메시지 생성을 공용 모듈로 분리.
+  - `scheduler.py`와 `realtime_alerts.py`가 같은 카운터 함수를 바라보도록 정리.
+- `news/scheduler.py`
+  - 실시간 알림 내부 구현을 제거하고, 스케줄 등록부에서 새 모듈의 `job_realtime_alerts`와 `REALTIME_INTERVAL_SECONDS`를 사용.
+  - 마감 운영 요약은 새 `ops_guardrails` 모듈의 요약 함수를 사용.
+- `tests/test_realtime_alerts.py`
+  - 실시간 알림 배치 테스트가 새 `news.realtime_alerts` 모듈을 직접 검증하도록 수정.
+
+**리스크/롤백 포인트**
+- 기능 이동이 주된 변경이라 의도한 동작 변화는 없음.
+- 다만 모듈 import 경로가 바뀌었으므로, 실행 환경에서 `news.realtime_alerts` import 오류가 나면 이번 커밋을 되돌리면 됨.
+- 이번에는 실시간 알림과 운영 카운터만 분리했고, 07:00/12:00/15:00/월말 보고 작업까지 전부 나누는 대분리는 아직 하지 않음.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile news\scheduler.py news\realtime_alerts.py news\ops_guardrails.py tests\test_realtime_alerts.py
+# -> 성공
+
+py -m pytest -q
+# -> 17 passed
+
+git diff --check
+# -> 출력 없음
+```
+
+**Handoff**
+- **Done**
+  - 실시간 알림 로직을 `news/realtime_alerts.py`로 분리.
+  - 운영 가드레일 카운터를 `news/ops_guardrails.py`로 분리.
+  - 기존 실시간 알림 테스트를 새 모듈 기준으로 연결.
+- **Not done**
+  - 실행 중인 봇 프로세스 재시작은 하지 않음. 새 구조는 다음 재시작부터 적용됨.
+  - `scheduler.py`의 모든 시간대별 작업을 각각 별도 파일로 쪼개는 작업은 이번 범위에서 제외.
+- **Next top 3**
+  1. 봇 재시작 후 `job_realtime_alerts` import/실행 로그 확인
+  2. 다음 단계에서 07:00 아침 브리핑과 15:00 추천 작업을 별도 모듈로 추가 분리 검토
+  3. Gemini 할당량 문제 또는 키움 없는 환경 graceful degradation 개선 진행
+
+---
+
 ## 2026-04-29 (4)
 
 ### 키움 API 전역 호출 안정화
