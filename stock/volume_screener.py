@@ -12,6 +12,16 @@ import logging
 from stock import kiwoom_api as kw
 
 logger = logging.getLogger("sori.stock.volume_screener")
+_KIWOOM_SKIP_LOGGED: set[str] = set()
+
+
+def _kiwoom_ready(feature: str) -> bool:
+    if kw.is_configured():
+        return True
+    if feature not in _KIWOOM_SKIP_LOGGED:
+        logger.info("키움 API 미설정 — %s 스킵", feature)
+        _KIWOOM_SKIP_LOGGED.add(feature)
+    return False
 
 
 def scan_volume_surge(market: str = "000", sort_tp: str = "1", qty_tp: str = "5",
@@ -20,6 +30,9 @@ def scan_volume_surge(market: str = "000", sort_tp: str = "1", qty_tp: str = "5"
     ka10023 — 거래량급증요청.
     반환: [{code, name, price, change_pct, prev_volume, now_volume, surge_qty, surge_ratio}, ...]
     """
+    if not _kiwoom_ready("거래량 급증 조회"):
+        return []
+
     try:
         items = kw._call_all(
             "ka10023", "/api/dostk/rkinfo",
@@ -62,6 +75,9 @@ def scan_volume_record(market: str = "000", cycle: str = "5", qty_tp: str = "5",
     ka10024 — 거래량갱신요청 (신고가/신저가 갱신).
     반환: [{code, name, price, change_pct, prev_volume, now_volume, sell_bid, buy_bid}, ...]
     """
+    if not _kiwoom_ready("거래량 갱신 조회"):
+        return []
+
     try:
         items = kw._call_all(
             "ka10024", "/api/dostk/stkinfo",
@@ -113,6 +129,9 @@ def filter_no_news(candidates: list[dict], hours: int = 1) -> list[dict]:
 
 def filter_strong_buy_ratio(candidates: list[dict], min_ratio: float = 65.0) -> list[dict]:
     """매수호가잔량 우위 필터링 (ka10004 호가잔량 조회)."""
+    if not _kiwoom_ready("호가잔량 조회"):
+        return []
+
     results = []
     for c in candidates:
         try:

@@ -14,6 +14,16 @@ logger = logging.getLogger("sori.stock.theme_mapper")
 
 _theme_cache: list[dict] = []
 _theme_cache_ts: float = 0.0
+_KIWOOM_SKIP_LOGGED: set[str] = set()
+
+
+def _kiwoom_ready(feature: str) -> bool:
+    if kw.is_configured():
+        return True
+    if feature not in _KIWOOM_SKIP_LOGGED:
+        logger.info("키움 API 미설정 — %s 스킵", feature)
+        _KIWOOM_SKIP_LOGGED.add(feature)
+    return False
 
 
 def search_themes(keyword: str = "", date_tp: str = "10", sort_by: str = "1") -> list[dict]:
@@ -21,6 +31,9 @@ def search_themes(keyword: str = "", date_tp: str = "10", sort_by: str = "1") ->
     ka90001 — 테마그룹별요청.
     반환: [{code, name, stock_count, change_pct, profit_rate, main_stock}, ...]
     """
+    if not _kiwoom_ready("테마 검색"):
+        return []
+
     try:
         items = kw._call_all(
             "ka90001", "/api/dostk/thme",
@@ -88,6 +101,9 @@ def get_theme_stocks(theme_code: str, date_tp: str = "2") -> list[dict]:
     ka90002 — 테마구성종목요청.
     반환: [{code, name, price, change_pct, period_return, volume, sell_bid, buy_bid, sell_qty, buy_qty}, ...]
     """
+    if not _kiwoom_ready("테마 구성종목 조회"):
+        return []
+
     try:
         body = kw._call(
             "ka90002", "/api/dostk/thme",

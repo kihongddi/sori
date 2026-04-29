@@ -48,6 +48,14 @@ _FALLBACK_ISSUE_STOPWORDS = {
 }
 
 
+def _is_kiwoom_configured() -> bool:
+    try:
+        from stock import kiwoom_api as kw
+        return bool(kw.is_configured())
+    except Exception:
+        return False
+
+
 def _is_etf(name: str) -> bool:
     return any(kw in name.upper() for kw in _ETF_KEYWORDS)
 
@@ -196,8 +204,7 @@ def _get_buy_ratio(code: str) -> float:
     # 키움 API 우선
     try:
         from stock import kiwoom_api as kw
-        from config import KIWOOM_APP_KEY
-        if KIWOOM_APP_KEY:
+        if kw.is_configured():
             ob = kw.get_orderbook(code)
             if ob.get("buy_total") or ob.get("sell_total"):
                 return ob["buy_ratio"]
@@ -246,8 +253,7 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
     _kiwoom_ok = False
     try:
         from stock import kiwoom_api as kw
-        from config import KIWOOM_APP_KEY
-        if KIWOOM_APP_KEY:
+        if kw.is_configured():
             info = kw.get_stock_info(code6)
             if info.get("price"):
                 tv = info.get("value", 0)
@@ -360,11 +366,15 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
 
     # ── 프로그램매매 수급 (ka90004) ──
     try:
-        from stock import kiwoom_api as kw
-        prog = kw.get_program_trading_for_code(code6)
-        if prog:
-            enriched["program_net"] = prog.get("net_amt", 0)
-            enriched["program_ratio"] = prog.get("total_ratio", 0)
+        if _is_kiwoom_configured():
+            from stock import kiwoom_api as kw
+            prog = kw.get_program_trading_for_code(code6)
+            if prog:
+                enriched["program_net"] = prog.get("net_amt", 0)
+                enriched["program_ratio"] = prog.get("total_ratio", 0)
+            else:
+                enriched["program_net"] = 0
+                enriched["program_ratio"] = 0
         else:
             enriched["program_net"] = 0
             enriched["program_ratio"] = 0
@@ -505,8 +515,7 @@ def screen_stocks(
     investor_cache: dict = {}
     try:
         from stock import kiwoom_api as kw
-        from config import KIWOOM_APP_KEY
-        if KIWOOM_APP_KEY:
+        if kw.is_configured():
             _items = kw._call_all(
                 "ka10066", "/api/dostk/mrkcond",
                 {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
@@ -649,4 +658,3 @@ def screen_stocks(
         "ultra_high_risk": ultra_high_risk_pool[:2],
         "filtered_out": filtered_out,
     }
-

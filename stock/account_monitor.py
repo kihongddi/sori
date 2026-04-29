@@ -39,6 +39,10 @@ class AccountMonitor:
         self._notified: dict[str, float] = {}        # code -> 마지막 알림 시각
 
     def start(self):
+        if not kw.is_configured():
+            logger.warning("AccountMonitor 시작 스킵: 키움 API 미설정")
+            return
+
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
@@ -72,6 +76,10 @@ class AccountMonitor:
             _time.sleep(self.interval)
 
     def _check(self):
+        if not kw.is_configured():
+            logger.info("AccountMonitor 체크 스킵: 키움 API 미설정")
+            return
+
         balance = kw.get_account_balance()
         holdings = balance.get("holdings", [])
         now = _time.time()
@@ -140,6 +148,10 @@ def auto_cancel_uncleared(target_hour: int = 15, target_minute: int = 20):
     지정 시간까지 대기 후 미체결 주문 전체 취소.
     scheduler에서 장 마감 직전 호출.
     """
+    if not kw.is_configured():
+        logger.warning("미체결 자동취소 스킵: 키움 API 미설정")
+        return
+
     now = datetime.now()
     target = now.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
     if now > target:
@@ -173,6 +185,9 @@ def auto_cancel_uncleared(target_hour: int = 15, target_minute: int = 20):
 
 def get_account_summary_text() -> str:
     """텔레그램 출력용 계좌 요약 텍스트 생성."""
+    if not kw.is_configured():
+        return "❌ 계좌 조회 불가: 키움 API 키가 설정되어 있지 않습니다."
+
     try:
         deposit = kw.get_deposit()
         balance = kw.get_account_balance()

@@ -15,12 +15,26 @@ try:
 except ImportError:
     pd = None
 
+_KIWOOM_SKIP_LOGGED: set[str] = set()
+
+
+def _kiwoom_ready(feature: str) -> bool:
+    if kw.is_configured():
+        return True
+    if feature not in _KIWOOM_SKIP_LOGGED:
+        logger.info("키움 API 미설정 — %s 스킵", feature)
+        _KIWOOM_SKIP_LOGGED.add(feature)
+    return False
+
 
 def get_short_selling_trend(code: str, days: int = 20) -> list[dict]:
     """
     ka10014 — 공매도추이요청.
     반환: [{date, close, change_pct, volume, shorts_qty, over_shorts_qty, trade_weight, shorts_amount, shorts_avg}, ...]
     """
+    if not _kiwoom_ready("공매도 추이 조회"):
+        return []
+
     end_dt = datetime.today().strftime("%Y%m%d")
     start_dt = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
 
@@ -55,6 +69,9 @@ def get_securities_loan_by_stock(dt: str = None, market: str = "001") -> list[di
     ka90012 — 대차거래내역요청 (종목별).
     반환: [{code, name, loan_qty, repay_qty, balance_qty, balance_amt}, ...]
     """
+    if not _kiwoom_ready("대차거래 내역 조회"):
+        return []
+
     if not dt:
         dt = datetime.today().strftime("%Y%m%d")
 

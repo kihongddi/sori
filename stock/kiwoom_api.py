@@ -53,6 +53,25 @@ _HOST = "https://api.kiwoom.com"
 class KiwoomCircuitOpen(RuntimeError):
     """Circuit Breaker가 열린 동안 호출을 빠르게 차단할 때 사용."""
 
+
+class KiwoomUnavailable(RuntimeError):
+    """키움 API 자격 정보가 없어 키움 전용 기능을 사용할 수 없을 때 사용."""
+
+
+def is_configured() -> bool:
+    """키움 REST API 호출에 필요한 키가 모두 설정되어 있는지 확인한다."""
+    return bool(KIWOOM_APP_KEY and KIWOOM_SECRET_KEY)
+
+
+def require_configured(api_id: str = "") -> None:
+    """키움 미설정 환경에서는 네트워크 호출 전에 빠르게 중단한다."""
+    if is_configured():
+        return
+    suffix = f" ({api_id})" if api_id else ""
+    raise KiwoomUnavailable(
+        f"키움 API 키 미설정{suffix}: KIWOOM_APP_KEY / KIWOOM_SECRET_KEY 필요"
+    )
+
 # ─────────────────────────────────────────
 # 토큰 관리
 # ─────────────────────────────────────────
@@ -74,11 +93,7 @@ def _issue_token() -> str:
     global _token, _token_expires
 
     with _TOKEN_LOCK:
-        if not KIWOOM_APP_KEY or not KIWOOM_SECRET_KEY:
-            raise ValueError(
-                "키움 API 키 미설정: KIWOOM_APP_KEY / KIWOOM_SECRET_KEY를 "
-                ".env 파일에 추가해주세요."
-            )
+        require_configured("au10001")
 
         res = requests.post(
             f"{_HOST}/oauth2/token",
@@ -222,6 +237,7 @@ def _call(api_id: str, endpoint: str, data: dict,
     - 호출 간격 보장 (429 방지)
     - Circuit Breaker: 3회 연속 실패 시 5분간 차단 → fallback 유도
     """
+    require_configured(api_id)
     _check_circuit(api_id)
 
     try:

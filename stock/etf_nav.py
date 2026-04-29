@@ -10,6 +10,16 @@ logger = logging.getLogger("sori.stock.etf_nav")
 
 # 국내 대표지수 ETF — LP 방어 의무 1%
 _DOMESTIC_BENCHMARKS = ("코스피200", "KOSPI200", "코스닥150", "KOSDAQ150", "KRX300")
+_KIWOOM_SKIP_LOGGED: set[str] = set()
+
+
+def _kiwoom_ready(feature: str) -> bool:
+    if kw.is_configured():
+        return True
+    if feature not in _KIWOOM_SKIP_LOGGED:
+        logger.info("키움 API 미설정 — %s 스킵", feature)
+        _KIWOOM_SKIP_LOGGED.add(feature)
+    return False
 
 
 def _get_etf_threshold(trace_index: str) -> float:
@@ -26,6 +36,9 @@ def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 
     NAV vs 현재가 괴리율이 기준 이상인 ETF 목록 반환.
     min_gap_pct가 None이면 ETF 유형별 기준(국내 1.0% / 해외·테마 2.0%) 적용.
     """
+    if not _kiwoom_ready("ETF NAV 스캔"):
+        return []
+
     try:
         items = kw._call_all(
             "ka40004", "/api/dostk/etf",

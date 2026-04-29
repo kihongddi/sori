@@ -12,10 +12,20 @@ import time as _time
 from stock import kiwoom_api as kw
 
 logger = logging.getLogger("sori.stock.supply_tracker")
+_KIWOOM_SKIP_LOGGED: set[str] = set()
 
 # 시계열 저장 (in-memory)
 _supply_history: dict[str, list[dict]] = {}  # code -> [{ts, foreign, inst, program}, ...]
 _MAX_HISTORY = 20
+
+
+def _kiwoom_ready(feature: str) -> bool:
+    if kw.is_configured():
+        return True
+    if feature not in _KIWOOM_SKIP_LOGGED:
+        logger.info("키움 API 미설정 — %s 스킵", feature)
+        _KIWOOM_SKIP_LOGGED.add(feature)
+    return False
 
 
 def _add_history(code: str, snapshot: dict):
@@ -34,6 +44,10 @@ def get_supply_snapshot(code: str) -> dict:
         "inst_net": 0,
         "program_net": 0,
     }
+    if not _kiwoom_ready("수급 스냅샷 조회"):
+        _add_history(code, result)
+        return result
+
     try:
         data = kw.get_inst_foreign_daily(code)
         result["foreign_net"] = data.get("foreign_net", 0)

@@ -59,7 +59,9 @@
 - `news/news_db.py` — SQLite 뉴스 저장/검색(FTS5)
 - `news/digest.py` — 당일 뉴스 종목별 이슈/감성 분류 캐시
 - `news/theme_news.py` — 테마/종목 관련 네이버·구글 뉴스 보강 수집
-- `news/scheduler.py` — 스케줄러(07:00/12:00/14:50/15:00/19:30/20:00/월말 + 실시간 알림)
+- `news/scheduler.py` — 스케줄러 등록부(07:00/12:00/14:50/15:00/19:30/20:00/월말 + 실시간 알림)
+- `news/realtime_alerts.py` — ETF NAV, 공포지수, 쇼트스퀴즈 실시간 알림
+- `news/ops_guardrails.py` — 운영 카운터와 마감 가드레일 요약
 - `news/summarizer.py` — OpenRouter 중심 AI 요약/분석 체인 + Groq fallback
 - `stock/kiwoom_api.py` — 키움 REST/WebSocket 클라이언트
 - `stock/data.py` — 종목 코드, OHLCV, 기본정보, 수급, 실시간 가격 조회
@@ -109,10 +111,9 @@ OpenRouter 모델 체인 → Groq fallback → 빈 응답/원문 유지
 ## 미완료 이슈
 - 실제 체결/주문내역 기반 매매 복기 시스템 미구현
 - 09~10시 실제 매도 품질(고점 이탈률/저점 대비 매도가) 분석 미구현
-- 키움API 없는 환경 graceful degradation
-- `news/scheduler.py` 모듈 분리(가독성/유지보수 개선)
-- 실시간 알림 잡 과부하/중복 실행 가능성 완화 필요
-- 로그에 API 토큰이 노출되지 않도록 로깅 마스킹/레벨 정리 필요
+- `news/scheduler.py` 추가 모듈 분리(아침/정오/오후/월말 작업별 가독성 개선)
+- 실제 운영 로그 기준 키움 fallback 품질 점검 필요
+- 단위 테스트 확대 필요
 
 ---
 

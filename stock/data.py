@@ -22,10 +22,11 @@ _investor_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 # 키움 API 가용 여부
 try:
     from stock import kiwoom_api as kw
-    from config import KIWOOM_APP_KEY
-    _KIWOOM = bool(KIWOOM_APP_KEY)
+    _KIWOOM = kw.is_configured()
     if _KIWOOM:
         logger.info("키움 REST API 사용")
+    else:
+        logger.info("키움 REST API 미설정 — 기존 소스 fallback")
 except ImportError:
     _KIWOOM = False
     logger.warning("키움 API 미설정 — 기존 소스 fallback")

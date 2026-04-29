@@ -2,6 +2,87 @@
 
 ---
 
+## 2026-04-29 (6)
+
+### 키움 API 미설정 환경 graceful degradation 보강
+
+**변경 파일**
+- `stock/kiwoom_api.py`
+- `stock/data.py`
+- `stock/screener.py`
+- `stock/short_squeeze.py`
+- `stock/etf_nav.py`
+- `stock/theme_mapper.py`
+- `stock/volume_screener.py`
+- `stock/condition_search.py`
+- `stock/supply_tracker.py`
+- `stock/account_monitor.py`
+- `tests/test_kiwoom_graceful_degradation.py`
+- `AGENTS.md`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 키움 앱키만 있고 시크릿 키가 없거나, 키움 키가 아예 없는 환경에서 일부 모듈이 키움 호출을 먼저 시도할 수 있었음.
+- 이 경우 실제 네트워크 호출 전 단계에서 멈추지 못하면 종목마다 경고/오류가 반복되어 운영 로그와 텔레그램 알림이 시끄러워질 수 있음.
+- 현재 운영 방향은 자동 주문이 아니라 투자 보조/복기이므로, 키움이 없을 때도 뉴스/네이버/pykrx 기반 기능은 가능한 만큼 살아 있어야 함.
+
+**핵심 수정 내용**
+- `stock/kiwoom_api.py`
+  - `KiwoomUnavailable`, `is_configured()`, `require_configured()` 추가.
+  - 키움 키가 완전하지 않으면 토큰 발급이나 REST 호출 전에 즉시 중단.
+  - 미설정 상태는 Circuit Breaker 실패로 누적하지 않도록 네트워크 호출 전 차단.
+- `stock/data.py`
+  - 키움 사용 가능 여부를 앱키 단독이 아니라 `KIWOOM_APP_KEY`와 `KIWOOM_SECRET_KEY` 모두 존재하는지로 판단.
+  - 키움 미설정 시 기존 네이버/pykrx/FDR fallback을 사용.
+- 키움 전용 스캐너/조회 모듈
+  - ETF NAV, 테마, 거래량, 조건검색, 대차/공매도, 수급 추적은 키움 미설정 시 빈 결과 또는 중립값으로 조용히 스킵.
+  - 같은 기능의 미설정 로그는 반복 폭주하지 않도록 최초 1회만 기록.
+- `stock/screener.py`
+  - 키움 enrich, 호가비율, 프로그램매매, 투자자별 사전 로드가 키움 설정 완료 여부를 먼저 확인하도록 변경.
+  - 키움이 없으면 네이버/기존 데이터 기반 보강으로 자연스럽게 내려감.
+- `stock/account_monitor.py`
+  - 계좌/주문 관련 기능은 키움 미설정 시 시작/조회/취소를 건너뛰도록 방어.
+- `tests/test_kiwoom_graceful_degradation.py`
+  - 키움 키가 없을 때 `_call()`이 네트워크 호출 전에 `KiwoomUnavailable`로 멈추는지 테스트.
+  - 키움 전용 스캐너들이 미설정 환경에서 `_call`/`_call_all`을 호출하지 않고 빈 결과로 끝나는지 테스트.
+- `AGENTS.md`
+  - 새로 분리된 실시간 알림/운영 가드레일 파일 구조를 반영.
+  - 이미 처리한 키움 미설정, 실시간 과부하, 로그 마스킹 항목을 미완료 목록에서 정리.
+
+**리스크/롤백 포인트**
+- 키움 키가 정상 설정되어 있으면 기존처럼 키움 우선 호출을 유지함.
+- 키움 키가 하나라도 비어 있으면 키움 전용 기능은 빈 결과로 스킵되므로, 테마/ETF/대차 기반 추천 후보 수가 줄어들 수 있음.
+- 만약 키움 키가 있는데도 항상 미설정으로 판단되면 `.env`의 `KIWOOM_APP_KEY`, `KIWOOM_SECRET_KEY` 이름을 확인하거나 이번 커밋을 되돌리면 됨.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile stock\kiwoom_api.py stock\data.py stock\screener.py stock\short_squeeze.py stock\etf_nav.py stock\theme_mapper.py stock\volume_screener.py stock\condition_search.py stock\supply_tracker.py stock\account_monitor.py tests\test_kiwoom_graceful_degradation.py
+# -> 성공
+
+py -m pytest -q
+# -> 19 passed
+
+git diff --check
+# -> 출력 없음
+```
+
+**Handoff**
+- **Done**
+  - 키움 키 미설정/반쪽 설정 환경에서 네트워크 호출 전에 빠르게 멈추는 공통 가드 추가.
+  - 키움 전용 스캐너들은 빈 결과로 조용히 스킵하게 변경.
+  - 시세/스크리너 쪽은 가능한 경우 네이버/pykrx/FDR 대체 경로를 유지.
+- **Not done**
+  - 실제 운영 봇 재시작은 하지 않음. 새 가드는 다음 재시작부터 적용됨.
+  - 키움 정상 키가 들어간 실서버 호출 테스트는 하지 않음.
+  - 실제 체결/주문내역 기반 복기 시스템은 아직 미구현.
+- **Next top 3**
+  1. 봇 재시작 후 키움 미설정/정상 설정 로그가 의도대로 찍히는지 확인
+  2. 실제 체결/주문내역 읽기 구조 설계
+  3. 09~10시 실제 매도 품질 분석 데이터 모델 추가
+
+---
+
 ## 2026-04-29 (5)
 
 ### 스케줄러 실시간 알림 모듈 분리
