@@ -30,6 +30,7 @@ from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_r
 from news.digest import lookup_stock as lookup_news_digest
 from news.news_db import search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
+from stock.overnight_technical import analyze_overnight_setup
 
 logger = logging.getLogger("sori.stock.screener")
 
@@ -387,6 +388,14 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
         df = get_ohlcv(code6, days=30)
         if not df.empty:
             latest = df.iloc[-1]
+            overnight = analyze_overnight_setup(
+                df,
+                current_price=enriched.get("current_price") or latest["Close"],
+            )
+            enriched["overnight_technical"] = overnight
+            enriched["overnight_score"] = overnight.get("score", 0)
+            enriched["overnight_verdict"] = overnight.get("verdict", "데이터 부족")
+            enriched["overnight_phase"] = overnight.get("current_phase", "")
             # 체결강도/호가비율 모두 중립값일 때 OHLCV 폴백
             if enriched.get("execution_strength", 50.0) == 50.0:
                 enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
@@ -417,6 +426,8 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
             else:
                 enriched["rsi"] = 50.0  # 데이터 부족 시 중립
         else:
+            enriched.setdefault("overnight_score", 0)
+            enriched.setdefault("overnight_verdict", "데이터 부족")
             enriched.setdefault("execution_strength", 50.0)
             # OHLCV 없어도 ka10007 오늘/전일 거래량으로 비율 근사
             _tv = enriched.get("volume", 0)
@@ -446,6 +457,8 @@ def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
                 pass
         enriched["above_ma5"] = True
         enriched["rsi"] = 50.0
+        enriched.setdefault("overnight_score", 0)
+        enriched.setdefault("overnight_verdict", "데이터 부족")
 
     # ── 상한가 여부 ──────────────────────────
     enriched["is_sanghan"] = enriched.get("stock_diff", 0) >= SANGHAN_THRESHOLD
@@ -620,6 +633,12 @@ def screen_stocks(
             warnings.append(f"RSI {rsi:.1f} 과매수")
         if stock_diff >= HIGH_DAILY_GAIN:
             warnings.append(f"당일 {stock_diff:+.1f}% 급등")
+        overnight_verdict = str(e.get("overnight_verdict") or "")
+        overnight_score = float(e.get("overnight_score") or 0)
+        if overnight_verdict == "위험":
+            ultra_reasons.append(f"오버나이트 기술엔진 위험 ({overnight_score:.0f}점)")
+        elif overnight_verdict in ("보류", "데이터 부족"):
+            warnings.append(f"오버나이트 기술엔진 {overnight_verdict} ({overnight_score:.0f}점)")
 
         if ultra_reasons:
             e["bucket"] = "ultra_high_risk"

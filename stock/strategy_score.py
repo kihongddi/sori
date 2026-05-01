@@ -62,17 +62,21 @@ def score_stock(stock: dict, news_texts: list[str], adaptive: dict | None = None
     flow_raw = min(1.0, vr / 3.0) * 0.45 + min(1.0, ex / 100.0) * 0.35 + (0.2 if (invf > 0 and invi > 0) else 0.08 if (invf > 0 or invi > 0) else 0.0)
     flow_score = max(0.0, min(w["flow"], w["flow"] * flow_raw))
 
-    rsi = float(stock.get("rsi", 50) or 50)
-    above_ma5 = 1.0 if stock.get("above_ma5", True) else 0.0
-    if 50 <= rsi <= 70:
-        rsi_factor = 1.0
-    elif 70 < rsi <= 75:
-        rsi_factor = 0.65
-    elif rsi < 40:
-        rsi_factor = 0.55
+    overnight_score = stock.get("overnight_score")
+    if overnight_score is not None:
+        quant_raw = max(0.0, min(1.0, float(overnight_score or 0) / 100.0))
     else:
-        rsi_factor = 0.35
-    quant_raw = rsi_factor * 0.7 + above_ma5 * 0.3
+        rsi = float(stock.get("rsi", 50) or 50)
+        above_ma5 = 1.0 if stock.get("above_ma5", True) else 0.0
+        if 50 <= rsi <= 70:
+            rsi_factor = 1.0
+        elif 70 < rsi <= 75:
+            rsi_factor = 0.65
+        elif rsi < 40:
+            rsi_factor = 0.55
+        else:
+            rsi_factor = 0.35
+        quant_raw = rsi_factor * 0.7 + above_ma5 * 0.3
     quant_score = max(0.0, min(w["quant"], w["quant"] * quant_raw))
 
     theme_diff = float(stock.get("theme_diff", 0) or 0)

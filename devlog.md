@@ -2,6 +2,83 @@
 
 ---
 
+## 2026-05-01 (2)
+
+### 오버나이트 4축 기술분석 엔진 추가
+
+**변경 파일**
+- `stock/overnight_technical.py`
+- `stock/analyzer.py`
+- `stock/screener.py`
+- `stock/strategy_score.py`
+- `tests/test_overnight_technical.py`
+- `AGENTS.md`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- SORI의 핵심 매매 타이밍은 장중 장기 보유가 아니라 `종가 근처 매수 → 다음날 개장 초반 매도` 전략임.
+- 기존 RSI, MACD, 볼린저밴드, ATR 부품은 있었지만, 이 전략에 맞춘 별도 판단 기준은 부족했음.
+- 이미지 예시처럼 추세/모멘텀/변동성/거래량·수급을 같은 순서로 읽는 4축 기술분석 카드가 필요함.
+
+**핵심 수정 내용**
+- `stock/overnight_technical.py`
+  - 종가 진입 전용 4축 기술분석 엔진 추가.
+  - 추세: EMA20/50/200, EMA20 기울기, EMA20 이격.
+  - 모멘텀: RSI, MACD 히스토그램, MACD 가속.
+  - 변동성: 볼린저밴드 위치, 밴드폭, ATR.
+  - 거래량/수급: 5일·20일 거래량 배율, OBV, 20일 VWAP 근사.
+  - `종가 진입 적합`, `조건부 진입`, `소액/관찰`, `보류`, `위험` 판정과 0~100점 점수 산출.
+  - 텔레그램/프롬프트용 카드 출력 함수 `format_overnight_card()` 추가.
+- `stock/screener.py`
+  - 후보 종목 보강 단계에서 오버나이트 기술 점수/판정을 계산해 저장.
+  - 기술엔진 `위험`은 초고위험 사유로, `보류`/`데이터 부족`은 경고로 반영.
+- `stock/strategy_score.py`
+  - 기존 RSI/MA5 중심 퀀트 점수를, 오버나이트 기술 점수가 있으면 해당 점수 기반으로 계산.
+  - 15시 추천 랭킹이 실제 전략 타이밍에 더 맞도록 조정.
+- `stock/analyzer.py`
+  - 일반 종목 분석 응답에 4축 오버나이트 기술분석 카드를 포함.
+  - 15시 오버나이트 AI 프롬프트에도 4축 카드와 점수/판정을 주입.
+  - AI 실패 fallback 리포트도 기술엔진 판정을 우선 참고.
+- `tests/test_overnight_technical.py`
+  - 정돈된 상승 추세는 진입 후보로 점수화되는지 테스트.
+  - 과도하게 급등한 차트는 위험/보류로 잡는지 테스트.
+  - 카드 출력에 핵심 라인이 포함되는지 테스트.
+- `AGENTS.md`
+  - 새 기술분석 엔진 파일 구조 반영.
+
+**리스크/롤백 포인트**
+- 추천 랭킹의 퀀트 점수가 새 오버나이트 엔진을 반영하므로, 기존보다 과열/이격이 큰 종목은 점수가 낮아질 수 있음.
+- 반대로 종가 진입에 유리한 추세·거래량·MACD 구조는 더 높은 점수를 받을 수 있음.
+- 기준이 너무 엄격하거나 느슨하면 `stock/overnight_technical.py`의 축별 점수 기준을 조정하면 됨.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m py_compile stock\overnight_technical.py stock\strategy_score.py stock\screener.py stock\analyzer.py tests\test_overnight_technical.py
+# -> 성공
+
+py -m pytest -q
+# -> 29 passed
+
+git diff --check
+# -> 출력 없음
+```
+
+**Handoff**
+- **Done**
+  - 종가 매수 → 다음날 개장 초반 매도 전략 전용 4축 기술분석 엔진 추가.
+  - 스크리너, 전략 점수, 일반 종목 분석, 오버나이트 AI 프롬프트에 연결.
+  - 기술분석 엔진 테스트 추가.
+- **Not done**
+  - 실제 차트 이미지 위에 손글씨 스타일 주석을 그리는 기능은 아직 구현하지 않음.
+  - 실제 체결내역과 기술엔진 판정을 자동 매칭하는 복기 화면은 아직 미구현.
+- **Next top 3**
+  1. 실제 15시 추천 결과에서 오버나이트 점수 분포 확인
+  2. 매도 복기 기록에 진입 당시 4축 점수 저장
+  3. 텔레그램 `/review` 또는 `/tech` 명령어로 4축 카드만 빠르게 조회하는 기능 추가
+
+---
+
 ## 2026-05-01
 
 ### 휴장일 판정 보강(근로자의 날·공휴일 합산) 및 정오 잡 스킵
