@@ -2,6 +2,61 @@
 
 ---
 
+## 2026-05-01
+
+### 휴장일 판정 보강(근로자의 날·공휴일 합산) 및 정오 잡 스킵
+
+**변경 파일**
+- `utils/market_calendar.py`
+- `data/holidays.json`
+- `news/scheduler.py`
+- `tests/test_market_calendar.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `data/holidays.json`에 연도 블록이 있으면 `get_holidays()`가 파일만 신뢰해, `2026-05-01`(KRX 근로자의 날 휴무 등)처럼 목록에서 빠진 날을 **평일 거래일로 오판**했다.
+- 그 결과 `boot_catchup`/스케줄이 휴장일에 아침·정오·15시 등 알림을 몰아서 보낼 수 있었다.
+- `job_noon_feedback`만 다른 정시 잡처럼 `is_market_day` 가드가 없어, 달력이 다시 빠져도 같은 유형의 헛발송 가능성이 있었다.
+
+**핵심 수정 내용**
+- `utils/market_calendar.py`
+  - 해당 연도: `파일 목록 ∪ holidays(KR) ∪ {연도}-05-01` 합집합으로 휴무일 집합을 계산.
+  - `update_year()` 저장 시에도 같은 합집합 규칙으로 병합·정렬 저장.
+- `data/holidays.json`
+  - `2026-05-01` 명시 추가(가독·수동 검수용).
+- `news/scheduler.py`
+  - `job_noon_feedback` 시작 시 휴장일이면 로그 후 즉시 return.
+- `tests/test_market_calendar.py`
+  - 5/1 평일 비거래 예시 및 `_merged_calendar_dates` 단위 검증 추가.
+
+**리스크/롤백 포인트**
+- `5/1`을 항상 KRX 비거래일로 넣었다. 과거 또는 예외적으로 거래했던 년도가 있었다면 해당 연도만 `_krx_extra_non_trading_dates`에서 빼거나 연도별 오버라이드를 두면 된다.
+- 합집합은 과거 사용자가 파일에 적어 둔 “추가 휴무” 날짜는 유지하며 안전하지만, **잘못 넣은 날은 자동 삭제하지 않는다**.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -c "import pytz; from datetime import datetime; from utils.market_calendar import is_market_day; k=pytz.timezone('Asia/Seoul'); d=k.localize(datetime(2026,5,1,12)); print(is_market_day(d))"
+# -> False
+
+py -m pytest -q
+# -> 25 passed
+```
+
+**Handoff**
+- **Done**
+  - 휴장일 계산 로직 보강(파일 단독 의존 제거 + 5/1 거래소 휴무 반영).
+  - 정오 피드백 잡 휴장 스킵.
+  - 2026 `holidays.json` 보정 및 단위 테스트 추가.
+- **Not done**
+  - 운영 중인 봇 프로세스 강제 재시작은 하지 않음(코드 변경은 다음 시작부터 적용).
+- **Next top 3**
+  1. 다음 공휴일·거래소 임시 휴무(선거일 등)는 정기적으로 패키지/공지 반영 또는 수동 블록으로 보완 여부 검토
+  2. `boot_catchup`이 같은 날 재부팅 시 이미 놓친 잡 레이블까지 연속 재실행하는지 운영 로그로 재확인
+  3. 휴장일에만 켜는 “알림 끄기” 같은 명시적 사용자 스위치가 필요하면 bot 명령·상태파일 설계
+
+---
+
 ## 2026-04-29 (8)
 
 ### 텔레그램 관리자 채팅 제한 제거

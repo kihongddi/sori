@@ -3,7 +3,7 @@
 #
 # 원칙:
 #   - 평일(월~금)이면서 공휴일이 아닌 날이 장 개장일
-#   - data/holidays.json 에 공휴일 목록 저장
+#   - data/holidays.json + holidays(KR) + KRX 추가 휴무(예: 5/1) 를 합집합으로 본다
 #   - 매월 말일(25일)에 다음 달 공휴일 자동 업데이트
 #   - 전날 저녁(20:00)에 "내일 휴장일" 알람 발송
 
@@ -48,15 +48,34 @@ def _save_all(data: dict):
         logger.error("holidays.json 저장 실패: %s", e)
 
 
+def _kr_public_holiday_dates(year: int) -> set[str]:
+    """holidays 패키지 기준 대한민국 법정/대체휴일 등."""
+    kr = holidays.KR(years=year)
+    return {d.strftime("%Y-%m-%d") for d in kr.keys()}
+
+
+def _krx_extra_non_trading_dates(year: int) -> set[str]:
+    """
+    거래소 휴무이나 holidays(KR)에 빠져 있을 수 있는 날.
+    근로자의 날(5/1)은 통상 KRX 비거래일이다.
+    """
+    return {f"{year}-05-01"}
+
+
+def _merged_calendar_dates(year: int, from_file: set[str] | None = None) -> set[str]:
+    """파일 + 공휴일 패키지 + 거래소 추가 휴무."""
+    f = set(from_file) if from_file is not None else set()
+    return f | _kr_public_holiday_dates(year) | _krx_extra_non_trading_dates(year)
+
+
 def get_holidays(year: int) -> set[str]:
-    """해당 연도의 공휴일 날짜 문자열 집합(YYYY-MM-DD) 반환.
-    데이터가 없으면 holidays 패키지로 자동 생성."""
+    """해당 연도 휴무일(YYYY-MM-DD) 집합. 파일이 비어 있어도 패키지·거래소 휴무와 합친다."""
     data = _load_all()
     key = str(year)
     if key not in data:
-        logger.info("공휴일 데이터 없음 — 자동 생성: %s년", year)
+        logger.info("공휴일 데이터 없음 — 자동 생성·병합: %s년", year)
         return set(update_year(year))
-    return set(data.get(key, []))
+    return _merged_calendar_dates(year, set(data.get(key, [])))
 
 
 def is_market_day(d: datetime) -> bool:
@@ -111,14 +130,15 @@ def is_tomorrow_market_day(today: datetime | None = None) -> bool:
 
 
 def update_year(year: int) -> list[str]:
-    """holidays 패키지로 해당 연도 전체 공휴일을 갱신."""
-    kr_holidays = holidays.KR(years=year)
-    dates = sorted([d.strftime("%Y-%m-%d") for d in kr_holidays.keys()])
+    """기존 파일 연도 목록 ∪ holidays(KR) ∪ 거래소 추가 휴무 로 갱신·저장."""
     data = _load_all()
-    data[str(year)] = dates
+    key = str(year)
+    prev = set(data.get(key, []))
+    merged = sorted(_merged_calendar_dates(year, prev))
+    data[key] = merged
     _save_all(data)
-    logger.info("공휴일 갱신 완료: %s년 %d건", year, len(dates))
-    return dates
+    logger.info("공휴일 갱신 완료: %s년 %d건", year, len(merged))
+    return merged
 
 
 def update_next_month(today: datetime | None = None) -> list[str]:

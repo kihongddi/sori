@@ -182,6 +182,9 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
     어제 15:00에 추천한 종목이 오늘 장에서 어떻게 됐는지 분석.
     ※ 월요일은 금요일 추천 기준 (주말 이틀 건너뜀)
     """
+    if not is_market_day(datetime.now(tz=_KST)):
+        logger.info("휴장일 — job_noon_feedback skip")
+        return
     logger.info("[로컬] job_noon_feedback 시작")
     try:
         from stock.backtest import (
