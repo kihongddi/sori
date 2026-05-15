@@ -2,6 +2,45 @@
 
 ---
 
+## 2026-05-15 (8)
+
+### 워크포워드 채점 0건 수정(T+1 과거 일봉) + Windows에서 결과 자동 열기
+
+**변경 파일**
+- `stock/backtest.py` — `_eval_t1_prices_for_rec(..., ohlcv_as_of=)` 과거 시뮬 시 `get_ohlcv_as_of` + 분봉 스킵
+- `stock/walkforward_daily_swing.py` — T+1 평가 시 `ohlcv_as_of=eval_d` 전달
+- `archive/tools/daily_swing_walkforward.py` — 끝난 뒤 `os.startfile` + `explorer /select`, `--no-open`
+- `archive/tools/run_walkforward_windows.bat` — 완료 안내 문구
+- `tests/test_walkforward_daily_swing.py` — `ohlcv_as_of` 단위 테스트
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `_eval_t1_prices_for_rec`가 `get_ohlcv(..., days=5)`만 써서 **항상 '오늘' 기준 최근 5일**만 보고, 2026-01 같은 과거 `eval_date` 봉을 못 찾음 → 전부 `t1_eval_none` → 채점 0건.
+- 사용자가 `data\` 경로를 몰라 결과를 못 찾음.
+
+**리스크/롤백 포인트**
+- 워크포워드 T+1은 `ohlcv_as_of` 지정 시 **일봉 fallback만**(당일 09~10시 분봉 미사용) — 실운영 정오 피드백 경로는 기존 그대로(`ohlcv_as_of` 미지정).
+- `explorer /select`는 경로에 특수문자 시 실패할 수 있음 → `--no-open`으로 끔.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest tests/test_walkforward_daily_swing.py -q
+# -> 3 passed
+py -m pytest -q
+# -> 41 passed
+```
+
+**Handoff**
+- **Done**: 과거 T+1 일봉 조회, Windows 자동 열기, 배치 안내, 테스트.
+- **Not done**: 사용자 PC에서 2026-01 구간 재실행 후 `judged_total`>0 으로 확인(로컬).
+- **Next top 3**
+  1. 워크포워드에 선택적 분봉(과거 키움 분봉 가능 시) 옵션
+  2. MD 분량 옵션(이전 핸드오프)
+  3. `evaluate_pending_for_rec_date`가 오래된 미평가 건일 때 동일 버그 여부 점검(필요 시 `ohlcv_as_of` 연동)
+
+---
+
 ## 2026-05-15 (7)
 
 ### 워크포워드: ka10081(일봉) 429 폭주 방지 — 기본 pykrx 일봉 + 키움 간격 옵션

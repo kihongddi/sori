@@ -9,11 +9,14 @@
   py archive/tools/daily_swing_walkforward.py --since 2026-01-01 --until 2026-05-01
   py archive/tools/daily_swing_walkforward.py --prefer-kiwoom-ohlcv --kiwoom-interval 1.5
   py archive/tools/daily_swing_walkforward.py
+  (끝나면 Windows에서 보고서·탐색기 자동 열림 — 끄려면 --no-open)
   (위처럼 날짜 생략 시, 실행 중 프롬프트로 시작일·종료일 입력)
 """
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -21,6 +24,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _open_result_files(highlight: Path) -> None:
+    """Windows: 탐색기에서 파일 위치를 보여 주고, 기본 프로그램으로 파일을 연다."""
+    highlight = highlight.resolve()
+    if not highlight.exists():
+        return
+    if sys.platform == "win32":
+        try:
+            os.startfile(str(highlight))  # noqa: SLF001
+        except OSError:
+            pass
+        try:
+            subprocess.Popen(["explorer", f"/select,{highlight}"])
+        except OSError:
+            pass
 
 
 def main() -> int:
@@ -62,6 +81,11 @@ def main() -> int:
         help="상세 마크다운 보고서 경로 (기본: JSON과 같은 이름 .md)",
     )
     p.add_argument("--no-md", action="store_true", help="마크다운 보고서 생성 생략")
+    p.add_argument(
+        "--no-open",
+        action="store_true",
+        help="끝난 뒤 탐색기/기본 앱으로 결과 파일 자동 열기 생략(Windows)",
+    )
     args = p.parse_args()
 
     def _prompt_ymd(label: str) -> str:
@@ -126,6 +150,11 @@ def main() -> int:
     print(f"[저장] {out_path}")
     if not args.no_md:
         print(f"[상세보고서 MD] {md_path}")
+    if not args.no_open:
+        to_open = md_path if not args.no_md else out_path
+        _open_result_files(to_open)
+        if sys.platform == "win32":
+            print("[보기] 보고서를 기본 프로그램으로 열었고, 탐색기에서 해당 파일 위치를 보여 줍니다.")
     return 0
 
 

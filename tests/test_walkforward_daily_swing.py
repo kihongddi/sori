@@ -2,7 +2,39 @@
 
 from datetime import date
 
+import pandas as pd
+from types import SimpleNamespace
+
+from stock import backtest as bt
 from stock import walkforward_daily_swing as wf
+
+
+def test_eval_t1_prices_for_rec_ohlcv_as_of_finds_historical_bar(monkeypatch):
+    """워크포워드: '오늘'이 아닌 과거 T+1 봉을 쓰려면 ohlcv_as_of로 일봉을 잘라야 한다."""
+    eval_d = date(2026, 1, 5)
+    idx = pd.DatetimeIndex([pd.Timestamp("2026-01-02"), pd.Timestamp("2026-01-05")])
+    hist = pd.DataFrame(
+        {
+            "Open": [100.0, 105.0],
+            "High": [102.0, 110.0],
+            "Low": [99.0, 104.0],
+            "Close": [101.0, 108.0],
+            "Volume": [1.0, 2.0],
+        },
+        index=idx,
+    )
+
+    def fake_as_of(code, as_of, lookback=120):
+        assert code == "005930"
+        assert as_of == eval_d
+        return hist
+
+    monkeypatch.setattr("stock.data.get_ohlcv_as_of", fake_as_of)
+    rec = SimpleNamespace(stock_code="005930", stock_name="TEST", entry_price=100.0)
+    out = bt._eval_t1_prices_for_rec(rec, eval_d, "2026-01-02", ohlcv_as_of=eval_d)
+    assert out is not None
+    assert out["outcome"] in ("승", "패", "청산")
+    assert "일봉" in (out.get("mnote") or "")
 
 
 def test_run_daily_swing_walkforward_aggregates(monkeypatch):

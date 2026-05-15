@@ -529,15 +529,26 @@ def diagnose_noon_feedback_empty(days_back: int) -> str:
     )
 
 
-def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -> dict | None:
+def _eval_t1_prices_for_rec(
+    rec: Recommendation,
+    eval_date: date,
+    target: str,
+    *,
+    ohlcv_as_of: date | None = None,
+) -> dict | None:
     """
     T+1 09:00~10:00 구간 기준으로 수익·장중 max/min 계산. 실패 시 None.
     - 1분봉 우선, 실패 시 60분봉(09시 봉) fallback
     - 시작가는 진입가로 고정 (요청 반영: 진입가=시작가)
+    - ohlcv_as_of: 과거 시뮬(워크포워드)일 때만 지정. 그날까지 잘린 일봉으로 eval_date 봉을 찾고,
+      분봉(키움)은 호출하지 않는다(당일 데이터 조회와 혼동·429 방지).
     """
-    from stock.data import get_ohlcv
+    from stock.data import get_ohlcv, get_ohlcv_as_of
 
-    df = get_ohlcv(rec.stock_code, days=5)
+    if ohlcv_as_of is not None:
+        df = get_ohlcv_as_of(rec.stock_code, ohlcv_as_of, lookback=120)
+    else:
+        df = get_ohlcv(rec.stock_code, days=5)
     if df.empty or len(df) < 1:
         return None
 
@@ -569,7 +580,7 @@ def _eval_t1_prices_for_rec(rec: Recommendation, eval_date: date, target: str) -
     # 사용자 정의: 피드백의 '시작가'는 추천 시점 진입가와 동일하게 본다.
     day_open = float(entry)
 
-    intraday = _get_t1_intraday_window(rec.stock_code, eval_date)
+    intraday = None if ohlcv_as_of is not None else _get_t1_intraday_window(rec.stock_code, eval_date)
     if intraday:
         t1_high = intraday["window_high"]
         t1_low = intraday["window_low"]

@@ -344,7 +344,7 @@ def simulate_trading_day(
             entry_price=entry,
             rec_date=d.isoformat(),
         )
-        ev = _eval_t1_prices_for_rec(rec, eval_d, d.isoformat())
+        ev = _eval_t1_prices_for_rec(rec, eval_d, d.isoformat(), ohlcv_as_of=eval_d)
         if not ev:
             rows.append(
                 {

@@ -20,5 +20,6 @@ if "%WF_UNTIL%"=="" (
 )
 py archive/tools/daily_swing_walkforward.py --since %WF_SINCE% --until %WF_UNTIL%
 echo.
-echo Done. See data\ for daily_swing_walkforward_*.json and .md
+echo Done. Report opens in your default app; Explorer shows the file folder.
+echo Files: data\daily_swing_walkforward_*.json and .md
 pause
