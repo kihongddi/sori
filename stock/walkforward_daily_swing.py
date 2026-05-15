@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -400,55 +401,99 @@ def run_daily_swing_walkforward(
     *,
     mode: str = "merged",
     universe_size: int = 200,
+    prefer_kiwoom_ohlcv: bool = False,
+    kiwoom_min_interval_sec: float = 1.0,
 ) -> dict[str, Any]:
-    json_store = load_daily_recommendations()
-    universe = krx_marcap_universe(universe_size)
-    all_rows: list[dict] = []
-    per_day: list[dict] = []
-    for d in iter_krx_market_days(since, until):
-        day_rows, tag, day_meta = simulate_trading_day(
-            d, json_store=json_store, universe=universe, mode=mode
-        )
-        per_day.append(
-            {
-                "date": d.isoformat(),
-                "source": tag,
-                "n_picks": len(day_rows),
-                "meta": json_sanitize(day_meta),
-            }
-        )
-        all_rows.extend(day_rows)
+    """
+    워크포워드는 종목·일자마다 일봉을 자주 읽어 키움 ka10081에 연속으로 걸리기 쉽다.
+    기본은 환경변수 SORI_WALKFORWARD_OHLCV=pykrx 로 일봉만 키움을 건너뛴다(종료 시 원복).
+    키움 일봉을 꼭 쓰려면 prefer_kiwoom_ohlcv=True + kiwoom_min_interval_sec 를 크게.
+    """
+    prev_ohlcv_env = os.environ.get("SORI_WALKFORWARD_OHLCV")
+    saved_ki_interval: float | None = None
+    kapi = None
+    try:
+        try:
+            from stock import kiwoom_api as kapi
+        except Exception:
+            kapi = None
+        if kapi is not None and kapi.is_configured():
+            saved_ki_interval = kapi.get_rest_call_min_interval()
+            kapi.set_rest_call_min_interval(float(kiwoom_min_interval_sec))
 
-    judged = [r for r in all_rows if r.get("outcome") in ("승", "패", "청산")]
-    total_j = len(judged)
-    wins = sum(1 for r in judged if r["outcome"] == "승")
-    liq = sum(1 for r in judged if r["outcome"] == "청산")
-    losses = total_j - wins - liq
-    skips = len(all_rows) - total_j
+        if not prefer_kiwoom_ohlcv:
+            os.environ["SORI_WALKFORWARD_OHLCV"] = "pykrx"
+            logger.info(
+                "워크포워드: 일봉은 공개 시세(pykrx) 우선 — 키움 일봉(ka10081) 폭주를 피합니다. "
+                "키움만 쓰려면 prefer_kiwoom_ohlcv=True."
+            )
+        else:
+            os.environ.pop("SORI_WALKFORWARD_OHLCV", None)
+            logger.warning(
+                "워크포워드: 키움 일봉 사용 — 요청 제한(429)에 걸리기 쉽습니다. "
+                "kiwoom_min_interval_sec를 1.2~2.0초 등으로 올려 보세요."
+            )
 
-    return {
-        "since": since.isoformat(),
-        "until": until.isoformat(),
-        "mode": mode,
-        "universe_size": universe_size,
-        "report": {
-            "format_version": "walkforward_daily_swing_detail_v1",
-            "daily_recommendations_json": "data/daily_recommendations.json",
-            "merged_rule": "거래일마다 JSON 해당 키가 있으면 그 items로 채점; 없으면 모멘텀 후보+screen_stocks(as_of, adaptive_off)",
-            "t1_eval_reference": "stock.backtest._eval_t1_prices_for_rec (09:00~10:00 분봉 우선)",
-            "next_trading_day": "stock.backtest._next_weekday (토일만 스킵, 공휴일 미반영)",
-        },
-        "trading_days": len(per_day),
-        "picks_total": len(all_rows),
-        "judged_total": total_j,
-        "wins": wins,
-        "losses": losses,
-        "liquidations": liq,
-        "skips": skips,
-        "win_rate_pct": round(wins / total_j * 100, 1) if total_j else 0.0,
-        "per_day": per_day,
-        "rows": all_rows,
-    }
+        json_store = load_daily_recommendations()
+        universe = krx_marcap_universe(universe_size)
+        all_rows: list[dict] = []
+        per_day: list[dict] = []
+        for d in iter_krx_market_days(since, until):
+            day_rows, tag, day_meta = simulate_trading_day(
+                d, json_store=json_store, universe=universe, mode=mode
+            )
+            per_day.append(
+                {
+                    "date": d.isoformat(),
+                    "source": tag,
+                    "n_picks": len(day_rows),
+                    "meta": json_sanitize(day_meta),
+                }
+            )
+            all_rows.extend(day_rows)
+
+        judged = [r for r in all_rows if r.get("outcome") in ("승", "패", "청산")]
+        total_j = len(judged)
+        wins = sum(1 for r in judged if r["outcome"] == "승")
+        liq = sum(1 for r in judged if r["outcome"] == "청산")
+        losses = total_j - wins - liq
+        skips = len(all_rows) - total_j
+
+        ohlcv_mode = "kiwoom_preferred" if prefer_kiwoom_ohlcv else "pykrx_preferred"
+        return {
+            "since": since.isoformat(),
+            "until": until.isoformat(),
+            "mode": mode,
+            "universe_size": universe_size,
+            "prefer_kiwoom_ohlcv": prefer_kiwoom_ohlcv,
+            "kiwoom_min_interval_sec": float(kiwoom_min_interval_sec),
+            "report": {
+                "format_version": "walkforward_daily_swing_detail_v1",
+                "daily_recommendations_json": "data/daily_recommendations.json",
+                "merged_rule": "거래일마다 JSON 해당 키가 있으면 그 items로 채점; 없으면 모멘텀 후보+screen_stocks(as_of, adaptive_off)",
+                "t1_eval_reference": "stock.backtest._eval_t1_prices_for_rec (09:00~10:00 분봉 우선)",
+                "next_trading_day": "stock.backtest._next_weekday (토일만 스킵, 공휴일 미반영)",
+                "walkforward_ohlcv": ohlcv_mode,
+                "SORI_WALKFORWARD_OHLCV": os.environ.get("SORI_WALKFORWARD_OHLCV"),
+            },
+            "trading_days": len(per_day),
+            "picks_total": len(all_rows),
+            "judged_total": total_j,
+            "wins": wins,
+            "losses": losses,
+            "liquidations": liq,
+            "skips": skips,
+            "win_rate_pct": round(wins / total_j * 100, 1) if total_j else 0.0,
+            "per_day": per_day,
+            "rows": all_rows,
+        }
+    finally:
+        if prev_ohlcv_env is None:
+            os.environ.pop("SORI_WALKFORWARD_OHLCV", None)
+        else:
+            os.environ["SORI_WALKFORWARD_OHLCV"] = prev_ohlcv_env
+        if kapi is not None and kapi.is_configured() and saved_ki_interval is not None:
+            kapi.set_rest_call_min_interval(saved_ki_interval)
 
 
 def write_report(payload: dict, path: Path) -> None:

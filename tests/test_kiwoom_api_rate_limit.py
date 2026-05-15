@@ -23,20 +23,20 @@ class _FakeResponse:
 
 @pytest.fixture(autouse=True)
 def reset_kiwoom_state(monkeypatch):
-    old_interval = kw._CALL_INTERVAL
+    old_interval = kw._MIN_CALL_INTERVAL
     old_last = kw._last_call_ts
     old_failure_count = kw._circuit_failure_count
     old_last_failure = kw._circuit_last_failure
     old_open = kw._circuit_open
 
     monkeypatch.setattr(kw, "get_token", lambda: "TEST_TOKEN")
-    kw._CALL_INTERVAL = 0.0
+    kw._MIN_CALL_INTERVAL = 0.0
     kw._last_call_ts = 0.0
     kw._circuit_failure_count = 0
     kw._circuit_last_failure = 0.0
     kw._circuit_open = False
     yield
-    kw._CALL_INTERVAL = old_interval
+    kw._MIN_CALL_INTERVAL = old_interval
     kw._last_call_ts = old_last
     kw._circuit_failure_count = old_failure_count
     kw._circuit_last_failure = old_last_failure
@@ -46,7 +46,7 @@ def reset_kiwoom_state(monkeypatch):
 def test_call_serializes_concurrent_requests(monkeypatch):
     calls = []
     calls_lock = threading.Lock()
-    kw._CALL_INTERVAL = 0.025
+    kw._MIN_CALL_INTERVAL = 0.025
 
     def fake_post(*args, **kwargs):
         with calls_lock:
@@ -61,7 +61,7 @@ def test_call_serializes_concurrent_requests(monkeypatch):
 
     deltas = [b - a for a, b in zip(calls, calls[1:])]
     assert len(calls) == 4
-    assert min(deltas) >= kw._CALL_INTERVAL * 0.75
+    assert min(deltas) >= kw._MIN_CALL_INTERVAL * 0.75
 
 
 def test_call_raises_when_429_retries_are_exhausted(monkeypatch):
@@ -78,4 +78,4 @@ def test_call_raises_when_429_retries_are_exhausted(monkeypatch):
     with pytest.raises(RuntimeError, match="429 Rate Limit"):
         kw._call("kaTEST", "/api/test", {})
 
-    assert attempts == 3
+    assert attempts == 5

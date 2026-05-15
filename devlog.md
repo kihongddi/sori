@@ -2,6 +2,50 @@
 
 ---
 
+## 2026-05-15 (7)
+
+### 워크포워드: ka10081(일봉) 429 폭주 방지 — 기본 pykrx 일봉 + 키움 간격 옵션
+
+**변경 파일**
+- `stock/walkforward_daily_swing.py`
+- `stock/data.py` (`import os` — `SORI_WALKFORWARD_OHLCV` 분기용)
+- `stock/kiwoom_api.py` (토큰 재시도 로그 카운트 `[d/5]` 통일)
+- `archive/tools/daily_swing_walkforward.py` (`--prefer-kiwoom-ohlcv`, `--kiwoom-interval`)
+- `tests/test_kiwoom_api_rate_limit.py` (`_MIN_CALL_INTERVAL`·429 5회와 코드 정합)
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 장기 워크포워드가 종목×거래일마다 키움 일봉(ka10081)을 연속 호출해 **429 재시도 로그가 도배**됨.
+- 학습용 백테스트는 공개 일봉(pykrx)으로도 충분한 경우가 많아, 기본 경로에서 키움 일봉을 피함.
+
+**핵심 수정 내용**
+- `run_daily_swing_walkforward`: 실행 중 `SORI_WALKFORWARD_OHLCV=pykrx` 설정(기본), `finally`에서 환경값·`set_rest_call_min_interval` 원복.
+- `prefer_kiwoom_ohlcv=True` 시 환경 플래그 제거로 키움 일봉 경로 허용; `--kiwoom-interval`으로 워크포워드 동안 REST 최소 간격 임시 상향.
+- `get_ohlcv`는 기존 분기 유지(`!= pykrx`일 때만 키움 일봉).
+
+**리스크/롤백 포인트**
+- pykrx 일봉 vs 키움 일봉 **가격·수정주가·결측** 차이로 T+1 채점 숫자가 달라질 수 있음 → 키움 고집 시 `--prefer-kiwoom-ohlcv --kiwoom-interval 1.5` 등.
+- 환경변수 복구 실패 시(극히 드묾) 수동으로 `SORI_WALKFORWARD_OHLCV` 확인.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest tests/test_walkforward_daily_swing.py tests/test_kiwoom_api_rate_limit.py -q
+# -> 4 passed
+py -m pytest -q
+# -> 40 passed
+```
+
+**Handoff**
+- **Done**: 워크포워드 기본 pykrx 일봉, CLI 플래그, kiwoom rate-limit 테스트 정합.
+- **Not done**: 실제 2026-01-01~2026-05-14 전 구간 재실행으로 429 로그 소거 확인(로컬·키 설정 의존).
+- **Next top 3**
+  1. MD 분량 옵션 / score_breakdown 표 풀기(이전 핸드오프)
+  2. 워크포워드 진행률 로그(거래일 n/N)
+  3. pykrx 실패 시에만 해당 종목 키움 일봉 1회 폴백(속도·429 절충)
+
+---
+
 ## 2026-05-15 (6)
 
 ### 워크포워드: 날짜 인자 생략 시 프롬프트 + Windows 배치 UTF-8 깨짐 방지

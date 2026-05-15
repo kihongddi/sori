@@ -5,6 +5,7 @@
 # 외부 인터페이스(함수명/반환값) 유지 → analyzer.py, backtest.py, screener.py 호환
 
 import logging
+import os
 import re
 import requests
 import pandas as pd
@@ -168,8 +169,8 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     if cached and now - cached[0] < _TTL_SHORT:
         return cached[1].copy()
 
-    # 키움 API 우선
-    if _KIWOOM:
+    # 키움 API 우선 (워크포워드 대량 일봉: SORI_WALKFORWARD_OHLCV=pykrx 로 키움 스킵 가능)
+    if _KIWOOM and os.environ.get("SORI_WALKFORWARD_OHLCV") != "pykrx":
         try:
             df = kw.get_ohlcv_df(code6, days)
             if not df.empty:

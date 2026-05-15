@@ -31,8 +31,9 @@ import time as _time
 from datetime import datetime, timedelta
 from config import KIWOOM_APP_KEY, KIWOOM_SECRET_KEY
 
-# API 호출 간 최소 간격 (429 방지)
-_CALL_INTERVAL = 0.3   # 초
+# API 호출 간 최소 간격 (429 방지). set_rest_call_min_interval 로 조정 가능.
+_DEFAULT_MIN_CALL_INTERVAL = 0.3  # 초
+_MIN_CALL_INTERVAL = _DEFAULT_MIN_CALL_INTERVAL
 _last_call_ts: float = 0.0
 _REST_CALL_LOCK = threading.RLock()
 _TOKEN_LOCK = threading.RLock()
@@ -220,13 +221,33 @@ def _mark_call_failure(api_id: str, error: Exception) -> None:
         pass
 
 
+def get_rest_call_min_interval() -> float:
+    """REST 호출 사이 최소 대기(초)."""
+    with _REST_CALL_LOCK:
+        return float(_MIN_CALL_INTERVAL)
+
+
+def set_rest_call_min_interval(seconds: float | None) -> None:
+    """
+    REST 호출 간격을 임시로 바꾼다. None 이면 기본값(0.3초)으로 복구.
+    워크포워드 등 대량 조회 후 반드시 복구할 것.
+    """
+    global _MIN_CALL_INTERVAL
+    with _REST_CALL_LOCK:
+        if seconds is None:
+            _MIN_CALL_INTERVAL = _DEFAULT_MIN_CALL_INTERVAL
+        else:
+            _MIN_CALL_INTERVAL = max(0.08, min(5.0, float(seconds)))
+
+
 def _wait_for_call_slot_locked() -> None:
     """REST 호출 락 안에서 전역 호출 간격을 보장한다."""
     global _last_call_ts
     now = _time.monotonic()
     elapsed = now - _last_call_ts
-    if elapsed < _CALL_INTERVAL:
-        _time.sleep(_CALL_INTERVAL - elapsed)
+    gap = _MIN_CALL_INTERVAL
+    if elapsed < gap:
+        _time.sleep(gap - elapsed)
     _last_call_ts = _time.monotonic()
 
 
@@ -253,16 +274,17 @@ def _call(api_id: str, endpoint: str, data: dict,
             }
             last_response = None
 
-            for _attempt in range(3):
+            for _attempt in range(5):
                 _wait_for_call_slot_locked()
                 res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
                 last_response = res
                 if res.status_code == 429:
                     wait = int(res.headers.get("Retry-After", "3"))
-                    logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/3]", api_id, wait, _attempt + 1)
-                    if _attempt >= 2:
+                    wait = max(5, min(wait, 45))
+                    logger.warning("429 Rate Limit (%s) — %s초 후 재시도 [%d/5]", api_id, wait, _attempt + 1)
+                    if _attempt >= 4:
                         raise RuntimeError(f"키움 API 429 Rate Limit 재시도 초과 ({api_id})")
-                    _time.sleep(min(wait, 10))
+                    _time.sleep(wait)
                     continue
 
                 res.raise_for_status()
@@ -273,7 +295,7 @@ def _call(api_id: str, endpoint: str, data: dict,
 
                 # 키움 인증 토큰 만료/무효(8005) 시 1회 이상 즉시 재발급 후 재시도
                 if ("8005" in msg or "Token이 유효하지 않습니다" in msg) and _attempt < 2:
-                    logger.warning("키움 토큰 무효 감지 (%s) — 토큰 재발급 후 재시도 [%d/3]", api_id, _attempt + 1)
+                    logger.warning("키움 토큰 무효 감지 (%s) — 토큰 재발급 후 재시도 [%d/5]", api_id, _attempt + 1)
                     _invalidate_token()
                     token = get_token()
                     headers["authorization"] = f"Bearer {token}"

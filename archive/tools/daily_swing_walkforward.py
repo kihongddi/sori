@@ -7,6 +7,7 @@
 
 예:
   py archive/tools/daily_swing_walkforward.py --since 2026-01-01 --until 2026-05-01
+  py archive/tools/daily_swing_walkforward.py --prefer-kiwoom-ohlcv --kiwoom-interval 1.5
   py archive/tools/daily_swing_walkforward.py
   (위처럼 날짜 생략 시, 실행 중 프롬프트로 시작일·종료일 입력)
 """
@@ -43,6 +44,17 @@ def main() -> int:
         help="merged: JSON 우선, 없으면 화면 스크리너(as_of)",
     )
     p.add_argument("--universe-size", type=int, default=200)
+    p.add_argument(
+        "--prefer-kiwoom-ohlcv",
+        action="store_true",
+        help="일봉을 키움(ka10081)으로만 가져오기 — 대량 구간에서는 요청 제한에 자주 걸림",
+    )
+    p.add_argument(
+        "--kiwoom-interval",
+        type=float,
+        default=1.0,
+        help="워크포워드 동안 키움 REST 호출 최소 간격(초), 끝나면 원래 값으로 복구 (0.08~5)",
+    )
     p.add_argument("--out", default="", help="JSON 경로 (기본 data/daily_swing_walkforward_<since>_<until>.json)")
     p.add_argument(
         "--md-out",
@@ -93,6 +105,8 @@ def main() -> int:
         until,
         mode=args.mode,
         universe_size=args.universe_size,
+        prefer_kiwoom_ohlcv=args.prefer_kiwoom_ohlcv,
+        kiwoom_min_interval_sec=args.kiwoom_interval,
     )
     out_path = Path(args.out) if args.out else (
         ROOT / "data" / f"daily_swing_walkforward_{since.isoformat()}_{until.isoformat()}.json"
