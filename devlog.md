@@ -2,6 +2,52 @@
 
 ---
 
+## 2026-05-15 (5)
+
+### 워크포워드 상세 보고서(JSON+MD): 선정 스냅샷·일봉·T+1 전수
+
+**변경 파일**
+- `stock/walkforward_daily_swing.py`
+- `archive/tools/daily_swing_walkforward.py`
+- `tests/test_walkforward_daily_swing.py`
+- `devlog.md`
+- (바탕화면 배치 `SORI_워크포워드_1월~5월15.bat` 안내 줄만 보강)
+
+**변경 이유 (왜)**
+- 승·패·청산 숫자만으로는 학습용 기준점 재설정에 부족; **왜 뽑혔는지·어떤 수치로 채점됐는지**를 빠짐없이 남기길 요청.
+
+**핵심 수정 내용**
+- `simulate_trading_day`가 행마다 `detail`: `pick_snapshot`(JSON/스크리너 원본), `entry_trace`, `ohlcv_rec_tail`/`ohlcv_eval_tail`, `t1_eval`(`_eval_t1_prices_for_rec` 반환 전부), `day_meta`(모멘텀 스캔 전수·스크리너 버킷/필터 샘플 등) 포함.
+- `build_momentum_candidates_for_date(..., diagnostics=True)`로 스캔 코드별 결과 코드(reason) 기록.
+- `json_sanitize` + `write_report` 전체 sanitize로 JSON 저장 안정화.
+- `render_walkforward_markdown` / `write_markdown_report`: 거래일 요약 테이블 + 종목별 마크다운(표·JSON 블록).
+- CLI: 기본 `data/daily_swing_walkforward_<since>_<until>.md` 동시 생성, `--md-out` / `--no-md`.
+
+**리스크/롤백 포인트**
+- MD/JSON 용량·민감정보(종목명 등) 로컬 파일에 평문 저장 → 공유 시 주의.
+- 모멘텀 `scanned`가 일자당 최대 max_scan 줄로 커질 수 있음.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest tests/test_walkforward_daily_swing.py -q
+# -> 2 passed
+py -m pytest -q
+# -> 40 passed
+```
+
+**Handoff**
+- **Done**
+  - 상세 detail 필드, MD 보고서, CLI 옵션, 배치 안내.
+- **Not done**
+  - 장기 구간 실제 실행 후 MD 가독성(분량) 사용자 피드백 반영.
+- **Next top 3**
+  1. MD를 HTML로 변환하거나 섹션 접기(옵션)
+  2. 스크리너 `score_breakdown`을 표 형으로 더 풀어쓰기
+  3. AI 스윙 필터 단계를 옵션으로 붙일지 결정
+
+---
+
 ## 2026-05-15 (4)
 
 ### 매 거래일 15시 추천 워크포워드( JSON 우선 + as_of 스크리너 폴백 )

@@ -32,6 +32,12 @@ def main() -> int:
     )
     p.add_argument("--universe-size", type=int, default=200)
     p.add_argument("--out", default="", help="JSON 경로 (기본 data/daily_swing_walkforward_<since>_<until>.json)")
+    p.add_argument(
+        "--md-out",
+        default="",
+        help="상세 마크다운 보고서 경로 (기본: JSON과 같은 이름 .md)",
+    )
+    p.add_argument("--no-md", action="store_true", help="마크다운 보고서 생성 생략")
     args = p.parse_args()
 
     since = date.fromisoformat(str(args.since)[:10])
@@ -40,7 +46,11 @@ def main() -> int:
         print("since > until", file=sys.stderr)
         return 2
 
-    from stock.walkforward_daily_swing import run_daily_swing_walkforward, write_report
+    from stock.walkforward_daily_swing import (
+        run_daily_swing_walkforward,
+        write_markdown_report,
+        write_report,
+    )
 
     r = run_daily_swing_walkforward(
         since,
@@ -53,6 +63,10 @@ def main() -> int:
     )
     write_report(r, out_path)
 
+    md_path = Path(args.md_out) if args.md_out else out_path.with_suffix(".md")
+    if not args.no_md:
+        write_markdown_report(r, md_path)
+
     print(
         f"[워크포워드] {r['since']}~{r['until']} mode={r['mode']} | "
         f"거래일 {r['trading_days']}일 | 채점 {r['judged_total']}건 | "
@@ -60,6 +74,8 @@ def main() -> int:
         f"스킵 {r['skips']} | 승률(채점분모) {r['win_rate_pct']}%"
     )
     print(f"[저장] {out_path}")
+    if not args.no_md:
+        print(f"[상세보고서 MD] {md_path}")
     return 0
 
 
