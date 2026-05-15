@@ -607,5 +607,6 @@ def render_walkforward_markdown(payload: dict) -> str:
 
 
 def write_markdown_report(payload: dict, path: Path) -> None:
+    """utf-8-sig: Windows Word/메모장이 UTF-8로 자동 인식(한글 깨짐 방지). JSON은 BOM 없이 utf-8 유지."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_walkforward_markdown(payload), encoding="utf-8")
+    path.write_text(render_walkforward_markdown(payload), encoding="utf-8-sig")

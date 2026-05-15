@@ -2,6 +2,38 @@
 
 ---
 
+## 2026-05-15 (9)
+
+### 워크포워드 MD: Word에서 한글 깨짐 방지(UTF-8 BOM)
+
+**변경 파일**
+- `stock/walkforward_daily_swing.py` — `write_markdown_report` 저장 인코딩 `utf-8` → `utf-8-sig`
+- `tests/test_walkforward_daily_swing.py` — BOM 선두 바이트 단위 테스트
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 `.md`를 **Microsoft Word**로 열 때 “파일 변환”에서 기본이 서유럽어 등으로 잡혀 **UTF-8 한글이 모지바케로 표시**됨.
+- `utf-8-sig`(BOM)로 저장하면 Word/메모장이 UTF-8로 인식하기 쉬움. JSON은 표준상 BOM 없이 `utf-8` 유지.
+
+**리스크/롤백 포인트**
+- 일부 Unix 도구가 BOM을 싫어할 수 있음 → `grep`/파이프라인 스크립트는 `utf-8`로 읽으면 첫 줄만 BOM 1글자 주의.
+
+**검증 커맨드 + 결과**
+```powershell
+py -m pytest tests/test_walkforward_daily_swing.py -q
+# -> 4 passed
+```
+
+**Handoff**
+- **Done**: MD utf-8-sig, 테스트.
+- **Not done**: 사용자가 기존 MD를 다시 생성(워크포워드 재실행)해야 새 인코딩 적용.
+- **Next top 3**
+  1. `evaluate_pending` 오래된 건 `ohlcv_as_of` (이전 핸드오프)
+  2. MD 분량 옵션
+  3. 워크포워드 진행률 로그
+
+---
+
 ## 2026-05-15 (8)
 
 ### 워크포워드 채점 0건 수정(T+1 과거 일봉) + Windows에서 결과 자동 열기

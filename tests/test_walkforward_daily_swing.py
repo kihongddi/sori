@@ -65,6 +65,33 @@ def test_run_daily_swing_walkforward_aggregates(monkeypatch):
     assert r["skips"] == 1
 
 
+def test_write_markdown_report_starts_with_utf8_bom(tmp_path):
+    from stock.walkforward_daily_swing import write_markdown_report
+
+    p = tmp_path / "wf.md"
+    write_markdown_report(
+        {
+            "since": "2026-01-01",
+            "until": "2026-01-02",
+            "mode": "merged",
+            "universe_size": 10,
+            "trading_days": 1,
+            "picks_total": 0,
+            "judged_total": 0,
+            "wins": 0,
+            "losses": 0,
+            "liquidations": 0,
+            "skips": 0,
+            "win_rate_pct": 0.0,
+            "report": {"note": "테스트"},
+            "per_day": [],
+            "rows": [],
+        },
+        p,
+    )
+    assert p.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
 def test_render_walkforward_markdown_smoke():
     from stock.walkforward_daily_swing import render_walkforward_markdown
 
