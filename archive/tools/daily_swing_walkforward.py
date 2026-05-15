@@ -7,6 +7,8 @@
 
 예:
   py archive/tools/daily_swing_walkforward.py --since 2026-01-01 --until 2026-05-01
+  py archive/tools/daily_swing_walkforward.py
+  (위처럼 날짜 생략 시, 실행 중 프롬프트로 시작일·종료일 입력)
 """
 from __future__ import annotations
 
@@ -21,9 +23,19 @@ if str(ROOT) not in sys.path:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="일자별 오버나이트 추천 워크포워드(승·패·청산)")
-    p.add_argument("--since", required=True)
-    p.add_argument("--until", required=True)
+    p = argparse.ArgumentParser(
+        description="일자별 오버나이트 추천 워크포워드(승·패·청산 + 상세 JSON/MD)",
+    )
+    p.add_argument(
+        "--since",
+        default=None,
+        help="시작일 YYYY-MM-DD (생략 시 실행 중 입력)",
+    )
+    p.add_argument(
+        "--until",
+        default=None,
+        help="종료일 YYYY-MM-DD (생략 시 실행 중 입력)",
+    )
     p.add_argument(
         "--mode",
         choices=["merged", "json_only", "screen_only"],
@@ -40,8 +52,32 @@ def main() -> int:
     p.add_argument("--no-md", action="store_true", help="마크다운 보고서 생성 생략")
     args = p.parse_args()
 
-    since = date.fromisoformat(str(args.since)[:10])
-    until = date.fromisoformat(str(args.until)[:10])
+    def _prompt_ymd(label: str) -> str:
+        while True:
+            try:
+                raw = input(f"{label} (YYYY-MM-DD): ").strip()
+            except EOFError:
+                raw = ""
+            if not raw:
+                print("날짜가 비어 있습니다.", file=sys.stderr)
+                continue
+            key = raw[:10]
+            try:
+                date.fromisoformat(key)
+            except ValueError:
+                print("형식이 맞지 않습니다. 예: 2026-01-15", file=sys.stderr)
+                continue
+            return key
+
+    since_s = (args.since or "").strip()[:10] or None
+    until_s = (args.until or "").strip()[:10] or None
+    if not since_s:
+        since_s = _prompt_ymd("시작일")
+    if not until_s:
+        until_s = _prompt_ymd("종료일")
+
+    since = date.fromisoformat(since_s)
+    until = date.fromisoformat(until_s)
     if since > until:
         print("since > until", file=sys.stderr)
         return 2

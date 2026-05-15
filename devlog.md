@@ -2,6 +2,37 @@
 
 ---
 
+## 2026-05-15 (6)
+
+### 워크포워드: 날짜 인자 생략 시 프롬프트 + Windows 배치 UTF-8 깨짐 방지
+
+**변경 파일**
+- `archive/tools/daily_swing_walkforward.py`
+- `archive/tools/run_walkforward_windows.bat` (신규)
+- `devlog.md`
+- 바탕화면 `SORI_walkforward_run.bat`, `SORI_워크포워드_1월~5월15.bat` (ASCII 전용으로 교체)
+
+**변경 이유 (왜)**
+- 배치에 한글·괄호·날짜가 섞인 `echo`가 cmd 코드페이지에 깨져 **명령 조각으로 실행**되는 현상.
+- 시작·종료일을 사용자가 매번 정하고 싶음.
+
+**핵심 수정 내용**
+- `--since` / `--until` 선택으로 변경; 둘 중 비어 있으면 실행 중 `input()`으로 입력.
+- 저장소용 `run_walkforward_windows.bat`: `%~dp0` 기준 프로젝트 루트, `set /p`로 날짜만 받음( echo 는 ASCII ).
+- 바탕화면 배치 두 개 동일 패턴으로 교체 + 영문 파일명 `SORI_walkforward_run.bat` 추가.
+
+**검증**
+```powershell
+py -m pytest -q
+```
+
+**Handoff**
+- **Done**: 인자 생략 프롬프트, 안전 배치.
+- **Not done**: 없음.
+- **Next top 3**: (이전 핸드오프 유지) MD 분량 옵션 / score_breakdown 표 풀기 / AI 스윙 옵션.
+
+---
+
 ## 2026-05-15 (5)
 
 ### 워크포워드 상세 보고서(JSON+MD): 선정 스냅샷·일봉·T+1 전수
