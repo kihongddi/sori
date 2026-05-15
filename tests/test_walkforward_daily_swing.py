@@ -34,7 +34,9 @@ def test_eval_t1_prices_for_rec_ohlcv_as_of_finds_historical_bar(monkeypatch):
     out = bt._eval_t1_prices_for_rec(rec, eval_d, "2026-01-02", ohlcv_as_of=eval_d)
     assert out is not None
     assert out["outcome"] in ("승", "패", "청산")
-    assert "일봉" in (out.get("mnote") or "")
+    m = out.get("mnote") or ""
+    assert "T+1" in m
+    assert ("일봉" in m) or ("09:00" in m) or ("분봉" in m)
 
 
 def test_run_daily_swing_walkforward_aggregates(monkeypatch):
@@ -63,6 +65,40 @@ def test_run_daily_swing_walkforward_aggregates(monkeypatch):
     assert r["wins"] == 1
     assert r["losses"] == 1
     assert r["skips"] == 1
+
+
+def test_render_walkforward_brief_report_smoke():
+    from stock.walkforward_daily_swing import render_walkforward_brief_report
+
+    txt = render_walkforward_brief_report(
+        {
+            "since": "2026-01-01",
+            "until": "2026-01-31",
+            "mode": "merged",
+            "wins": 1,
+            "losses": 1,
+            "liquidations": 0,
+            "judged_total": 2,
+            "skips": 0,
+            "win_rate_pct": 50.0,
+            "trading_days": 1,
+            "report": {"walkforward_ohlcv": "pykrx_preferred"},
+            "rows": [
+                {
+                    "outcome": "승",
+                    "detail": {"t1_eval": {"mnote": "T+1 09:00~10:00 1분봉 기준"}},
+                },
+                {
+                    "outcome": "패",
+                    "detail": {"t1_eval": {"mnote": "T+1 일봉 fallback"}},
+                },
+            ],
+            "per_day": [{"date": "2026-01-02", "source": "screen", "n_picks": 2}],
+        }
+    )
+    assert "승 **1**" in txt
+    assert "패 **1**" in txt
+    assert "분봉" in txt or "09:00" in txt
 
 
 def test_write_markdown_report_starts_with_utf8_bom(tmp_path):

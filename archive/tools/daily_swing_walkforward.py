@@ -9,7 +9,8 @@
   py archive/tools/daily_swing_walkforward.py --since 2026-01-01 --until 2026-05-01
   py archive/tools/daily_swing_walkforward.py --prefer-kiwoom-ohlcv --kiwoom-interval 1.5
   py archive/tools/daily_swing_walkforward.py
-  (끝나면 Windows에서 보고서·탐색기 자동 열림 — 끄려면 --no-open)
+  (기본: 사람용 짧은 *_brief.md 만 저장. 아주 긴 상세 md는 --detail-md)
+  (끝나면 Windows에서 요약 파일·탐색기 자동 열림 — 끄려면 --no-open)
   (위처럼 날짜 생략 시, 실행 중 프롬프트로 시작일·종료일 입력)
 """
 from __future__ import annotations
@@ -50,7 +51,7 @@ def _open_result_files(highlight: Path) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="일자별 오버나이트 추천 워크포워드(승·패·청산 + 상세 JSON/MD)",
+        description="일자별 오버나이트 워크포워드: 기본은 사람용 요약 _brief.md, 상세 md는 --detail-md",
     )
     p.add_argument(
         "--since",
@@ -84,9 +85,28 @@ def main() -> int:
     p.add_argument(
         "--md-out",
         default="",
-        help="상세 마크다운 보고서 경로 (기본: JSON과 같은 이름 .md)",
+        help="상세 마크다운 경로 (--detail-md 일 때만, 기본: JSON과 같은 이름 .md)",
     )
-    p.add_argument("--no-md", action="store_true", help="마크다운 보고서 생성 생략")
+    p.add_argument(
+        "--no-md",
+        action="store_true",
+        help="요약·상세 마크다운 모두 생략(JSON만)",
+    )
+    p.add_argument(
+        "--no-brief",
+        action="store_true",
+        help="사람용 요약 _brief.md 생략",
+    )
+    p.add_argument(
+        "--detail-md",
+        action="store_true",
+        help="시뮬레이터용 매우 긴 상세 .md 추가 저장",
+    )
+    p.add_argument(
+        "--brief-out",
+        default="",
+        help="요약 md 경로 (기본: JSON stem + _brief.md)",
+    )
     p.add_argument(
         "--no-open",
         action="store_true",
@@ -135,6 +155,7 @@ def main() -> int:
 
     from stock.walkforward_daily_swing import (
         run_daily_swing_walkforward,
+        write_brief_walkforward_report,
         write_markdown_report,
         write_report,
     )
@@ -152,16 +173,25 @@ def main() -> int:
     )
     write_report(r, out_path)
 
-    md_path = Path(args.md_out) if args.md_out else out_path.with_suffix(".md")
-    md_written = md_path
+    brief_written: Path | None = None
+    md_written: Path | None = None
     if not args.no_md:
-        md_written = write_markdown_report(r, md_path)
-        if md_written.resolve() != md_path.resolve():
-            print(
-                f"[알림] 이전 보고서 파일이 다른 프로그램(워드 등)에서 열려 있어 "
-                f"새 이름으로 저장했습니다:\n  {md_written}",
-                file=sys.stderr,
-            )
+        if not args.no_brief:
+            brief_path = Path(args.brief_out) if args.brief_out else out_path.with_name(f"{out_path.stem}_brief.md")
+            brief_written = write_brief_walkforward_report(r, brief_path)
+            if brief_written.resolve() != brief_path.resolve():
+                print(
+                    f"[알림] 요약 파일을 다른 이름으로 저장했습니다:\n  {brief_written}",
+                    file=sys.stderr,
+                )
+        if args.detail_md:
+            md_path = Path(args.md_out) if args.md_out else out_path.with_suffix(".md")
+            md_written = write_markdown_report(r, md_path)
+            if md_written.resolve() != md_path.resolve():
+                print(
+                    f"[알림] 상세 MD가 다른 이름으로 저장되었습니다:\n  {md_written}",
+                    file=sys.stderr,
+                )
 
     print(
         f"[워크포워드] {r['since']}~{r['until']} mode={r['mode']} | "
@@ -170,13 +200,15 @@ def main() -> int:
         f"스킵 {r['skips']} | 승률(채점분모) {r['win_rate_pct']}%"
     )
     print(f"[저장] {out_path}")
-    if not args.no_md:
-        print(f"[상세보고서 MD] {md_written}")
+    if brief_written is not None:
+        print(f"[요약 보고서] {brief_written}")
+    if md_written is not None:
+        print(f"[상세 MD 시뮬용] {md_written}")
     if not args.no_open:
-        to_open = md_written if not args.no_md else out_path
+        to_open = brief_written or md_written or out_path
         _open_result_files(to_open)
         if sys.platform == "win32":
-            print("[보기] 보고서 파일·저장 폴더를 열었습니다(막혀 있으면 위 [보기] 오류 줄을 확인).")
+            print("[보기] 위 파일·폴더를 열었습니다(막혀 있으면 [보기] 오류 줄 확인).")
     return 0
 
 

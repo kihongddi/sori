@@ -607,16 +607,88 @@ def render_walkforward_markdown(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def write_markdown_report(payload: dict, path: Path) -> Path:
-    """
-    utf-8-sig: Windows Word/메모장이 UTF-8로 자동 인식(한글 깨짐 방지).
+def _t1_chapter_stats(rows: list[dict]) -> tuple[int, int]:
+    """채점된 행 기준: 분봉(09~10) 반영 건수 vs 일봉 대체 건수."""
+    intr = 0
+    daily = 0
+    for r in rows:
+        if r.get("outcome") not in ("승", "패", "청산"):
+            continue
+        t1 = (r.get("detail") or {}).get("t1_eval") or {}
+        m = str(t1.get("mnote") or "")
+        if "일봉" in m:
+            daily += 1
+        elif "09:00" in m or "분봉" in m:
+            intr += 1
+        else:
+            daily += 1
+    return intr, daily
 
-    Windows에서 대상 .md가 워드 등으로 열려 있으면 덮어쓰기가 PermissionError로 실패한다.
-    임시 파일에 쓴 뒤 os.replace로 옮기고, 몇 번 재시도한 뒤에도 안 되면 타임스탬프 붙인 새 파일에 저장한다.
-    실제 저장된 경로를 반환한다.
-    """
+
+def render_walkforward_brief_report(payload: dict) -> str:
+    """사람이 읽는 한 장 요약(승·패·청산 + 규칙·근거 + 거래일 한 줄). 상세 JSON/긴 MD는 시뮬용."""
+    since = payload.get("since")
+    until = payload.get("until")
+    mode = payload.get("mode")
+    rows = list(payload.get("rows") or [])
+    intr, daily = _t1_chapter_stats(rows)
+    total_j = int(payload.get("judged_total") or 0)
+
+    lines: list[str] = []
+    lines.append("# SORI 워크포워드 요약 (사람용)")
+    lines.append("")
+    lines.append(f"- 기간: **{since}** ~ **{until}** · 모드 `{mode}` · 거래일 {payload.get('trading_days', '-')}일")
+    lines.append(
+        f"- **결과**: 승 **{payload.get('wins')}** / 패 **{payload.get('losses')}** / 청산 **{payload.get('liquidations')}** "
+        f"(채점 {total_j}건 · 스킵 {payload.get('skips')}건 · 승률 {payload.get('win_rate_pct')}% )"
+    )
+    lines.append("")
+    lines.append("## 시뮬이 따른 규칙·근거")
+    lines.append("")
+    lines.append(
+        "1. **종가매매 T+1 채점**: 추천일에 확정한 **진입가(entry)** 를 고정하고, **다음 거래일(T+1) 09:00~10:00** 구간의 "
+        "**분봉(키움 1분 → 없으면 60분)** 이 있으면 그 구간의 **고가·저가·종가**로 +5% 승·-5% 청산 등을 판정합니다. "
+        "분봉이 없을 때만 **그날 일봉**으로 대체합니다."
+    )
+    lines.append(
+        "2. **추천 후보**: merged면 `daily_recommendations.json` 에 해당 날짜 키가 있으면 그 **items** 를 그대로 쓰고, "
+        "없으면 시총 상위 유니버스에서 **전일 종가 대비 당일 종가 +2% 이상** 모멘텀 후보를 만든 뒤 "
+        "`screen_stocks(as_of, adaptive_off)` 로 main / high_risk 상위만 뽑습니다."
+    )
+    lines.append(
+        "3. **‘익일 갭상 예상’과의 관계**: 위 2번은 **당일 강세·스크리너 점수** 기준입니다. "
+        "**다음날 시가 갭을 따로 예측하는 모델은 아닙니다.** 갭상 기대와 겹칠 수는 있으나 동일하지 않습니다."
+    )
+    lines.append(
+        "4. **이번 실행에서 T+1 가격 출처**: 분봉(09~10) 반영 **{0}**건 · 일봉만 **{1}**건 (채점 {2}건 중).".format(
+            intr, daily, total_j
+        )
+    )
+    rep = payload.get("report") or {}
+    woh = rep.get("walkforward_ohlcv")
+    if woh:
+        lines.append(f"5. **일봉(후보·진입가 산출 등) 데이터 경로**: `{woh}` (워크포워드 기본은 pykrx로 키움 일봉 폭주를 피함).")
+    lines.append("")
+    lines.append("## 거래일별 한 줄")
+    lines.append("")
+    lines.append("| 날짜 | 소스 | 픽 수 | 비고 |")
+    lines.append("|---|---|---:|---|")
+    for pd in payload.get("per_day") or []:
+        meta = pd.get("meta") or {}
+        src = pd.get("source") or "-"
+        note = "JSON 추천" if src == "json" else ("모멘텀+스크린" if src == "screen" else src)
+        lines.append(f"| {pd.get('date')} | {src} | {pd.get('n_picks')} | {note} |")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append("*상세 JSON·아주 긴 마크다운(시뮬레이터용)은 `--detail-md` 로 따로 뽑을 수 있습니다.*")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _atomic_write_utf8_sig(path: Path, text: str) -> Path:
+    """utf-8-sig + Windows 잠금 시 재시도·대체 파일명."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = render_walkforward_markdown(payload)
     enc = "utf-8-sig"
     tmp = path.with_name(f".{path.stem}.writing.{os.getpid()}.tmp.md")
     tmp.write_text(text, encoding=enc)
@@ -639,7 +711,7 @@ def write_markdown_report(payload: dict, path: Path) -> Path:
             except OSError:
                 pass
         logger.warning(
-            "워크포워드 MD를 기본 경로에 쓸 수 없어(파일이 다른 프로그램에서 열려 있음 등) 대체 경로에 저장했습니다: %s",
+            "워크포워드 파일을 기본 경로에 쓸 수 없어 대체 경로에 저장했습니다: %s",
             alt,
         )
         return alt
@@ -649,3 +721,13 @@ def write_markdown_report(payload: dict, path: Path) -> Path:
         except OSError:
             pass
         raise
+
+
+def write_brief_walkforward_report(payload: dict, path: Path) -> Path:
+    """사람용 짧은 요약 .md (utf-8-sig)."""
+    return _atomic_write_utf8_sig(path, render_walkforward_brief_report(payload))
+
+
+def write_markdown_report(payload: dict, path: Path) -> Path:
+    """시뮬레이터용 상세 마크다운 (utf-8-sig)."""
+    return _atomic_write_utf8_sig(path, render_walkforward_markdown(payload))

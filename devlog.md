@@ -2,6 +2,38 @@
 
 ---
 
+## 2026-05-15 (12)
+
+### 워크포워드: 사람용 `_brief.md` 기본 + T+1 분봉(09~10) 재적용
+
+**변경 파일**
+- `stock/backtest.py` — `ohlcv_as_of` 있어도 `_get_t1_intraday_window` 호출(분봉 우선 유지)
+- `stock/walkforward_daily_swing.py` — `render_walkforward_brief_report`, `write_brief_walkforward_report`, `_atomic_write_utf8_sig` 공통화
+- `archive/tools/daily_swing_walkforward.py` — 기본 요약만 저장, `--detail-md` 시 상세 md, `--no-brief` / `--brief-out`, 자동 열기는 요약 우선
+- `archive/tools/run_walkforward_windows.bat` — 출력 파일 안내
+- `tests/test_walkforward_daily_swing.py` — 요약 렌더 스모크, T+1 mnote 단언 완화
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자: 초대형 md는 시뮬용, 사람은 승·패·청산 + 규칙·근거 요약만 원함.
+- 종가매매 규칙상 T+1 **09~10시 고저**가 핵심인데 워크포워드에서 분봉을 끈 채 일봉만 쓰던 상태를 되돌림.
+
+**리스크/롤백 포인트**
+- 워크포워드 구간이 길면 **키움 분봉 호출량·429** 증가 가능 → `kiwoom-interval` 조정 또는 `--prefer-kiwoom-ohlcv`/`SORI_WALKFORWARD_OHLCV` 전략은 일봉 쪽만 영향.
+
+**검증**
+```powershell
+py -m pytest -q
+# -> 43 passed
+```
+
+**Handoff**
+- **Done**: brief 기본, detail-md 옵션, 분봉 T+1.
+- **Not done**: 없음.
+- **Next top 3**: 진행률 로그 / MD 분량 세분 옵션 / evaluate_pending ohlcv_as_of
+
+---
+
 ## 2026-05-15 (11)
 
 ### 워크포워드 CLI: `md_path` NameError 복구 + 날짜 YYYYMMDD 허용
