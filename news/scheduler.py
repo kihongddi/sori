@@ -535,7 +535,22 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         )
 
         if not candidates:
-            await _run_sync(send_message, "⚠️ 오늘 상승 테마가 없거나 데이터를 가져올 수 없어요.")
+            if not themes:
+                _alert = (
+                    "⚠️ <b>[15:00 오버나이트 추천]</b> 오늘 상승 테마를 찾지 못했어요.\n"
+                    "· 키움 테마 API·네이버 폴백 모두 0건 (장세가 매우 약하거나 연결 문제)\n"
+                    "· sori.log 에서 <code>theme_mapper</code> 줄을 확인해 주세요."
+                )
+            else:
+                names = ", ".join(
+                    str(t.get("keyword") or "") for t in themes[:5] if t.get("keyword")
+                )
+                _alert = (
+                    "⚠️ <b>[15:00 오버나이트 추천]</b> 테마는 잡혔지만 구성 종목을 못 가져왔어요.\n"
+                    f"· 테마 {len(themes)}개: {names or '(이름 없음)'}\n"
+                    "· 키움 ka90002(테마 구성종목) 또는 네이버 폴백 실패 — sori.log 확인"
+                )
+            await _run_sync(send_message, _alert)
             return
 
         # 2. 오늘 상승 테마 뉴스를 먼저 수집하고 digest를 재생성해야

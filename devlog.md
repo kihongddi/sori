@@ -2,6 +2,33 @@
 
 ---
 
+## 2026-05-15 (13)
+
+### 15:00 추천: 상승 테마 0건 — 키움 ka90001 date_tp·정렬 버그 수정
+
+**변경 파일**
+- `stock/theme_mapper.py` — `date_tp` 10→1, `sort_by` 1→3(상위등락률), 임계 완화·네이버 폴백, 구성종목 네이버 재시도
+- `news/scheduler.py` — 후보 0건 시 테마 유무에 따른 구체 알림
+- `tests/test_theme_mapper_rising.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- sori.log: `오늘 상승 테마(3% 이상)가 없음` → ka90001이 **10일 전** 데이터(`date_tp=10`)+**기간수익률 정렬**이라 당일 +3% 테마가 안 잡힘.
+- 실제 조회 테스트: 수정 후 테마 2건·종목 12건 수집 가능(당일 최고 등락 ~2.6%라 3% 완화 로직 동작).
+
+**검증**
+```powershell
+py -c "from stock.theme_mapper import get_rising_themes, get_top_theme_stocks; th=get_rising_themes(3,5); c=get_top_theme_stocks(5,3,themes=th); print(len(th), len(c))"
+py -m pytest tests/test_theme_mapper_rising.py -q
+```
+
+**Handoff**
+- **Done**: date_tp/sort_by, 완화·폴백, 알림 문구, 테스트.
+- **Not done**: 봇 재시작 후 15:00 실제 추천 1회 확인.
+- **Next top 3**: catch-up 중복 실행 정리 / evaluate_pending / 워크포워드 진행률
+
+---
+
 ## 2026-05-15 (12)
 
 ### 워크포워드: 사람용 `_brief.md` 기본 + T+1 분봉(09~10) 재적용
