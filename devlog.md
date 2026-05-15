@@ -2,6 +2,51 @@
 
 ---
 
+## 2026-05-15 (3)
+
+### 추천일 구간 승·패·청산 집계 API + 로컬 감사 스크립트
+
+**변경 파일**
+- `stock/backtest.py`
+- `archive/tools/rec_date_outcome_audit.py`
+- `tests/test_backtest_rec_date_stats.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `get_period_outcome_stats`가 쓰는 `_fetch_evaluated_rows_in_period`는 `evaluated_at` 조건이 섞여 있어, 사용자가 원하는 **추천일(rec_date) 구간**만으로 승·패·청산을 세기 어려움.
+- 2026-01-01~2026-05-01 등 장기 구간을 **운영과 동일한 `_eval_t1_prices_for_rec`** 기준으로 백필·재채점·집계할 로컬 실행기 필요.
+
+**핵심 수정 내용**
+- `get_outcome_stats_by_rec_date_range(since_iso, until_iso)`: `evaluated=1` + `substr(rec_date,1,10)` 구간 필터 + `_result_outcome` 집계, `by_bucket` 포함.
+- `evaluate_pending_for_rec_date(rec_date_iso)`: 기존 `evaluate_yesterday` 본문 분리; `evaluate_yesterday`는 해당 함수 호출만.
+- `reprice_evaluated_recommendations(..., until_rec_date_iso=...)`: 구간 상한 필터 추가; `rec_date` 파싱 시 `[:10]` 방어.
+- `archive/tools/rec_date_outcome_audit.py`: `--since`/`--until` 필수, `--backfill`/`--reprice`/`--sleep-sec`/`--out`, JSON 저장 기본 `data/rec_date_outcome_<since>_<until>.json`.
+- `tests/test_backtest_rec_date_stats.py`: 집계·substr·reprice until 필터 단위 테스트.
+
+**리스크/롤백 포인트**
+- `_next_weekday`는 공휴일 미반영(기존과 동일). 백필 시 키움/분봉 호출량·실패 건은 로그 의존.
+- `reprice` 시그니처 확장: 기존 호출은 위치 인자만 사용 시 동작 동일.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# -> 3 passed
+```
+
+**Handoff**
+- **Done**
+  - 추천일 전용 집계 API, 일자 단위 평가 분리, reprice 상한, 감사 CLI, 단위 테스트.
+- **Not done**
+  - 실제 `backtest.db`로 전체 구간 `--backfill --reprice` 장시간 실행(사용자 로컬).
+  - `_next_weekday` → 거래일 캘린더 반영 시 평가일 정합성 개선.
+- **Next top 3**
+  1. 사용자 PC에서 `py archive/tools/rec_date_outcome_audit.py --since 2026-01-01 --until 2026-05-01 --backfill --reprice` 실행 후 JSON·승패 확인
+  2. `rec_date`가 항상 `YYYY-MM-DD`인지 운영 DB 샘플 점검(타임스탬프 저장 시 `evaluate_pending` 등호 이슈)
+  3. 메인 1종·선정 이유 스냅샷 등 제품 규칙 반영
+
+---
+
 ## 2026-05-15 (2)
 
 ### 정오 평가 → 15시 스크리너 점수에 적응 가중치 반영

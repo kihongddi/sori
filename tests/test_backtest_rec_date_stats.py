@@ -1,0 +1,121 @@
+"""추천일(rec_date) 구간 집계 get_outcome_stats_by_rec_date_range."""
+
+from sqlalchemy.orm import sessionmaker
+
+from stock import backtest as bt
+
+
+def _make_rec(**kwargs):
+    defaults = dict(
+        rec_date="2026-02-01",
+        stock_code="000001",
+        stock_name="테스트",
+        theme="",
+        bucket="main",
+        entry_price=10000.0,
+        screen_score=0.0,
+        catchup_gap=0.0,
+        trading_value=0,
+        rsi=50.0,
+        volume_ratio=1.0,
+        inv_foreign=0,
+        inv_inst=0,
+        inv_indiv=0,
+        news_issues="[]",
+        risk_warnings="[]",
+        stock_diff=0.0,
+        trading_hours_json="{}",
+        evaluated=1,
+        t1_return_pct=1.0,
+        t1_hit_stop=0,
+        t1_hit_target1=0,
+        t1_hit_target2=0,
+    )
+    defaults.update(kwargs)
+    return bt.Recommendation(**defaults)
+
+
+def test_get_outcome_stats_by_rec_date_range_counts(monkeypatch):
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add_all(
+        [
+            _make_rec(rec_date="2026-01-15", t1_return_pct=2.0, t1_hit_stop=0),  # 승
+            _make_rec(rec_date="2026-02-01", t1_return_pct=-1.0, t1_hit_stop=0),  # 패
+            _make_rec(rec_date="2026-02-01", stock_code="000002", t1_return_pct=-5.0, t1_hit_stop=1),  # 청산
+            _make_rec(rec_date="2026-06-01", t1_return_pct=9.0, t1_hit_stop=0),  # 범위 밖
+            _make_rec(rec_date="2025-12-31", t1_return_pct=1.0, t1_hit_stop=0),  # 범위 밖
+        ]
+    )
+    sess.commit()
+    sess.close()
+
+    out = bt.get_outcome_stats_by_rec_date_range("2026-01-01", "2026-05-01")
+    assert out["total"] == 3
+    assert out["wins"] == 1
+    assert out["losses"] == 1
+    assert out["liquidations"] == 1
+    assert "main" in out["by_bucket"]
+
+
+def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatch):
+    """rec_date에 시각이 붙어도 앞 10자로 구간에 포함된다."""
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add(
+        _make_rec(
+            rec_date="2026-03-10T15:30:00",
+            t1_return_pct=0.1,
+            t1_hit_stop=0,
+        )
+    )
+    sess.commit()
+    sess.close()
+
+    out = bt.get_outcome_stats_by_rec_date_range("2026-03-01", "2026-03-31")
+    assert out["total"] == 1
+    assert out["wins"] == 1
+
+
+def test_reprice_until_rec_date_iso_filters(monkeypatch):
+    """until_rec_date_iso 가 있으면 그 이후 rec_date는 재채점 대상에서 제외된다."""
+    calls = []
+
+    def fake_eval(rec, ed, target):
+        calls.append((rec.stock_code, str(rec.rec_date)[:10]))
+        return None
+
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add_all(
+        [
+            _make_rec(rec_date="2026-01-10", stock_code="111111", evaluated=1),
+            _make_rec(rec_date="2026-02-20", stock_code="222222", evaluated=1),
+        ]
+    )
+    sess.commit()
+    sess.close()
+
+    monkeypatch.setattr(bt, "_eval_t1_prices_for_rec", fake_eval)
+    n = bt.reprice_evaluated_recommendations(
+        since_rec_date_iso="2026-01-01",
+        until_rec_date_iso="2026-01-31",
+    )
+    assert n == 0
+    assert len(calls) == 1
+    assert calls[0][0] == "111111"

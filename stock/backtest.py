@@ -16,7 +16,7 @@ import logging
 from datetime import datetime, date, timedelta, timezone
 
 import pytz
-from sqlalchemy import Column, Integer, Text, Float, and_, or_, text
+from sqlalchemy import Column, Integer, Text, Float, and_, or_, text, func
 from sqlalchemy.orm import sessionmaker
 
 from sqlalchemy import create_engine
@@ -737,10 +737,12 @@ def _result_outcome(return_pct: float | None, hit_stop: int | None) -> str:
 def reprice_evaluated_recommendations(
     since_rec_date_iso: str | None = None,
     rec_date_eq: str | None = None,
+    until_rec_date_iso: str | None = None,
 ) -> int:
     """
     이미 evaluated=1인 행의 T+1 수익률을 (진입가·일봉·분봉 기준) 다시 계산.
     rec_date_eq 가 있으면 해당 추천일만; 없으면 since_rec_date_iso 이상 (None이면 최근 60일).
+    until_rec_date_iso 가 있으면 rec_date <= until 까지로 상한을 건다(rec_date_eq 사용 시 무시).
     """
     _ensure_tables()
     kst = _kst_today()
@@ -756,13 +758,15 @@ def reprice_evaluated_recommendations(
             q = q.filter(Recommendation.rec_date == rec_date_eq)
         else:
             q = q.filter(Recommendation.rec_date >= since)
+            if until_rec_date_iso:
+                q = q.filter(Recommendation.rec_date <= until_rec_date_iso)
         rows = q.all()
         json_codes = _json_code_set_for_rec_date(rec_date_eq) if rec_date_eq else set()
         if json_codes:
             rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
         for rec in rows:
             try:
-                td = date.fromisoformat(rec.rec_date)
+                td = date.fromisoformat(str(rec.rec_date)[:10])
             except Exception:
                 continue
             ed = _next_weekday(td)
@@ -783,7 +787,12 @@ def reprice_evaluated_recommendations(
             rec.t1_hit_stop = out["hit_stop"]
             n += 1
         session.commit()
-        log_scope = f"rec_date={rec_date_eq}" if rec_date_eq else f"since {since}"
+        if rec_date_eq:
+            log_scope = f"rec_date={rec_date_eq}"
+        elif until_rec_date_iso:
+            log_scope = f"since {since} until {until_rec_date_iso}"
+        else:
+            log_scope = f"since {since}"
         logger.info("reprice_evaluated_recommendations: %d건 갱신 (%s)", n, log_scope)
     except Exception as e:
         logger.error("reprice_evaluated_recommendations 실패: %s", e)
@@ -793,37 +802,39 @@ def reprice_evaluated_recommendations(
     return n
 
 
-def evaluate_yesterday(days_back: int = 1) -> list[dict]:
+def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
     """
-    어제(또는 지정일) 추천 종목의 T+1 결과를 평가.
-    일봉(OHLC) 기준으로 다음날 시가 수익률을 기록.
-    +3%/+5%/-5% 판정은 당일 고가/저가 기준(장중).
+    특정 추천일(rec_date)에 대해 아직 evaluated=0 인 행만 T+1 평가한다.
+    evaluate_yesterday 와 동일: JSON 동기화, 다음 평일 eval_date, JSON 승인 코드 필터.
     """
     _ensure_tables()
-    target_date = _kst_today() - timedelta(days=days_back)
-    target = target_date.isoformat()
-    sync_recommendations_from_json_for_date(target)
+    sync_recommendations_from_json_for_date(rec_date_iso)
+    try:
+        target_date = date.fromisoformat(str(rec_date_iso)[:10])
+    except Exception:
+        logger.warning("evaluate_pending_for_rec_date: 잘못된 rec_date %s", rec_date_iso)
+        return []
+
     session = SessionLocal()
     try:
-        # T+1은 달력 기준 +1일이 아니라, 다음 거래일(평일) 기준으로 평가한다.
         eval_date = _next_weekday(target_date)
         rows = (
             session.query(Recommendation)
-            .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
+            .filter(Recommendation.rec_date == rec_date_iso, Recommendation.evaluated == 0)
             .all()
         )
-        json_codes = _json_code_set_for_rec_date(target)
+        json_codes = _json_code_set_for_rec_date(rec_date_iso)
         if json_codes:
             rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
 
         if not rows:
             return []
 
-        results = []
+        results: list[dict] = []
 
         for rec in rows:
             try:
-                out = _eval_t1_prices_for_rec(rec, eval_date, target)
+                out = _eval_t1_prices_for_rec(rec, eval_date, rec_date_iso)
                 if not out:
                     continue
 
@@ -893,6 +904,17 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
         return []
     finally:
         session.close()
+
+
+def evaluate_yesterday(days_back: int = 1) -> list[dict]:
+    """
+    어제(또는 지정일) 추천 종목의 T+1 결과를 평가.
+    일봉(OHLC) 기준으로 다음날 시가 수익률을 기록.
+    +3%/+5%/-5% 판정은 당일 고가/저가 기준(장중).
+    """
+    target_date = _kst_today() - timedelta(days=days_back)
+    target = target_date.isoformat()
+    return evaluate_pending_for_rec_date(target)
 
 
 def generate_learning_report(results: list[dict]) -> str | None:
@@ -1409,6 +1431,79 @@ def get_period_outcome_stats(
         return {
             "since_date": since_date.isoformat(),
             "until_date": until_date.isoformat(),
+            "total": 0,
+            "wins": 0,
+            "losses": 0,
+            "liquidations": 0,
+            "avg_return": 0.0,
+            "win_rate": 0.0,
+            "loss_rate": 0.0,
+            "liquidation_rate": 0.0,
+            "by_bucket": {},
+        }
+    finally:
+        session.close()
+
+
+def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
+    """
+    추천일(rec_date)이 since_iso ~ until_iso(포함)에 들어가고 evaluated=1인 행만 집계.
+    rec_date에 시각이 붙은 저장 형식이면 앞 10자(YYYY-MM-DD)만 비교한다.
+    """
+    _ensure_tables()
+    since_s = str(since_iso)[:10]
+    until_s = str(until_iso)[:10]
+    session = SessionLocal()
+    try:
+        dkey = func.substr(Recommendation.rec_date, 1, 10)
+        rows = (
+            session.query(Recommendation)
+            .filter(
+                Recommendation.evaluated == 1,
+                dkey >= since_s,
+                dkey <= until_s,
+            )
+            .order_by(Recommendation.rec_date.asc(), Recommendation.id.asc())
+            .all()
+        )
+        total = len(rows)
+        if total == 0:
+            return {
+                "since_date": since_s,
+                "until_date": until_s,
+                "total": 0,
+                "wins": 0,
+                "losses": 0,
+                "liquidations": 0,
+                "avg_return": 0.0,
+                "win_rate": 0.0,
+                "loss_rate": 0.0,
+                "liquidation_rate": 0.0,
+                "by_bucket": {},
+            }
+        wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
+        liquidations = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "청산")
+        losses = total - wins - liquidations
+        avg_return = sum((r.t1_return_pct or 0) for r in rows) / total
+        _, by_bucket = _bucket_outcome_counts_from_rows(rows)
+        return {
+            "since_date": since_s,
+            "until_date": until_s,
+            "total": total,
+            "wins": wins,
+            "losses": losses,
+            "liquidations": liquidations,
+            "avg_return": round(avg_return, 2),
+            "win_rate": round(wins / total * 100, 1),
+            "loss_rate": round(losses / total * 100, 1),
+            "liquidation_rate": round(liquidations / total * 100, 1),
+            "by_bucket": by_bucket,
+        }
+    except Exception as e:
+        logger.error("get_outcome_stats_by_rec_date_range 실패: %s", e)
+        return {
+            "since_date": since_s,
+            "until_date": until_s,
             "total": 0,
             "wins": 0,
             "losses": 0,
