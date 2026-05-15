@@ -25,13 +25,24 @@
 
 import re
 import logging
-from datetime import datetime
-from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_raw, get_realtime_price, _norm_stk_cd
+from datetime import date, datetime, time as dt_time
+from zoneinfo import ZoneInfo
+
+from stock.data import (
+    get_ohlcv,
+    get_ohlcv_as_of,
+    _get_naver_integration,
+    get_investor_trading_raw,
+    get_realtime_price,
+    _norm_stk_cd,
+)
 from news.digest import lookup_stock as lookup_news_digest
 from news.news_db import search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
 from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
+
+_KSTZ = ZoneInfo("Asia/Seoul")
 
 logger = logging.getLogger("sori.stock.screener")
 
@@ -62,12 +73,18 @@ def _is_etf(name: str) -> bool:
     return any(kw in name.upper() for kw in _ETF_KEYWORDS)
 
 
-def _fallback_issues_from_news_search(name: str, theme: str = "", limit: int = 3) -> list[str]:
+def _fallback_issues_from_news_search(
+    name: str,
+    theme: str = "",
+    limit: int = 3,
+    until_dt: datetime | None = None,
+) -> list[str]:
     """
     digest 이슈가 비었을 때 news_db 검색 결과에서 짧은 이슈 키워드를 뽑아 보강한다.
+    until_dt: 주어지면 그 시각 이전 뉴스만 사용(워크포워드용).
     """
     query = f"{name} {theme}".strip() if theme else str(name or "").strip()
-    rows = search_news(query, limit=max(1, limit))
+    rows = search_news(query, limit=max(1, limit), until_dt=until_dt)
     issues: list[str] = []
     seen: set[str] = set()
 
@@ -242,8 +259,93 @@ def _calc_execution_strength_fallback(row) -> float:
         return 50.0
 
 
-def enrich_stock(stock: dict, investor_cache: dict | None = None) -> dict:
-    """키움 API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강."""
+def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = None) -> dict:
+    """as_of 거래일 종가까지의 일봉만 사용해 스크리너용 필드 보강(실시간·당일 키움 스냅샷 없음)."""
+    code = stock["stock_code"]
+    code6 = _norm_stk_cd(str(code))
+    enriched = dict(stock)
+    enriched["snapshot_ts"] = f"{as_of.isoformat()} walkforward"
+    enriched["price_source"] = "ohlcv_as_of"
+    enriched["volume_source"] = "ohlcv_as_of"
+
+    enriched["inv_foreign"] = 0
+    enriched["inv_inst"] = 0
+    enriched["inv_indiv"] = 0
+    enriched["program_net"] = 0
+    enriched["program_ratio"] = 0
+
+    df = get_ohlcv_as_of(code6, as_of, lookback=120)
+    if df.empty:
+        enriched.setdefault("overnight_score", 0)
+        enriched.setdefault("overnight_verdict", "데이터 부족")
+        enriched.setdefault("execution_strength", 50.0)
+        enriched.setdefault("volume_ratio20", 0)
+        enriched["above_ma5"] = True
+        enriched["rsi"] = 50.0
+        enriched["current_price"] = int(enriched.get("current_price") or 0)
+        enriched["trading_value"] = int(enriched.get("trading_value") or 0)
+        enriched["volume"] = int(enriched.get("volume") or 0)
+        enriched["is_sanghan"] = enriched.get("stock_diff", 0) >= SANGHAN_THRESHOLD
+        enriched["catchup_gap"] = round(
+            enriched.get("theme_diff", 0) - enriched.get("stock_diff", 0), 2
+        )
+        enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+        return enriched
+
+    latest = df.iloc[-1]
+    close_d = float(latest["Close"])
+    vol_d = float(latest["Volume"] or 0)
+    enriched["current_price"] = int(close_d)
+    enriched["close_price"] = int(close_d)
+    enriched["volume"] = int(vol_d)
+    enriched["trading_value"] = int(close_d * vol_d) if close_d > 0 and vol_d > 0 else 0
+
+    overnight = analyze_overnight_setup(df, current_price=close_d)
+    enriched["overnight_technical"] = overnight
+    enriched["overnight_score"] = overnight.get("score", 0)
+    enriched["overnight_verdict"] = overnight.get("verdict", "데이터 부족")
+    enriched["overnight_phase"] = overnight.get("current_phase", "")
+
+    enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
+    enriched["execution_strength_source"] = "ohlcv_as_of"
+
+    avg20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
+    today_vol = vol_d if vol_d > 0 else (float(df["Volume"].iloc[-2]) if len(df) >= 2 else 0.0)
+    enriched["volume_ratio20"] = round(today_vol / avg20, 2) if avg20 > 0 else 0
+
+    if len(df) >= 5:
+        ma5 = float(df["Close"].rolling(5).mean().iloc[-1])
+        enriched["ma5"] = round(ma5, 0)
+        enriched["above_ma5"] = close_d > ma5
+    else:
+        enriched["above_ma5"] = True
+
+    if len(df) >= 15:
+        delta = df["Close"].diff()
+        gain = delta.clip(lower=0).rolling(14).mean()
+        loss = (-delta.clip(upper=0)).rolling(14).mean()
+        rs = gain / loss
+        rsi_val = float((100 - 100 / (1 + rs)).iloc[-1])
+        enriched["rsi"] = round(rsi_val, 2)
+    else:
+        enriched["rsi"] = 50.0
+
+    enriched["is_sanghan"] = enriched.get("stock_diff", 0) >= SANGHAN_THRESHOLD
+    enriched["catchup_gap"] = round(
+        enriched.get("theme_diff", 0) - enriched.get("stock_diff", 0), 2
+    )
+    enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+    return enriched
+
+
+def enrich_stock(
+    stock: dict,
+    investor_cache: dict | None = None,
+    as_of: date | None = None,
+) -> dict:
+    """키움 API + OHLCV + 수급 + RSI + MA5로 종목 데이터 보강. as_of이면 과거 일봉만 사용."""
+    if as_of is not None:
+        return _enrich_stock_as_of(stock, as_of, investor_cache=investor_cache)
     code = stock["stock_code"]
     code6 = _norm_stk_cd(str(code))
     enriched = dict(stock)
@@ -494,6 +596,9 @@ def screen_stocks(
     min_trading_value: int = MIN_TRADING_VALUE,
     main_top_n: int = 5,
     high_risk_top_n: int = 3,
+    *,
+    as_of: date | None = None,
+    use_adaptive_weights: bool = True,
 ) -> dict:
     """
     2-Bucket 스크리닝 (2026-04-17 개편).
@@ -525,52 +630,58 @@ def screen_stocks(
     total = len(candidates)
 
     adaptive: dict | None = None
-    try:
-        adaptive = get_blended_adaptive_weight_adjustments()
-        if adaptive:
-            logger.info(
-                "점수표 적응(블렌드 25%%): news=%.3f flow=%.3f quant=%.3f theme=%.3f sample=%d",
-                adaptive.get("news", 1.0),
-                adaptive.get("flow", 1.0),
-                adaptive.get("quant", 1.0),
-                adaptive.get("theme", 1.0),
-                int(adaptive.get("sample", 0) or 0),
-            )
-    except Exception as _ae:
-        logger.warning("적응 가중치 로드 실패(중립 유지): %s", _ae)
+    if use_adaptive_weights:
+        try:
+            adaptive = get_blended_adaptive_weight_adjustments()
+            if adaptive:
+                logger.info(
+                    "점수표 적응(블렌드 25%%): news=%.3f flow=%.3f quant=%.3f theme=%.3f sample=%d",
+                    adaptive.get("news", 1.0),
+                    adaptive.get("flow", 1.0),
+                    adaptive.get("quant", 1.0),
+                    adaptive.get("theme", 1.0),
+                    int(adaptive.get("sample", 0) or 0),
+                )
+        except Exception as _ae:
+            logger.warning("적응 가중치 로드 실패(중립 유지): %s", _ae)
+
+    news_cutoff: datetime | None = None
+    if as_of is not None:
+        news_cutoff = datetime.combine(as_of, dt_time(23, 59, 59), tzinfo=_KSTZ)
 
     # ── ka10066 투자자별 전 종목 1회 사전 로드 ──────────────────────────
     # 종목마다 연속조회(수백 건) 반복 시 429 Rate Limit → OHLCV 실패 연쇄 방지
     investor_cache: dict = {}
-    try:
-        from stock import kiwoom_api as kw
-        if kw.is_configured():
-            _items = kw._call_all(
-                "ka10066", "/api/dostk/mrkcond",
-                {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
-                list_key="opaf_invsr_trde",
-            )
-            for _item in _items:
-                _c = _item.get("stk_cd", "").strip().split("_")[0]
-                if _c:
-                    investor_cache[_c] = {
-                        "foreign": kw._parse_int(_item.get("frgnr_invsr")),
-                        "inst":    kw._parse_int(_item.get("orgn")),
-                        "indiv":   kw._parse_int(_item.get("ind_invsr")),
-                    }
-            logger.info("ka10066 사전 로드 완료: %d종목", len(investor_cache))
-    except Exception as _e:
-        logger.warning("ka10066 사전 로드 실패: %s — 종목별 API 조회로 fallback", _e)
+    if as_of is None:
         try:
-            from telegram_bot.sender import send_error_alert
-            send_error_alert("ka10066 투자자별 사전 로드 실패 (종목별 fallback 전환)", _e)
-        except Exception:
-            pass
+            from stock import kiwoom_api as kw
+            if kw.is_configured():
+                _items = kw._call_all(
+                    "ka10066", "/api/dostk/mrkcond",
+                    {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
+                    list_key="opaf_invsr_trde",
+                )
+                for _item in _items:
+                    _c = _item.get("stk_cd", "").strip().split("_")[0]
+                    if _c:
+                        investor_cache[_c] = {
+                            "foreign": kw._parse_int(_item.get("frgnr_invsr")),
+                            "inst":    kw._parse_int(_item.get("orgn")),
+                            "indiv":   kw._parse_int(_item.get("ind_invsr")),
+                        }
+                logger.info("ka10066 사전 로드 완료: %d종목", len(investor_cache))
+        except Exception as _e:
+            logger.warning("ka10066 사전 로드 실패: %s — 종목별 API 조회로 fallback", _e)
+            try:
+                from telegram_bot.sender import send_error_alert
+                send_error_alert("ka10066 투자자별 사전 로드 실패 (종목별 fallback 전환)", _e)
+            except Exception:
+                pass
 
     for i, stock in enumerate(candidates, 1):
         name = stock.get("name", stock.get("stock_code"))
         logger.info("스크리닝 중 (%d/%d): %s", i, total, name)
-        e = enrich_stock(stock, investor_cache=investor_cache)
+        e = enrich_stock(stock, investor_cache=investor_cache, as_of=as_of)
 
         tv  = e.get("trading_value", 0)
         vr  = e.get("volume_ratio20", 0)
@@ -581,7 +692,7 @@ def screen_stocks(
         # ════════════════════════════════════
         # 뉴스 다이제스트 조회 (이슈/키워드 기반)
         # ════════════════════════════════════
-        news_info = lookup_news_digest(name)
+        news_info = None if as_of is not None else lookup_news_digest(name)
         issues = []
         if news_info:
             raw_issues = news_info.get("issues", [])
@@ -598,7 +709,9 @@ def screen_stocks(
                 elif sentiment:
                     issues = [f"감성:{sentiment}"]
         if not issues:
-            issues = _fallback_issues_from_news_search(name, stock.get("theme", ""), limit=3)
+            issues = _fallback_issues_from_news_search(
+                name, stock.get("theme", ""), limit=3, until_dt=news_cutoff
+            )
         e["news_issues"] = issues
         e["news_summary"] = str(news_info.get("summary", "")) if news_info else ""
 

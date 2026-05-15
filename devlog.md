@@ -2,6 +2,54 @@
 
 ---
 
+## 2026-05-15 (4)
+
+### 매 거래일 15시 추천 워크포워드( JSON 우선 + as_of 스크리너 폴백 )
+
+**변경 파일**
+- `stock/data.py`
+- `stock/screener.py`
+- `stock/walkforward_daily_swing.py`
+- `archive/tools/daily_swing_walkforward.py`
+- `tests/test_walkforward_daily_swing.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 `rec_date_outcome_audit`는 DB/JSON에 **이미 저장된 추천 줄**만 다루어, “매 거래일 한 번 추천이 나갔다”는 **일자 밀도**로 승패를 보기 어려움.
+- 학습용 기준점: 거래일마다 (1) `daily_recommendations.json` 해당일이 있으면 그 items로 T+1 채점, (2) 없으면 시총 유니버스 모멘텀 후보 + `screen_stocks(..., as_of=당일)`로 후보를 만들고 동일 `_eval_t1_prices_for_rec`로 채점.
+
+**핵심 수정 내용**
+- `data.get_ohlcv_as_of`: 일봉을 받은 뒤 `as_of` 이전만 남겨 과거 시점 지표용으로 사용.
+- `screener.enrich_stock(..., as_of=)`: `_enrich_stock_as_of` 분기 — 실시간/당일 키움 스냅샷 없이 일봉 종가·거래량 기반 필드; `screen_stocks(..., as_of=, use_adaptive_weights=)`에서 워크포워드 시 적응가중치·ka10066 사전로드 생략 가능; 뉴스는 digest 대신 `search_news(..., until_dt=당일 KST 말)` 폴백.
+- `stock/walkforward_daily_swing.run_daily_swing_walkforward`: `utils.market_calendar.is_market_day`로 거래일 순회, merged/json_only/screen_only, JSON `write_report`.
+- `archive/tools/daily_swing_walkforward.py`: CLI.
+- `tests/test_walkforward_daily_swing.py`: 집계 스모크.
+
+**리스크/롤백 포인트**
+- 폴백 경로는 **테마 파이프라인 재현이 아님**(전일比 모멘텀 후보). JSON이 있는 날만 “실제 15시와 가장 가까움”.
+- 워크포워드는 **AI 스윙 보류/승인 필터 미적용**(스크리너 버킷 상위만). 운영 DM 승인률과 다를 수 있음.
+- `_next_weekday` 공휴일 미반영은 기존과 동일.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest -q
+# -> 39 passed
+```
+
+**Handoff**
+- **Done**
+  - 일자별 워크포워드 엔진 + CLI + as_of 스크리너/일봉 경로.
+- **Not done**
+  - 사용자 PC에서 `py archive/tools/daily_swing_walkforward.py --since 2026-01-01 --until 2026-05-01` 장시간 실행 및 결과 검토.
+  - 테마·다이제스트까지 `as_of`로 재현(키움 테마 API 한계 시 별도 설계).
+- **Next top 3**
+  1. JSON 커버리지 낮은 구간에서 모멘텀 임계·유니버스 크기 튜닝
+  2. (선택) ultra 버킷까지 시뮨 후보에 포함할지 정책 정리
+  3. `_next_weekday` → `is_market_day` 연속 스캔으로 평가일 정합성 개선
+
+---
+
 ## 2026-05-15 (3)
 
 ### 추천일 구간 승·패·청산 집계 API + 로컬 감사 스크립트

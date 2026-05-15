@@ -244,6 +244,27 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def get_ohlcv_as_of(code: str, as_of: date, *, lookback: int = 120) -> pd.DataFrame:
+    """
+    as_of(포함) 이전 거래일까지만 남긴 일봉. as_of 당일 봉이 없으면 마지막 봉은 as_of 이전 종가 기준.
+    walk-forward 시뮬에서 '그날 장 마감 시점'까지의 데이터만 쓰기 위함.
+    """
+    code6 = _norm_stk_cd(code)
+    df = get_ohlcv(code6, days=min(lookback + 250, 400))
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    def _row_date(ts) -> date:
+        t = pd.Timestamp(ts)
+        return t.date()
+
+    mask = [_row_date(ts) <= as_of for ts in df.index]
+    out = df.loc[mask]
+    if out.empty:
+        return out
+    return out.tail(lookback)
+
+
 def _norm_stk_cd(code: str) -> str:
     c = (code or "").strip()
     if "_" in c:
