@@ -11,6 +11,9 @@ logger = logging.getLogger("sori.stock.etf_nav")
 # 국내 대표지수 ETF — LP 방어 의무 1%
 _DOMESTIC_BENCHMARKS = ("코스피200", "KOSPI200", "코스닥150", "KOSDAQ150", "KRX300")
 _KIWOOM_SKIP_LOGGED: set[str] = set()
+# 거래정지·단위 불일치 등으로 비현실적인 괴리가 나올 때 스캔/알림에서 제외
+_ETF_NAV_MAX_SANE_GAP_PCT = 80.0
+_ETF_NAV_MAX_PRICE_NAV_RATIO = 10.0
 
 
 def _kiwoom_ready(feature: str) -> bool:
@@ -70,6 +73,12 @@ def scan_etf_arbitrage(navpre: str = "0", stex: str = "3", min_gap_pct: float = 
 
         gap_pct = (price - nav) / nav * 100
         threshold = min_gap_pct if min_gap_pct is not None else _get_etf_threshold(item.get("trace_idex_nm", ""))
+
+        ratio = max(price, nav) / min(price, nav)
+        if ratio > _ETF_NAV_MAX_PRICE_NAV_RATIO:
+            continue
+        if abs(gap_pct) > _ETF_NAV_MAX_SANE_GAP_PCT:
+            continue
 
         if abs(gap_pct) >= threshold:
             results.append({

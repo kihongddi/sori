@@ -2,6 +2,54 @@
 
 ---
 
+## 2026-05-15
+
+### 오버나이트 보류 근거 추출 수정 + ETF NAV 비정상 괴리 필터
+
+**변경 파일**
+- `news/scheduler.py`
+- `stock/etf_nav.py`
+- `tests/test_scheduler_swing_verdict.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `analyze_swing`이 AI 본문 앞에 📈 종목 카드를 붙여 반환하는데, 보류 시 `_extract_reject_reason`이 첫 줄을 판정문으로 잡아 근거가 비어 보이거나 카드만 반복되는 문제.
+- 거래정지·데이터 단위 불일치 등으로 NAV 괴리율이 비현실적으로 크게 나와도 실시간 ETF 알림이 뜨는 문제.
+
+**핵심 수정 내용**
+- `news/scheduler.py`: `_swing_ai_body_for_verdict()`로 `오버나이트 진입 판단` 줄 이후만 잘라, 보류 키워드 검사·근거 추출·승인 요약(`_compact_report`)에 전달. `_extract_reject_reason`을 모듈 레벨로 이동.
+- `stock/etf_nav.py`: 괴리율 절대값 80% 초과 또는 현재가/NAV 비율 10배 초과 행은 스캔 결과에서 제외.
+- `tests/test_scheduler_swing_verdict.py`: 헤더 제거·근거 추출·ETF 스캔 필터 단위 테스트.
+
+**리스크/롤백 포인트**
+- 80%/10배 상한은 정상적으로도 드물게 큰 괴리가 나는 종목을 스캔에서 뺄 수 있음 → 상수만 조정하면 롤백 용이.
+- AI가 `오버나이트 진입 판단` 문구를 생략하면 예전처럼 전체 문자열로 폴백.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest -q
+# -> 33 passed
+
+py main.py --test
+# -> 성공 (뉴스 테스트 모드)
+```
+
+**Handoff**
+- **Done**
+  - 보류 알림용 AI 본문 슬라이스 + 근거 추출 모듈화.
+  - ETF NAV 스캔 비정상 괴리 필터.
+  - 단위 테스트 및 전체 pytest 통과.
+- **Not done**
+  - 키움 API의 거래정지 플래그 직접 조회 연동(문서상 ka40004에 전용 필드 없음).
+  - `.env`로 괴리 상한 조정(필요 시 후속).
+- **Next top 3**
+  1. 최근 추천 T+1 승률을 `/report`·백테스트 DB 기준으로 사용자에게 설명할 지표 정의
+  2. 동일 줄에 붙는 `1. **판단** … 근거` 형식이면 첫 줄 근거도 추출하도록 `_extract_reject_reason` 보강 검토
+  3. 실시간 ETF 외 스케줄 리포트(`get_etf_report`) 운영 로그로 필터 효과 확인
+
+---
+
 ## 2026-05-01 (2)
 
 ### 오버나이트 4축 기술분석 엔진 추가

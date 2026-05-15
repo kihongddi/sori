@@ -82,6 +82,55 @@ def _market_tag(name: str = "", code: str = "", payload: dict | None = None) -> 
     return "[KRX]"
 
 
+def _swing_ai_body_for_verdict(full_report: str) -> str:
+    """
+    analyze_swing()이 AI 답변 앞에 붙이는 📈 종목 카드(요약)를 제외하고,
+    '오버나이트 진입 판단'이 나오는 줄부터 끝까지만 반환한다.
+    (보류 근거 추출·키워드 검사·승인 요약이 카드 줄에 묶이지 않게 함)
+    """
+    text = str(full_report or "").strip()
+    if not text:
+        return ""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if "오버나이트 진입 판단" in line:
+            return "\n".join(lines[i:]).strip()
+    return text
+
+
+def _extract_reject_reason(report: str) -> str:
+    """
+    AI 보류 판단 시 '판단 근거' 섹션을 추출.
+    첫 줄(판단 선언) + 섹션 1 내용(근거 서술)을 합쳐서 반환.
+    호출 전에 _swing_ai_body_for_verdict()로 카드 헤더를 제거한 문자열을 넣는 것을 권장.
+    """
+    if not report:
+        return "AI 판정: 보류 (상세 이유 없음)"
+
+    lines = report.splitlines()
+    verdict_line = next((l for l in lines if l.strip()), "오버나이트 진입 판단: 보류")
+
+    body_lines = []
+    in_section1 = False
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped.startswith("1.") and "판단" in stripped:
+            in_section1 = True
+            continue
+        if in_section1:
+            if (stripped.startswith("2.") or
+                    stripped.startswith("##") or
+                    stripped.startswith("---")):
+                break
+            if stripped:
+                body_lines.append(stripped)
+            if len(body_lines) >= 8:
+                break
+
+    reason_body = "\n".join(body_lines) if body_lines else report[len(verdict_line):500].strip()
+    return f"{verdict_line}\n\n{reason_body}" if reason_body else verdict_line
+
+
 async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     """
     매일 07:00 — 아침 뉴스 요약
@@ -657,41 +706,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         _analysis_cache: dict[str, str] = {}
         held_reports: list[dict] = []
 
-        def _extract_reject_reason(report: str) -> str:
-            """
-            AI 보류 판단 시 '판단 근거' 섹션을 추출.
-            첫 줄(판단 선언) + 섹션 1 내용(근거 서술)을 합쳐서 반환.
-            """
-            if not report:
-                return "AI 판정: 보류 (상세 이유 없음)"
-
-            lines = report.splitlines()
-            # 첫 번째 비어있지 않은 줄 = 판단 선언
-            verdict_line = next((l for l in lines if l.strip()), "오버나이트 진입 판단: 보류")
-
-            # 섹션 1 본문 추출 ("1. **오버나이트 진입 판단**" 이후 ~ 다음 섹션 전)
-            body_lines = []
-            in_section1 = False
-            for line in lines[1:]:
-                stripped = line.strip()
-                # 섹션1 시작 감지 (숫자. **판단** 패턴)
-                if stripped.startswith("1.") and "판단" in stripped:
-                    in_section1 = True
-                    continue
-                # 다음 섹션 감지 ("2." 또는 "---" 또는 새 ##)
-                if in_section1:
-                    if (stripped.startswith("2.") or
-                            stripped.startswith("##") or
-                            stripped.startswith("---")):
-                        break
-                    if stripped:  # 빈 줄 제외
-                        body_lines.append(stripped)
-                    if len(body_lines) >= 8:  # 최대 8줄
-                        break
-
-            reason_body = "\n".join(body_lines) if body_lines else report[len(verdict_line):500].strip()
-            return f"{verdict_line}\n\n{reason_body}" if reason_body else verdict_line
-
         async def _analyze_and_dispatch(
             stock,
             label_prefix,
@@ -803,13 +817,14 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     await dispatch(f"{label_prefix}\n{report}")
                     return False
 
-                # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크 (첫 300자 기준)
-                first_300 = report[:300]
+                # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크 (📈 카드 제외 본문 앞 300자)
+                report_for_ai = _swing_ai_body_for_verdict(report)
+                first_300 = (report_for_ai or report)[:300]
                 is_rejected = any(kw in first_300 for kw in ["보류", "위험", "매수 부적합", "진입 부적합"])
 
                 if is_rejected:
                     # 보류 이유를 정확하고 구체적으로 추출해서 전송
-                    reason = _extract_reject_reason(report)
+                    reason = _extract_reject_reason(report_for_ai or report)
                     compact_reason = _compact_reject_reason(reason)
                     held_reports.append(
                         {
@@ -850,7 +865,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 if is_high_risk and stock.get("risk_warnings"):
                     warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
-                compact = _compact_report(report)
+                compact = _compact_report(report_for_ai or report)
                 price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
                 full = f"<b>{label_prefix}</b> {warning_tag}{price_lock_line}{compact}"
                 for chunk in _split_message(full):
