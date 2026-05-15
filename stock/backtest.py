@@ -1540,6 +1540,27 @@ def get_adaptive_weight_adjustments(lookback: int = 40) -> dict:
         session.close()
 
 
+def get_blended_adaptive_weight_adjustments(
+    lookback: int = 40,
+    learn_weight: float = 0.25,
+) -> dict | None:
+    """
+    최근 평가 기반 적응 가중치를 score_stock에 넘기기 전에 중립(1.0)과 블렌드한다.
+    learn_weight=0.25 → raw 추정 25% + 중립 75% (하루치 가중치 급변 완화).
+    표본 4건 미만이면 None → score_stock은 기존과 동일(가중치 미적용).
+    """
+    raw = get_adaptive_weight_adjustments(lookback=lookback)
+    n = int(raw.get("sample", 0) or 0)
+    if n < 4:
+        return None
+    lw = max(0.0, min(1.0, float(learn_weight)))
+    out: dict = {"sample": n}
+    for k in ("news", "flow", "quant", "theme"):
+        v = float(raw.get(k, 1.0) or 1.0)
+        out[k] = (1.0 - lw) * 1.0 + lw * v
+    return out
+
+
 def _calc_adaptive_from_rows(rows: list) -> dict:
     if len(rows) < 4:
         return {"news": 1.0, "flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}

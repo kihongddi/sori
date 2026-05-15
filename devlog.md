@@ -2,6 +2,53 @@
 
 ---
 
+## 2026-05-15 (2)
+
+### 정오 평가 → 15시 스크리너 점수에 적응 가중치 반영
+
+**변경 파일**
+- `stock/backtest.py`
+- `stock/screener.py`
+- `tests/test_adaptive_blend.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 12:00 평가로부터 계산되던 점수표 적응 가중치가 텔레그램 리포트로만 전달되고, `screen_stocks`의 `score_stock`에는 전달되지 않아 순위가 학습과 단절되어 있었음.
+- 하루치 추정치가 순위를 과도하게 흔들지 않도록 중립(1.0)과 25% 블렌드.
+
+**핵심 수정 내용**
+- `stock/backtest.py`: `get_blended_adaptive_weight_adjustments()` 추가 (표본 4건 미만은 None, 25% 학습 + 75% 중립).
+- `stock/screener.py`: `screen_stocks` 시작 시 블렌드 가중치 로드 후 모든 후보에 `score_stock(..., adaptive=)` 적용, 로그 1줄.
+- `tests/test_adaptive_blend.py`: 블렌드 수식·표본 부족 시 None 단위 테스트.
+
+**리스크/롤백 포인트**
+- 평가 표본이 쌓이기 전에는 기존과 동일하게 None → 중립 가중치.
+- 블렌드 비율(25%)은 상수로 박혀 있음 → 필요 시 `get_blended` 인자 또는 설정으로 분리 가능.
+
+**검증 커맨드 + 결과**
+```powershell
+Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+py -m pytest tests/test_adaptive_blend.py -q
+# -> 2 passed
+
+py -m pytest -q
+# -> 35 passed
+```
+
+**Handoff**
+- **Done**
+  - 스크리너 점수에 정오 기반 적응 가중치(블렌드) 연결.
+  - 단위 테스트 추가.
+- **Not done**
+  - 메인 1종 강제·1~3종 구조·당일 등락 상한 수치 확정 및 스케줄러 반영.
+  - 추천 시 “선정 이유 한 줄” 저장 → 익일 12시 대조 → 익일 15시 프롬프트 주입.
+- **Next top 3**
+  1. `screen_stocks` 호출부에서 main_top_n·고위험 인원 사용자 요구(메인 1 고정 등) 반영
+  2. `record_recommendation`에 선정 근거 스냅샷 컬럼 또는 JSON 확장
+  3. 당일 등락 상한(메인 전용) 수치 확정 후 스크리너 반영
+
+---
+
 ## 2026-05-15
 
 ### 오버나이트 보류 근거 추출 수정 + ETF NAV 비정상 괴리 필터

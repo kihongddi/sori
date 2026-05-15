@@ -30,6 +30,7 @@ from stock.data import get_ohlcv, _get_naver_integration, get_investor_trading_r
 from news.digest import lookup_stock as lookup_news_digest
 from news.news_db import search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
+from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
 
 logger = logging.getLogger("sori.stock.screener")
@@ -523,6 +524,21 @@ def screen_stocks(
     filtered_out  = []
     total = len(candidates)
 
+    adaptive: dict | None = None
+    try:
+        adaptive = get_blended_adaptive_weight_adjustments()
+        if adaptive:
+            logger.info(
+                "점수표 적응(블렌드 25%%): news=%.3f flow=%.3f quant=%.3f theme=%.3f sample=%d",
+                adaptive.get("news", 1.0),
+                adaptive.get("flow", 1.0),
+                adaptive.get("quant", 1.0),
+                adaptive.get("theme", 1.0),
+                int(adaptive.get("sample", 0) or 0),
+            )
+    except Exception as _ae:
+        logger.warning("적응 가중치 로드 실패(중립 유지): %s", _ae)
+
     # ── ka10066 투자자별 전 종목 1회 사전 로드 ──────────────────────────
     # 종목마다 연속조회(수백 건) 반복 시 429 Rate Limit → OHLCV 실패 연쇄 방지
     investor_cache: dict = {}
@@ -599,8 +615,8 @@ def screen_stocks(
                     news_risks.append(issue)
                     break
 
-        # 공통 전략 점수표 적용 (소리 전체 공통 기준)
-        score = score_stock(e, issues_to_news_texts(issues))
+        # 공통 전략 점수표 적용 (정오 평가 기반 적응 가중치 반영)
+        score = score_stock(e, issues_to_news_texts(issues), adaptive=adaptive)
         e["score_breakdown"] = score
         e["screen_score"] = score["total"]
 
