@@ -2,6 +2,42 @@
 
 ---
 
+## 2026-05-15 (10)
+
+### 워크포워드 MD: Word 잠금 시 PermissionError + 탐색기 `/select` 인자 수정
+
+**변경 파일**
+- `stock/walkforward_daily_swing.py` — `write_markdown_report` 임시파일→`os.replace`, 재시도·타임스탬프 대체 경로, 반환 `Path`
+- `archive/tools/daily_swing_walkforward.py` — 실제 저장 경로로 출력·자동 열기, 대체 저장 시 안내, `_open_result_files` 오류 메시지·`explorer /select` 한 인자
+- `archive/tools/run_walkforward_windows.bat` — 워드 닫기 팁(ASCII)
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자 환경에서 `.md`가 **워드로 열린 채** 재실행 시 `path.write_text`가 **Errno 13 Permission denied**로 종료 → 요약 출력·자동 열기까지 도달하지 못함.
+- `explorer`에 `/select`와 경로를 **리스트로 쪼개 넣으면** Windows에서 동작이 불안정할 수 있어 **한 인자**로 통합.
+
+**리스크/롤백 포인트**
+- 대체 파일명이 늘어날 수 있음 → 주기적으로 `data/` 정리.
+- 재시도로 최대 약 **6초** 지연.
+
+**검증 커맨드 + 결과**
+```powershell
+py -m pytest tests/test_walkforward_daily_swing.py -q
+# -> 4 passed
+py -m pytest -q
+# -> 42 passed
+```
+
+**Handoff**
+- **Done**: MD 쓰기 내구성, explorer 인자, CLI 안내.
+- **Not done**: 없음.
+- **Next top 3**
+  1. `evaluate_pending` 오래된 건 `ohlcv_as_of`
+  2. MD 분량 옵션
+  3. 워크포워드 진행률 로그
+
+---
+
 ## 2026-05-15 (9)
 
 ### 워크포워드 MD: Word에서 한글 깨짐 방지(UTF-8 BOM)

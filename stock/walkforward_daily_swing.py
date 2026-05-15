@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import time
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -606,7 +607,45 @@ def render_walkforward_markdown(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def write_markdown_report(payload: dict, path: Path) -> None:
-    """utf-8-sig: Windows Word/메모장이 UTF-8로 자동 인식(한글 깨짐 방지). JSON은 BOM 없이 utf-8 유지."""
+def write_markdown_report(payload: dict, path: Path) -> Path:
+    """
+    utf-8-sig: Windows Word/메모장이 UTF-8로 자동 인식(한글 깨짐 방지).
+
+    Windows에서 대상 .md가 워드 등으로 열려 있으면 덮어쓰기가 PermissionError로 실패한다.
+    임시 파일에 쓴 뒤 os.replace로 옮기고, 몇 번 재시도한 뒤에도 안 되면 타임스탬프 붙인 새 파일에 저장한다.
+    실제 저장된 경로를 반환한다.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_walkforward_markdown(payload), encoding="utf-8-sig")
+    text = render_walkforward_markdown(payload)
+    enc = "utf-8-sig"
+    tmp = path.with_name(f".{path.stem}.writing.{os.getpid()}.tmp.md")
+    tmp.write_text(text, encoding=enc)
+    try:
+        for delay in (0, 0.35, 0.7, 1.1, 1.6, 2.2):
+            if delay:
+                time.sleep(delay)
+            try:
+                os.replace(tmp, path)
+                return path
+            except PermissionError:
+                continue
+        alt = path.with_name(f"{path.stem}_{datetime.now():%Y%m%d_%H%M%S}{path.suffix}")
+        try:
+            os.replace(tmp, alt)
+        except PermissionError:
+            alt.write_text(text, encoding=enc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        logger.warning(
+            "워크포워드 MD를 기본 경로에 쓸 수 없어(파일이 다른 프로그램에서 열려 있음 등) 대체 경로에 저장했습니다: %s",
+            alt,
+        )
+        return alt
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

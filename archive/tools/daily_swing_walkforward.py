@@ -30,16 +30,22 @@ def _open_result_files(highlight: Path) -> None:
     """Windows: 탐색기에서 파일 위치를 보여 주고, 기본 프로그램으로 파일을 연다."""
     highlight = highlight.resolve()
     if not highlight.exists():
+        print(f"[보기] 파일이 없습니다: {highlight}", file=sys.stderr)
         return
     if sys.platform == "win32":
         try:
             os.startfile(str(highlight))  # noqa: SLF001
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"[보기] 기본 프로그램으로 파일을 열지 못했습니다: {e}", file=sys.stderr)
         try:
-            subprocess.Popen(["explorer", f"/select,{highlight}"])
-        except OSError:
-            pass
+            # explorer는 "/select," 와 경로를 붙인 한 덩어리 인자로 받는 경우가 많다.
+            subprocess.Popen(["explorer", "/select," + str(highlight)])
+        except OSError as e:
+            print(f"[보기] 탐색기에서 파일 위치를 못 보여 줬습니다: {e}", file=sys.stderr)
+            try:
+                os.startfile(str(highlight.parent))  # noqa: SLF001
+            except OSError:
+                pass
 
 
 def main() -> int:
@@ -137,9 +143,15 @@ def main() -> int:
     )
     write_report(r, out_path)
 
-    md_path = Path(args.md_out) if args.md_out else out_path.with_suffix(".md")
+    md_written = md_path
     if not args.no_md:
-        write_markdown_report(r, md_path)
+        md_written = write_markdown_report(r, md_path)
+        if md_written.resolve() != md_path.resolve():
+            print(
+                f"[알림] 이전 보고서 파일이 다른 프로그램(워드 등)에서 열려 있어 "
+                f"새 이름으로 저장했습니다:\n  {md_written}",
+                file=sys.stderr,
+            )
 
     print(
         f"[워크포워드] {r['since']}~{r['until']} mode={r['mode']} | "
@@ -149,12 +161,12 @@ def main() -> int:
     )
     print(f"[저장] {out_path}")
     if not args.no_md:
-        print(f"[상세보고서 MD] {md_path}")
+        print(f"[상세보고서 MD] {md_written}")
     if not args.no_open:
-        to_open = md_path if not args.no_md else out_path
+        to_open = md_written if not args.no_md else out_path
         _open_result_files(to_open)
         if sys.platform == "win32":
-            print("[보기] 보고서를 기본 프로그램으로 열었고, 탐색기에서 해당 파일 위치를 보여 줍니다.")
+            print("[보기] 보고서 파일·저장 폴더를 열었습니다(막혀 있으면 위 [보기] 오류 줄을 확인).")
     return 0
 
 

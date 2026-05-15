@@ -20,6 +20,7 @@ if "%WF_UNTIL%"=="" (
 )
 py archive/tools/daily_swing_walkforward.py --since %WF_SINCE% --until %WF_UNTIL%
 echo.
+echo Tip: close the .md in Word before re-run, or the tool saves a new timestamped file.
 echo Done. Report opens in your default app; Explorer shows the file folder.
 echo Files: data\daily_swing_walkforward_*.json and .md
 pause
