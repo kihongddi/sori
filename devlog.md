@@ -2,6 +2,33 @@
 
 ---
 
+## 2026-05-15 (11)
+
+### 워크포워드 CLI: `md_path` NameError 복구 + 날짜 YYYYMMDD 허용
+
+**변경 파일**
+- `archive/tools/daily_swing_walkforward.py` — `md_path` 재정의, `_coerce_iso_date`·프롬프트 연동, `--since`/`--until` 도움말
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 이전 패치에서 `md_path = ...` 줄이 빠져 `NameError`.
+- 사용자가 `20260101` 형태로 입력하는 경우가 있어 8자리 숫자를 `YYYY-MM-DD`로 정규화.
+
+**검증**
+```powershell
+py -m pytest -q
+# -> 42 passed
+py archive/tools/daily_swing_walkforward.py --since 20260101 --until 20260131 --no-md --no-open
+# -> exit 0, 요약 출력
+```
+
+**Handoff**
+- **Done**: NameError, YYYYMMDD.
+- **Not done**: 없음.
+- **Next top 3**: evaluate_pending ohlcv_as_of / MD 분량 옵션 / 진행률 로그
+
+---
+
 ## 2026-05-15 (10)
 
 ### 워크포워드 MD: Word 잠금 시 PermissionError + 탐색기 `/select` 인자 수정

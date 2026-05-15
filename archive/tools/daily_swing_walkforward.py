@@ -55,12 +55,12 @@ def main() -> int:
     p.add_argument(
         "--since",
         default=None,
-        help="시작일 YYYY-MM-DD (생략 시 실행 중 입력)",
+        help="시작일 YYYY-MM-DD 또는 YYYYMMDD (생략 시 실행 중 입력)",
     )
     p.add_argument(
         "--until",
         default=None,
-        help="종료일 YYYY-MM-DD (생략 시 실행 중 입력)",
+        help="종료일 YYYY-MM-DD 또는 YYYYMMDD (생략 시 실행 중 입력)",
     )
     p.add_argument(
         "--mode",
@@ -94,6 +94,15 @@ def main() -> int:
     )
     args = p.parse_args()
 
+    def _coerce_iso_date(s: str | None) -> str | None:
+        """YYYY-MM-DD 또는 YYYYMMDD(8자리 숫자)를 YYYY-MM-DD로."""
+        if not s:
+            return None
+        t = s.strip()
+        if len(t) == 8 and t.isdigit():
+            t = f"{t[:4]}-{t[4:6]}-{t[6:8]}"
+        return t[:10] or None
+
     def _prompt_ymd(label: str) -> str:
         while True:
             try:
@@ -103,16 +112,16 @@ def main() -> int:
             if not raw:
                 print("날짜가 비어 있습니다.", file=sys.stderr)
                 continue
-            key = raw[:10]
+            cand = _coerce_iso_date(raw) or raw[:10]
             try:
-                date.fromisoformat(key)
+                date.fromisoformat(cand)
             except ValueError:
-                print("형식이 맞지 않습니다. 예: 2026-01-15", file=sys.stderr)
+                print("형식이 맞지 않습니다. 예: 2026-01-15 또는 20260115", file=sys.stderr)
                 continue
-            return key
+            return cand
 
-    since_s = (args.since or "").strip()[:10] or None
-    until_s = (args.until or "").strip()[:10] or None
+    since_s = _coerce_iso_date(args.since) or None
+    until_s = _coerce_iso_date(args.until) or None
     if not since_s:
         since_s = _prompt_ymd("시작일")
     if not until_s:
@@ -143,6 +152,7 @@ def main() -> int:
     )
     write_report(r, out_path)
 
+    md_path = Path(args.md_out) if args.md_out else out_path.with_suffix(".md")
     md_written = md_path
     if not args.no_md:
         md_written = write_markdown_report(r, md_path)
