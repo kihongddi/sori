@@ -2,6 +2,32 @@
 
 ---
 
+## 2026-05-16
+
+### 키움 DNS·연결 끊김 시 Circuit Breaker / 장애 알림 과민 반응 완화
+
+**변경 파일**
+- `stock/kiwoom_api.py` — `_requests_post_resilient`(짧은 재시도), `_is_transient_network_error`, 일시 네트워크 오류는 `_mark_call_failure` 생략; 토큰 발급 POST 동일 재시도
+- `tests/test_kiwoom_api_network_resilience.py`
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자 알림: `NameResolutionError` / `Failed to resolve api.kiwoom.com` → 회선·DNS 순간 장애인데 Circuit OPEN + 텔레그램 장애 알림이 옴.
+
+**검증**
+```powershell
+py -m pytest tests/test_kiwoom_api_network_resilience.py tests/test_kiwoom_api_rate_limit.py -q
+py -m pytest -q
+# -> 47 passed
+```
+
+**Handoff**
+- **Done**: 재시도, 회로 차단·알림 스킵(네트워크 계열), 테스트.
+- **Not done**: 없음.
+- **Next top 3**: evaluate_pending / catch-up 중복 / 워크포워드 진행률
+
+---
+
 ## 2026-05-15 (13)
 
 ### 15:00 추천: 상승 테마 0건 — 키움 ka90001 date_tp·정렬 버그 수정

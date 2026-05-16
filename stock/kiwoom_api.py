@@ -96,8 +96,9 @@ def _issue_token() -> str:
     with _TOKEN_LOCK:
         require_configured("au10001")
 
-        res = requests.post(
+        res = _requests_post_resilient(
             f"{_HOST}/oauth2/token",
+            logger_api_id="au10001",
             headers={"Content-Type": "application/json;charset=UTF-8"},
             json={
                 "grant_type": "client_credentials",
@@ -221,6 +222,54 @@ def _mark_call_failure(api_id: str, error: Exception) -> None:
         pass
 
 
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """
+    DNS 실패·연결 끊김·타임아웃 등 키움 서버 논리 오류가 아닌 일시 네트워크 계열.
+    이런 경우 Circuit Breaker·텔레그램 장애 알림을 건너뛴다(재시도 후에도 실패하면 로그만).
+    """
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+
+    for e in chain:
+        if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+            return True
+        if isinstance(e, OSError):
+            en = getattr(e, "errno", None)
+            # Windows: 11001 getaddrinfo, 11002 host not found; POSIX name resolution often -2/-5
+            if en in (11001, 11002, -2, -3):
+                return True
+            low = str(e).lower()
+            if any(x in low for x in ("getaddrinfo", "name resolution", "failed to resolve", "temporary failure")):
+                return True
+    return False
+
+
+def _requests_post_resilient(url: str, *, logger_api_id: str, **kwargs):
+    """
+    짧은 재시도로 일시 DNS/연결 오류 완화. 실패 시 마지막 예외를 그대로 raise.
+    """
+    delays = (0.6, 1.4, 2.5)
+    last_exc: BaseException | None = None
+    for attempt, delay in enumerate(delays):
+        try:
+            return requests.post(url, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            last_exc = e
+            if attempt < len(delays) - 1:
+                logger.warning(
+                    "키움 연결 일시 실패 (%s) — %.1fs 후 재시도 [%d/%d]: %s",
+                    logger_api_id, delay, attempt + 1, len(delays), e,
+                )
+                _time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
 def get_rest_call_min_interval() -> float:
     """REST 호출 사이 최소 대기(초)."""
     with _REST_CALL_LOCK:
@@ -276,7 +325,13 @@ def _call(api_id: str, endpoint: str, data: dict,
 
             for _attempt in range(5):
                 _wait_for_call_slot_locked()
-                res = requests.post(f"{_HOST}{endpoint}", headers=headers, json=data, timeout=10)
+                res = _requests_post_resilient(
+                    f"{_HOST}{endpoint}",
+                    logger_api_id=api_id,
+                    headers=headers,
+                    json=data,
+                    timeout=10,
+                )
                 last_response = res
                 if res.status_code == 429:
                     wait = int(res.headers.get("Retry-After", "3"))
@@ -322,7 +377,14 @@ def _call(api_id: str, endpoint: str, data: dict,
             return body
     except Exception as e:
         if not isinstance(e, KiwoomCircuitOpen):
-            _mark_call_failure(api_id, e)
+            if _is_transient_network_error(e):
+                logger.warning(
+                    "키움 API 네트워크 일시 오류 (%s) — Circuit/알림 생략: %s",
+                    api_id,
+                    e,
+                )
+            else:
+                _mark_call_failure(api_id, e)
         raise
 
 
