@@ -620,6 +620,18 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         ultra_high_risk = _dedupe_stocks_by_code(ultra_high_risk)
 
         try:
+            from stock.theme_diversify import concentration_stats
+            _pre = concentration_stats(main_stocks + high_risk)
+            logger.info(
+                "15:00 추천 테마 분산(스크리너 후): unique=%d max_share=%.0f%% theme=%s",
+                _pre.get("unique_themes", 0),
+                float(_pre.get("max_theme_share", 0) or 0) * 100,
+                _pre.get("max_theme", ""),
+            )
+        except Exception:
+            pass
+
+        try:
             approved = list(main_stocks) + list(high_risk)
             if approved:
                 nonempty = 0
@@ -993,13 +1005,24 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 + hold_report
             )
         else:
+            theme_div_block = ""
+            try:
+                from stock.theme_diversify import format_theme_pick_summary
+                if approved_items:
+                    theme_div_block = "\n\n" + format_theme_pick_summary(
+                        approved_items, bucket_label="최종 승인"
+                    )
+            except Exception:
+                pass
             await _run_sync(send_message,
-                f"✅ <b>추천 완료 (메인 {approved_main} + 고위험 {approved_risk})</b>\n\n"
+                f"✅ <b>추천 완료 (메인 {approved_main} + 고위험 {approved_risk})</b>"
+                f"{theme_div_block}\n\n"
                 "📌 <b>매매 원칙 리마인드</b>\n"
                 "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
                 "2. 한 종목 시드의 <b>51% 이상 투자 금지</b>\n"
                 "3. 매도는 <b>최대 보유수량 20% 단위</b> 분할매도\n"
-                "4. ⚠️ 고위험 종목은 <b>시드 10% 이하</b>, 프장 즉시 매도"
+                "4. ⚠️ 고위험 종목은 <b>시드 10% 이하</b>, 프장 즉시 매도\n"
+                "5. 같은 테마에 몰리면 <b>테마당 1~2종목</b>만 실매수 권장"
             )
 
     except Exception as e:

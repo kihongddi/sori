@@ -2,6 +2,66 @@
 
 ---
 
+## 2026-05-18
+
+### T+1 매도 시점 검증: 시초가 vs 09~10 종가 (종가베팅 기준)
+
+**변경 파일**
+- `archive/tools/open_exit_stats.py` (신규) — `backtest.db` 추천 × 다음 거래일 일봉 `Open` 시초 수익률 집계
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 운영 채점(`evaluate_yesterday`)은 09:00~10:00 구간 종가·고저 기준인데, 실제 매매는 **장 시작 직후 시초가 매도**.
+- 당일 상승(`stock_diff>0`) 추천 44건: 시초 플러스 **59.1%**(평균 +1.22%) vs 동일 35건 09~10 종가 플러스 **31.4%**(평균 −1.32%) — 매도 시점 정의 불일치 확인.
+
+**리스크/롤백**
+- 일봉 `Open`이 체결 시초가와 다를 수 있음(갭·단일가). 도구만 추가, 채점 로직 미변경.
+- 롤백: `open_exit_stats.py` 삭제.
+
+**검증**
+```powershell
+$env:PYTHONPATH="C:\Users\k1203\OneDrive\Desktop\sori"
+py archive/tools/open_exit_stats.py
+# 당일상승 n=44 시초>진입 59.1% | 채점35건 09~10종가 31.4% vs 시초 60.0%
+```
+
+**Handoff**
+- **Done**: 시초가 매도 통계 스크립트, DB 분석·devlog 기록.
+- **Not done**: `evaluate_yesterday` / 리포트를 시초가 기준으로 변경, 15:00 스코어링을 시초 매도에 맞게 조정.
+- **Next top 3**: 채점 로직 시초가 반영 / 당일 10~15% 구간 필터 검토 / `stock_diff` 상한·catchup-only 모드
+
+---
+
+## 2026-05-16 (2)
+
+### 15:00 추천 테마 쏠림 완화 (B theme cap + A greedy 패널티)
+
+**변경 파일**
+- `stock/theme_diversify.py` (신규) — `select_with_theme_diversify`, `concentration_stats`, 텔레그램 요약
+- `stock/strategy_score.py` — `theme_diff` cap 4%, `stock_diff`/`catchup_gap` 비중 상향
+- `stock/screener.py` — main/high_risk 선택 시 greedy 테마 분산
+- `news/scheduler.py` — 스크리너 후 로그, 완료 메시지 테마 구성·분산 주의
+- `archive/tools/theme_concentration_audit.py` (신규)
+- `tests/test_theme_diversify.py`
+
+**변경 이유 (왜)**
+- 메인 5종목이 한 테마에 몰려 리스크 관리 어려움. 워크포워드 baseline: 거래일 다수 100% 단일 테마.
+
+**검증**
+```powershell
+py -m pytest tests/test_theme_diversify.py -q
+py -m pytest -q
+# -> 51 passed
+py archive/tools/theme_concentration_audit.py --walkforward data/daily_swing_walkforward_2026-01-01_2026-01-31.json
+```
+
+**Handoff**
+- **Done**: B+A, 텔레그램 요약, audit 도구, 테스트.
+- **Not done**: 운영 15:00 실측 후 패널티 강도(-4/-10) 미세 조정.
+- **Next top 3**: AI 프롬프트 테마 분산(D) / stocks_per_theme 축소(C) / walkforward 승률 재측정
+
+---
+
 ## 2026-05-16
 
 ### 키움 DNS·연결 끊김 시 Circuit Breaker / 장애 알림 과민 반응 완화

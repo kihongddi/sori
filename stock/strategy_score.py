@@ -80,8 +80,15 @@ def score_stock(stock: dict, news_texts: list[str], adaptive: dict | None = None
     quant_score = max(0.0, min(w["quant"], w["quant"] * quant_raw))
 
     theme_diff = float(stock.get("theme_diff", 0) or 0)
+    stock_diff = float(stock.get("stock_diff", 0) or 0)
     catchup_gap = float(stock.get("catchup_gap", 0) or 0)
-    theme_raw = min(1.0, max(0.0, theme_diff / 6.0)) * 0.65 + min(1.0, max(0.0, catchup_gap / 8.0)) * 0.35
+    # 테마 지수 등락(theme_diff)만으로 동일 테마 전 종목이 유리해지는 것을 줄임
+    capped_theme_diff = min(theme_diff, 4.0)
+    theme_raw = (
+        min(1.0, max(0.0, capped_theme_diff / 6.0)) * 0.35
+        + min(1.0, max(0.0, stock_diff / 8.0)) * 0.35
+        + min(1.0, max(0.0, catchup_gap / 8.0)) * 0.30
+    )
     theme_score = max(0.0, min(w["theme"], w["theme"] * theme_raw))
 
     risk = 0.0

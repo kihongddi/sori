@@ -41,6 +41,7 @@ from news.news_db import search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
 from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
+from stock.theme_diversify import select_with_theme_diversify
 
 _KSTZ = ZoneInfo("Asia/Seoul")
 
@@ -800,9 +801,20 @@ def screen_stocks(
         for u in ultra_high_risk_pool:
             logger.info("  !! %s: %s", u["name"], ", ".join(u.get("risk_warnings", [])))
 
+    main_selected = select_with_theme_diversify(main_pool, main_top_n)
+    high_risk_selected = select_with_theme_diversify(high_risk_pool, high_risk_top_n)
+    if main_selected:
+        logger.info(
+            "메인 테마 분산 선택: %s",
+            ", ".join(
+                f"{s.get('name')}({s.get('theme')}, pen={s.get('theme_diversify_penalty', 0):+.0f})"
+                for s in main_selected
+            ),
+        )
+
     return {
-        "main":         main_pool[:main_top_n],
-        "high_risk":    high_risk_pool[:high_risk_top_n],
+        "main":         main_selected,
+        "high_risk":    high_risk_selected,
         "ultra_high_risk": ultra_high_risk_pool[:2],
         "filtered_out": filtered_out,
     }
