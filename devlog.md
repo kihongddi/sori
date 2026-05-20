@@ -2,6 +2,64 @@
 
 ---
 
+## 2026-05-20
+
+### 프로그램 가이드 HTML (다크 UI, 옆 메모, 오프라인 Mermaid 번들)
+
+**변경 파일**
+- `docs/build_program_guide.py` — 단일 HTML 생성기: Mermaid CDN 제거 후 `docs/vendor/mermaid.min.js` 인라인; 다크 테마 스타일; 챕터마다 오른쪽 메모 칸 + `localStorage` + 「메모 전부 복사」(블록 ID·컨텍스트 줄 포함); Edge headless로 `docs/sori-program-guide.pdf` 생성 시도(로컬); 바탕화면 `sori-program-guide-local.html` 등 복사
+- `docs/sori-program-guide.html` — 재생성 산출
+- `docs/vendor/mermaid.min.js` — Mermaid 번들 캐시(빌드 시 CDN에서 받지 못하면 수동 배치 가능)
+- `docs/verify_program_guide.py` — 내부 `href=#…` 와 `id` 대응 점검
+
+**변경 이유 (왜)**
+- 로컬 `file://` 에서 도표 미표시 문제 → 문서 안에 번들로 넣음
+- 가독성·설명 회의 시 옆 칸 메모를 나중에 AI에 붙여 넣으려 문맥 라벨이 필요
+
+**리스크/롤백**
+- `sori-program-guide.html` 용량 큼(~3MB) — PR/복제 시간 증가. 롤백: 이전 HTML 커밋으로 되돌리거나 빌더만 롤백 후 재실행.
+- 브라우저·파일 경로마다 저장 메모 분리 가능 / `프로그램 가이드` 붙여넣기 차단 브라우저는 확인 창 복사
+
+**검증**
+```powershell
+py docs/build_program_guide.py
+py docs/verify_program_guide.py
+# OK: ids=740 internal_hrefs=888
+```
+
+---
+
+### 15:00 추천 공백 복구 (테마 종목 확장 + 스크리너 완화 + 메시지 분기)
+
+**변경 파일**
+- `stock/theme_mapper.py` — 테마별 ka90002 실패 로그, 네이버명 폴백, 후보 15종목 미만 시 테마·임계 확장
+- `stock/screener.py` — 오버나이트 `위험` 단독 → high_risk; `SCREENER_MIN_VOLUME_RATIO` 기본 1.5
+- `news/scheduler.py` — 메인/고위험 0건 vs AI 전부 보류 메시지 분리
+- `archive/tools/theme_stock_collect_diag.py`, `archive/tools/run_swing_recommendation_now.py`
+- `tests/test_theme_mapper_collect.py`, `tests/test_screener_overnight_tier.py`
+
+**변경 이유 (왜)**
+- 05-19/20: `1개 테마 → 3~9종목`, 전원 ultra → AI 승인 0 → "쉬어가는 날"(실제는 AI 보류가 아님).
+- 테마 분산 패치는 main_pool이 있을 때만 동작 → 후보·메인 풀 확보가 선행 필요.
+
+**리스크/롤백**
+- 거래량 1.5배·오버나이트 high_risk 완화로 품질 저하 가능 → `.env`로 `SCREENER_MIN_VOLUME_RATIO=2.0` 복구.
+- 테마 확장 시 ka90002 호출 증가 → 레이트리밋 주의.
+
+**검증**
+```powershell
+py -m pytest tests/test_theme_mapper_collect.py tests/test_screener_overnight_tier.py tests/test_theme_diversify.py -q
+# -> 7 passed (local run)
+py archive/tools/theme_stock_collect_diag.py
+```
+
+**Handoff**
+- **Done**: 프로그램 가이드(다크·옆메모·Mermaid 번들 인라인·`verify_program_guide`), 15시 추천 공백 대응(theme_mapper/screener/scheduler) + 진단·테스트.
+- **Not done**: 운영 15:00 로그 검증; `evaluate_yesterday` 시초가 채점; 저장소에는 `*.pdf` gitignore 라 PDF 미추적.
+- **Next top 3**: 다음 거래일 `고유테마>=2`·메인 추천 실측 / 스코어·패널티 튜닝 / 시초가 T+1 채점
+
+---
+
 ## 2026-05-18
 
 ### T+1 매도 시점 검증: 시초가 vs 09~10 종가 (종가베팅 기준)

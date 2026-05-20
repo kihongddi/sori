@@ -25,6 +25,7 @@
 
 import re
 import logging
+import os
 from datetime import date, datetime, time as dt_time
 from zoneinfo import ZoneInfo
 
@@ -50,7 +51,7 @@ logger = logging.getLogger("sori.stock.screener")
 MIN_TRADING_VALUE   = 5_000_000_000    # 50억 이상 (유동성 필터)
 SANGHAN_THRESHOLD   = 29.0             # 상한가 → 전면 제외
 MIN_CATCHUP_GAP     = 3.0             # 테마-종목 최소 gap (메인 조건)
-MIN_VOLUME_RATIO    = 2.0             # 20일 평균 대비 최소 거래량 배율
+MIN_VOLUME_RATIO    = float(os.getenv("SCREENER_MIN_VOLUME_RATIO", "1.5"))
 MAX_RSI_MAIN        = 75.0             # RSI 이 이상 → 고위험 분류
 HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위험 분류
 
@@ -766,7 +767,7 @@ def screen_stocks(
         overnight_verdict = str(e.get("overnight_verdict") or "")
         overnight_score = float(e.get("overnight_score") or 0)
         if overnight_verdict == "위험":
-            ultra_reasons.append(f"오버나이트 기술엔진 위험 ({overnight_score:.0f}점)")
+            warnings.append(f"오버나이트 기술엔진 위험 ({overnight_score:.0f}점)")
         elif overnight_verdict in ("보류", "데이터 부족"):
             warnings.append(f"오버나이트 기술엔진 {overnight_verdict} ({overnight_score:.0f}점)")
 

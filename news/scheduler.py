@@ -967,43 +967,61 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             _save_today_recommendations(to_save_items)
 
         total_approved = approved_main + approved_risk
+        ai_candidate_count = len(main_stocks) + len(high_risk)
         if total_approved == 0:
-            brief_lines: list[str] = []
-            for i, h in enumerate(held_reports[:4], 1):
-                reason_lines = [ln.strip() for ln in str(h.get("reason") or "").splitlines() if ln.strip()]
-                reason_head = reason_lines[0] if reason_lines else "보류 사유 요약 없음"
-                reason_head = re.sub(r"\s+", " ", reason_head)
-                if len(reason_head) > 72:
-                    reason_head = reason_head[:69] + "..."
-                detail_points: list[str] = []
-                for ln in reason_lines[1:]:
-                    t = re.sub(r"\s+", " ", ln.lstrip("-• ").strip())
-                    if not t:
-                        continue
-                    if len(t) > 68:
-                        t = t[:65] + "..."
-                    detail_points.append(f"   - {t}")
-                    if len(detail_points) >= 2:
-                        break
-                if not detail_points:
-                    detail_points = ["   - 세부 근거: 변동성/수급/오버나이트 적합성 점검에서 보수 판정"]
-                brief_lines.append(
-                    f"{i}) [{h.get('bucket','?')}] <b>{h.get('name','?')}({h.get('code','')})</b>\n"
-                    f"   - 요약: {reason_head}\n"
-                    + "\n".join(detail_points)
+            if ai_candidate_count == 0:
+                no_main_msg = (
+                    "⚠️ <b>메인·고위험 후보가 없어</b> AI 승인 추천을 보내지 않았습니다.\n"
+                    "(스크리너 필터·오버나이트 기술엔진 기준 — 대부분 초고위험으로 분류됨)\n"
                 )
-            hold_report = (
-                "\n\n🧾 <b>AI 보류 요약 보고서</b>\n"
-                f"- 검토: {len(main_stocks) + len(high_risk)}종목\n"
-                f"- 보류: {len(held_reports)}종목\n"
-                + ("\n".join(brief_lines) if brief_lines else "1) 보류 상세 사유 수집 실패")
-                + "\n\n※ 공통적으로 리스크/변동성/오버나이트 적합성 기준 미충족으로 판단되었습니다."
-            )
-            await _run_sync(send_message,
-                "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
-                "오늘은 쉬어가는 날!"
-                + hold_report
-            )
+                if ultra_high_risk:
+                    no_main_msg += (
+                        f"🚨 초고위험 관찰 {len(ultra_high_risk)}종목은 위에서 전송했습니다.\n"
+                    )
+                if filtered_out:
+                    top_reasons = filtered_out[:3]
+                    no_main_msg += "\n<b>주요 제외 사유:</b>\n" + "\n".join(
+                        f"  ✗ {f['name']}: {f['reason'][:80]}" for f in top_reasons
+                    )
+                no_main_msg += "\n오늘은 쉬어가는 날!"
+                await _run_sync(send_message, no_main_msg)
+            else:
+                brief_lines: list[str] = []
+                for i, h in enumerate(held_reports[:4], 1):
+                    reason_lines = [ln.strip() for ln in str(h.get("reason") or "").splitlines() if ln.strip()]
+                    reason_head = reason_lines[0] if reason_lines else "보류 사유 요약 없음"
+                    reason_head = re.sub(r"\s+", " ", reason_head)
+                    if len(reason_head) > 72:
+                        reason_head = reason_head[:69] + "..."
+                    detail_points: list[str] = []
+                    for ln in reason_lines[1:]:
+                        t = re.sub(r"\s+", " ", ln.lstrip("-• ").strip())
+                        if not t:
+                            continue
+                        if len(t) > 68:
+                            t = t[:65] + "..."
+                        detail_points.append(f"   - {t}")
+                        if len(detail_points) >= 2:
+                            break
+                    if not detail_points:
+                        detail_points = ["   - 세부 근거: 변동성/수급/오버나이트 적합성 점검에서 보수 판정"]
+                    brief_lines.append(
+                        f"{i}) [{h.get('bucket','?')}] <b>{h.get('name','?')}({h.get('code','')})</b>\n"
+                        f"   - 요약: {reason_head}\n"
+                        + "\n".join(detail_points)
+                    )
+                hold_report = (
+                    "\n\n🧾 <b>AI 보류 요약 보고서</b>\n"
+                    f"- 검토: {ai_candidate_count}종목\n"
+                    f"- 보류: {len(held_reports)}종목\n"
+                    + ("\n".join(brief_lines) if brief_lines else "1) 보류 상세 사유 수집 실패")
+                    + "\n\n※ 공통적으로 리스크/변동성/오버나이트 적합성 기준 미충족으로 판단되었습니다."
+                )
+                await _run_sync(send_message,
+                    "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
+                    "오늘은 쉬어가는 날!"
+                    + hold_report
+                )
         else:
             theme_div_block = ""
             try:

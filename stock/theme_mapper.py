@@ -7,6 +7,7 @@
 #   3. 선두주 vs 2차 수혜주 분류 (catch-up gap 분석)
 
 import logging
+import os
 import time as _time
 from stock import kiwoom_api as kw
 
@@ -15,6 +16,10 @@ logger = logging.getLogger("sori.stock.theme_mapper")
 _theme_cache: list[dict] = []
 _theme_cache_ts: float = 0.0
 _KIWOOM_SKIP_LOGGED: set[str] = set()
+
+# 15:00 스크리너 최소 후보 — 이보다 적으면 테마·임계 확장
+MIN_THEME_CANDIDATES = int(os.getenv("THEME_MIN_CANDIDATES", "15"))
+MAX_THEME_EXPAND = int(os.getenv("THEME_MAX_EXPAND", "15"))
 
 
 def _kiwoom_ready(feature: str) -> bool:
@@ -268,34 +273,66 @@ def _theme_stocks_naver(keyword_idx: int) -> list[dict]:
         return []
 
 
-def get_top_theme_stocks(
-    top_themes: int = 5,
-    min_theme_diff: float = 3.0,
-    stocks_per_theme: int = 10,
-    themes: list[dict] = None,
-) -> list[dict]:
-    """
-    상위 상승 테마의 구성 종목 전체 수집.
-    반환: [{"stock_code", "name", "theme", "theme_diff", "theme_score", "theme_rank", "stock_diff"}, ...]
-    """
-    if themes is None:
-        themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
-    if not themes:
-        return []
+def _naver_idx_for_keyword(keyword: str) -> int | None:
+    """키움 테마명 → 네이버 테마 no (ka90002 0건 시 폴백)."""
+    kw_name = str(keyword or "").strip()
+    if not kw_name:
+        return None
+    try:
+        from archive.stock.theme_scanner_naver import get_today_themes
+        for t in get_today_themes(limit=80):
+            nk = str(t.get("keyword") or "").strip()
+            if nk == kw_name or kw_name in nk or nk in kw_name:
+                return int(t["keyword_idx"])
+    except Exception as e:
+        logger.info("네이버 테마명 매칭 실패 (%s): %s", kw_name, e)
+    return None
 
-    seen_codes = set()
-    result = []
+
+def _fetch_theme_constituents(theme: dict) -> tuple[list[dict], str]:
+    """테마 1개 구성종목. 반환: (종목리스트, source_tag)."""
+    theme_code = theme.get("keyword_idx", "")
+    theme_name = str(theme.get("keyword") or "")
+    if theme_code in ("", None):
+        return [], "empty_code"
+
+    use_naver = theme.get("_source") == "naver" or isinstance(theme_code, int)
+    if use_naver:
+        stocks = _theme_stocks_naver(int(theme_code))
+        return stocks, "naver" if stocks else "naver_empty"
+
+    stocks = get_theme_stocks(str(theme_code))
+    if stocks:
+        return stocks, "kiwoom"
+
+    naver_idx = _naver_idx_for_keyword(theme_name)
+    if naver_idx is not None:
+        stocks = _theme_stocks_naver(naver_idx)
+        if stocks:
+            logger.info(
+                "테마 '%s' ka90002 0건 → 네이버 폴백 %d종목 (no=%s)",
+                theme_name,
+                len(stocks),
+                naver_idx,
+            )
+            return stocks, "naver_fallback"
+
+    logger.warning("테마 '%s' (code=%s) 구성종목 0건", theme_name, theme_code)
+    return [], "kiwoom_empty"
+
+
+def _append_theme_stocks(
+    themes: list[dict],
+    *,
+    stocks_per_theme: int,
+    seen_codes: set[str],
+    result: list[dict],
+) -> int:
+    """themes 순회해 result에 종목 추가. 종목이 1개 이상 추가된 테마 수 반환."""
+    themes_with_stocks = 0
     for theme in themes:
-        theme_code = theme.get("keyword_idx", "")
-        if theme_code in ("", None):
-            continue
-
-        use_naver = theme.get("_source") == "naver" or isinstance(theme_code, int)
-        if use_naver:
-            stocks = _theme_stocks_naver(int(theme_code))
-        else:
-            stocks = get_theme_stocks(str(theme_code))
-
+        stocks, source = _fetch_theme_constituents(theme)
+        added = 0
         for s in stocks[:stocks_per_theme]:
             code = s.get("code", "") or s.get("stock_code", "")
             if not code or code in seen_codes:
@@ -310,6 +347,85 @@ def get_top_theme_stocks(
                 "theme_rank": theme.get("rank", 0),
                 "stock_diff": s.get("change_pct", s.get("diff", 0)),
             })
+            added += 1
+        if added > 0:
+            themes_with_stocks += 1
+        logger.info(
+            "테마 '%s' code=%s source=%s raw=%d added=%d",
+            theme.get("keyword", ""),
+            theme.get("keyword_idx", ""),
+            source,
+            len(stocks),
+            added,
+        )
+    return themes_with_stocks
+
+
+def get_top_theme_stocks(
+    top_themes: int = 5,
+    min_theme_diff: float = 3.0,
+    stocks_per_theme: int = 10,
+    themes: list[dict] = None,
+    min_candidates: int | None = None,
+) -> list[dict]:
+    """
+    상위 상승 테마의 구성 종목 전체 수집.
+    후보가 min_candidates(기본 MIN_THEME_CANDIDATES) 미만이면 테마·임계를 확장한다.
+    반환: [{"stock_code", "name", "theme", "theme_diff", "theme_score", "theme_rank", "stock_diff"}, ...]
+    """
+    min_candidates = MIN_THEME_CANDIDATES if min_candidates is None else min_candidates
+
+    if themes is None:
+        themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
+    if not themes:
+        return []
+
+    seen_codes: set[str] = set()
+    result: list[dict] = []
+    tried_theme_ids: set = set()
+
+    def _theme_id(t: dict):
+        return t.get("keyword_idx"), t.get("keyword")
+
+    for t in themes:
+        tried_theme_ids.add(_theme_id(t))
+
+    _append_theme_stocks(
+        themes,
+        stocks_per_theme=stocks_per_theme,
+        seen_codes=seen_codes,
+        result=result,
+    )
+
+    if len(result) < min_candidates:
+        for expanded_min, expanded_limit in (
+            (2.0, min(MAX_THEME_EXPAND, 10)),
+            (1.0, MAX_THEME_EXPAND),
+            (0.5, MAX_THEME_EXPAND),
+        ):
+            if len(result) >= min_candidates:
+                break
+            more = get_rising_themes(min_diff=expanded_min, limit=expanded_limit)
+            new_themes = [t for t in more if _theme_id(t) not in tried_theme_ids]
+            if not new_themes:
+                continue
+            for t in new_themes:
+                tried_theme_ids.add(_theme_id(t))
+            before = len(result)
+            _append_theme_stocks(
+                new_themes,
+                stocks_per_theme=stocks_per_theme,
+                seen_codes=seen_codes,
+                result=result,
+            )
+            if len(result) > before:
+                logger.info(
+                    "후보 확대: min_diff=%.1f limit=%d → +%d종목 (총 %d)",
+                    expanded_min,
+                    expanded_limit,
+                    len(result) - before,
+                    len(result),
+                )
 
     if not result:
         logger.warning("테마 구성종목 0건 — 네이버로 후보 재수집 시도")
@@ -320,7 +436,14 @@ def get_top_theme_stocks(
                 min_theme_diff=min_theme_diff,
                 stocks_per_theme=stocks_per_theme,
                 themes=naver_themes,
+                min_candidates=min_candidates,
             )
 
-    logger.info("테마 구성종목 수집 완료: %d개 테마 → %d종목", len(themes), len(result))
+    unique_themes = len({r.get("theme") for r in result if r.get("theme")})
+    logger.info(
+        "테마 구성종목 수집 완료: %d개 테마 시도 → %d종목 (고유테마=%d)",
+        len(tried_theme_ids),
+        len(result),
+        unique_themes,
+    )
     return result
