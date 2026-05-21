@@ -4,6 +4,55 @@
 
 ## 2026-05-21
 
+### SORI 점수판 최적화 시뮬레이터 + 분봉 전용 T+1 채점 구현
+**변경 파일**
+- `stock/strict_intraday.py` 신규: 키움 1분봉 -> 키움 60분봉 -> 네이버 분봉 차트 순서로 T+1 09:00~10:00 구간만 채점하는 전용 모듈 추가.
+- `stock/score_weight_optimizer.py` 신규: 2026년 워크포워드 후보 재생성, 점수 비중 탐색, JSON/MD 리포트 생성, 체크포인트/진행률 저장 추가.
+- `archive/tools/score_weight_optimizer.py` 신규: 장시간 최적화 실행 CLI 추가.
+- `stock/kiwoom_api.py`: ka10080 단일 페이지 분봉 조회 함수 추가로 T+1 구간 조회 속도 개선.
+- `stock/strategy_score.py`: 기존 점수 로직을 유지하면서 최적화용 unweighted factor와 직접 weight scoring 함수 추가.
+- `stock/data.py`: 장시간 워크포워드 중 OHLCV 캐시 TTL을 환경변수로 늘릴 수 있게 보강.
+- `tests/test_strict_intraday_optimizer.py` 신규: 네이버 분봉 파서, 일봉 fallback 금지, 무거래 매도불가 처리, weight grid 선택 테스트 추가.
+- `data/score_weight_optimizer_2026-01-01_2026-05-21.json`, `.md`: 2026-01-01부터 2026-05-21 요청 기준 최적화 결과 저장.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 요구한 기준은 기존 추천 JSON 재정렬이 아니라, 매 거래일 SORI 후보 생성부터 다시 돌리고 점수판을 여러 조합으로 바꿔 성과가 가장 좋은 기준을 찾는 것이다.
+- 최종 채점은 절대 일봉으로 때우면 안 되므로, 추천일 종가 근처 매수 후 다음 거래일 09:00~10:00 분봉 고가/저가만 사용하도록 별도 채점기를 만들었다.
+- `000500`처럼 다음날 거래량 0으로 09~10시에 팔 수 없는 종목은 누락하지 않고, “매도불가”로 성과에 포함해 보수적으로 -5% 실패로 계산한다.
+- 장시간 실행 중 멈춘 것처럼 보이지 않도록 날짜별 체크포인트와 진행 로그를 남기게 했다.
+
+**리스크/롤백 포인트**
+- 최적화 결과는 2026-01-01~2026-05-20 평가 가능 구간 데이터에 과적합될 수 있어, 운영 점수판에 바로 적용하기 전에는 별도 기간 검증이 필요하다.
+- 후보 생성용 과거 일봉은 속도를 위해 `SORI_WALKFORWARD_OHLCV=pykrx`를 임시 사용하지만, 최종 성과 채점 가격은 키움/네이버 분봉만 사용한다.
+- 롤백은 `stock/strict_intraday.py`, `stock/score_weight_optimizer.py`, `archive/tools/score_weight_optimizer.py`, 관련 테스트와 리포트 파일을 제거하면 된다. 기존 운영 추천 흐름은 직접 바꾸지 않았다.
+
+**검증**
+```powershell
+py archive/tools/score_weight_optimizer.py --since 2026-01-01 --until 2026-05-21 --universe-size 200 --max-scan 140 --max-candidates 45 --coarse-step 20 --fine-top-n 25 --fine-radius 20 --fine-step 5
+# 저장: data/score_weight_optimizer_2026-01-01_2026-05-21.json / .md
+# 평가 가능 추천일: 2026-01-01~2026-05-20, 거래일 93일, 후보 1056건
+# 탐색 조합: 251,621개
+# 현재 SORI 점수판: 546거래, 승률 45.60%, 평균 +3.9953%
+# 최적화 점수판: 546거래, 승률 47.07%, 평균 +4.8213%
+# 최적 weight: news 0 / flow 25 / quant 5 / theme 50 / risk 20
+py -m pytest -q
+# 70 passed
+py -m py_compile stock\strict_intraday.py stock\score_weight_optimizer.py stock\strategy_score.py stock\kiwoom_api.py stock\data.py archive\tools\score_weight_optimizer.py
+# OK
+git diff --check
+# 기존 dirty 파일(data/backtest_compare_2025-01-01_2026-05-20.json)의 trailing whitespace 때문에 실패. 이번 커밋 대상은 git diff --cached --check로 별도 확인 예정.
+```
+
+**Handoff**
+- **Done**: 분봉 전용 T+1 채점기, 네이버 분봉 보강, 무거래 매도불가 처리, 점수 비중 최적화 도구, 2026년 실제 최적화 결과 생성.
+- **Not done**: 최적 weight를 운영 `BASE_WEIGHTS`에 바로 반영하지 않음. 자동매매 연결도 하지 않음.
+- **Next top 3**: 최적 weight를 별도 검증 기간으로 재검증 / 운영 점수판에 단계 적용 여부 결정 / 리포트에서 종목명 보강 및 조건별 설명 한글화.
+
+---
+
+## 2026-05-21
+
 ### SORI 판단 적용 전후 T+1 비교 리포트 재작성
 
 **변경 파일**

@@ -1430,6 +1430,45 @@ def get_minute_chart(code: str, min_unit: str = "1", base_dt: str = None) -> lis
     return rows
 
 
+def get_minute_chart_page(
+    code: str,
+    min_unit: str = "1",
+    base_dt: str = None,
+    *,
+    cont_yn: str = "N",
+    next_key: str = "",
+) -> tuple[list[dict], str, str]:
+    """
+    ka10080 minute chart single page.
+
+    `get_minute_chart()` follows every continuation page, which is too slow for
+    T+1 09:00~10:00 checks. The first page for a base date already contains
+    that day's morning candles, so strict backtests can use this bounded call.
+    Returns: (rows, cont_yn, next_key).
+    """
+    if not base_dt:
+        base_dt = datetime.today().strftime("%Y%m%d")
+    body = _call(
+        "ka10080",
+        "/api/dostk/chart",
+        {"stk_cd": code, "tic_scope": min_unit, "upd_stkpc_tp": "1", "base_dt": base_dt},
+        cont_yn=cont_yn,
+        next_key=next_key,
+    )
+    items = body.get("stk_min_pole_chart_qry", [])
+    rows = []
+    for item in items:
+        rows.append({
+            "time": item.get("cntr_tm", ""),
+            "open": _parse_price(item.get("open_pric")),
+            "high": _parse_price(item.get("high_pric")),
+            "low": _parse_price(item.get("low_pric")),
+            "close": _parse_price(item.get("cur_prc")),
+            "volume": _parse_int(item.get("trde_qty")),
+        })
+    return rows, str(body.get("cont-yn") or "N"), str(body.get("next-key") or "")
+
+
 def get_weekly_chart(code: str, weeks: int = 50) -> list[dict]:
     """
     ka10082 — 주봉차트.

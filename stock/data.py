@@ -20,6 +20,13 @@ _ohlcv_cache: dict[tuple[str, int], tuple[float, pd.DataFrame]] = {}
 _fund_cache: dict[str, tuple[float, dict]] = {}
 _investor_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 
+
+def _ttl_short() -> float:
+    try:
+        return max(1.0, float(os.environ.get("SORI_OHLCV_CACHE_TTL_SEC", _TTL_SHORT)))
+    except Exception:
+        return _TTL_SHORT
+
 # 키움 API 가용 여부
 try:
     from stock import kiwoom_api as kw
@@ -166,7 +173,7 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     ck = (code6, days)
     now = time.time()
     cached = _ohlcv_cache.get(ck)
-    if cached and now - cached[0] < _TTL_SHORT:
+    if cached and now - cached[0] < _ttl_short():
         return cached[1].copy()
 
     # 키움 API 우선 (워크포워드 대량 일봉: SORI_WALKFORWARD_OHLCV=pykrx 로 키움 스킵 가능)
