@@ -4,6 +4,42 @@
 
 ## 2026-05-21
 
+### SORI 판단 적용 전후 T+1 비교 리포트 재작성
+
+**변경 파일**
+- `archive/tools/discipline_t1_compare.py` — 기존 추천 결과 파일을 읽어 새 판단 레이어로 `진행 가능` / `짧게 정리` / `관찰` 그룹을 나누고, SORI T+1 성적을 전후 비교하는 도구 추가
+- `data/sori_guidance_t1_compare_2025-01-01_2026-05-20.json` — 그룹별 상세 비교 원자료
+- `data/sori_guidance_t1_compare_2025-01-01_2026-05-20.md` — 사람이 읽기 쉬운 전후 비교 요약
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 이전 비교는 `기존 T+1` vs `종가매수→다음날 시가매도`라서 사용자가 의도한 “가르침 적용 전후의 SORI” 비교와 달랐다.
+- 이번에는 같은 SORI T+1 기준을 유지하고, 새 판단 레이어가 기존 추천 50건을 어떻게 나누는지와 그 그룹별 성과를 비교했다.
+
+**리스크/롤백 포인트**
+- 현재 새 판단 레이어는 점수·추천 제외 기준을 바꾸지 않으므로 전체 추천 성적 자체는 전후 동일하다.
+- `관찰 그룹 제외` 수치는 실제 운영 변경이 아니라 “그 판단을 매수 필터로 썼다면”이라는 가정이다.
+- 롤백: `archive/tools/discipline_t1_compare.py`와 생성된 `data/sori_guidance_t1_compare_*` 파일 삭제.
+
+**검증**
+```powershell
+py archive/tools/discipline_t1_compare.py
+# 저장: data/sori_guidance_t1_compare_2025-01-01_2026-05-20.json / .md
+# 적용 전 전체: 50건, 승률 42.0%, 평균 +1.322%
+# 관찰 그룹 제외 가정: 39건, 승률 43.59%, 평균 +1.5992%
+py -m py_compile archive/tools/discipline_t1_compare.py
+# OK
+py -m pytest -q tests/test_sori_discipline.py tests/test_walkforward_daily_swing.py
+# 12 passed
+```
+
+**Handoff**
+- **Done**: 사용자가 의도한 “SORI 판단 적용 전후” 비교를 SORI T+1 기준으로 다시 생성.
+- **Not done**: 새 판단을 실제 점수/제외 기준으로 반영하는 로직 변경은 하지 않음.
+- **Next top 3**: 관찰 그룹 제외를 실제 추천 필터로 쓸지 결정 / `짧게 정리` 그룹의 실제 매도 타이밍 규칙 설계 / 분봉 포함 장시간 백테스트 재실행.
+
+---
+
 ### SORI 판단 문장 덧입히기 + 12시 성적표 DM 복구 + 백테스트 비교 저장
 
 **변경 파일**
