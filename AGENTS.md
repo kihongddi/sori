@@ -68,6 +68,7 @@
 - `stock/data.py` — 종목 코드, OHLCV, 기본정보, 수급, 실시간 가격 조회
 - `stock/indicators.py` — RSI, 이동평균, 볼린저밴드, ATR, 거래량 등 기술 지표
 - `stock/overnight_technical.py` — 종가 매수 → 다음날 개장 초반 매도 전략 전용 4축 기술분석 엔진
+- `stock/sori_discipline.py` — 기존 점수는 유지하면서 추격 여부, 관찰 자리, 전고점 확인, 수익 구간 정리 문장을 붙이는 판단 레이어
 - `stock/theme_mapper.py` — 키움 테마/테마 구성종목/2차 수혜주 탐색
 - `stock/screener.py` — 테마 후보 종목 보강, 필터링, 점수화
 - `stock/strategy_score.py` — 뉴스/수급/퀀트/테마/리스크 점수 계산

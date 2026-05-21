@@ -119,3 +119,45 @@ def test_reprice_until_rec_date_iso_filters(monkeypatch):
     assert n == 0
     assert len(calls) == 1
     assert calls[0][0] == "111111"
+
+
+def test_feedback_detail_report_escapes_dynamic_html():
+    text = bt.build_feedback_detail_report(
+        [
+            {
+                "code": "000001",
+                "name": "A<B전자",
+                "market_tag": "[KRX]",
+                "bucket": "main",
+                "theme": "테마<강세>",
+                "entry": 10000,
+                "t1_marks": 10300,
+                "t1_high": 10600,
+                "t1_low": 9900,
+                "t1_close": 10100,
+                "return_pct": 3.0,
+                "max_pct": 6.0,
+                "min_pct": -1.0,
+                "hit_target1": 1,
+                "hit_target2": 1,
+                "hit_stop": 0,
+                "screen_score": 80,
+                "rsi": 60,
+                "volume_ratio": 2.0,
+                "catchup_gap": 1.2,
+                "inv_foreign": 0,
+                "inv_inst": 0,
+                "inv_indiv": 0,
+                "stock_diff": 5.0,
+                "news_issues": ["계약 <확대>"],
+                "risk_warnings": ["확인 <필요>"],
+                "discipline_summary": "한 줄 <판단>",
+            }
+        ]
+    )
+
+    assert "A&lt;B전자" in text
+    assert "테마&lt;강세&gt;" in text
+    assert "계약 &lt;확대&gt;" in text
+    assert "확인 &lt;필요&gt;" in text
+    assert "한 줄 &lt;판단&gt;" in text

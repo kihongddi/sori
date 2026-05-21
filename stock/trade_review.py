@@ -10,6 +10,7 @@ from sqlalchemy import Column, Float, Integer, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from stock.data import _norm_stk_cd
+from stock.sori_discipline import review_trade_discipline
 
 logger = logging.getLogger("sori.stock.trade_review")
 
@@ -187,7 +188,22 @@ def review_sell_execution(
         window_low=morning_window.get("low") or morning_window.get("window_low"),
         entry_price=entry_price,
     )
-    return {**row, **quality}
+    discipline = review_trade_discipline(
+        row,
+        {
+            **quality,
+            "entry_price": entry_price,
+            "day_change_pct": morning_window.get("day_change_pct"),
+            "upper_wick_pct": morning_window.get("upper_wick_pct"),
+        },
+    )
+    return {
+        **row,
+        **quality,
+        "discipline_review": discipline,
+        "discipline_summary": discipline.get("summary", ""),
+        "followed_plan": discipline.get("followed_plan"),
+    }
 
 
 def build_sell_quality_report(reviews: list[dict]) -> str:
@@ -211,4 +227,6 @@ def build_sell_quality_report(reviews: list[dict]) -> str:
             f"저점 대비 {float(r['low_lift_pct']):+.2f}% | "
             f"위치 {float(r['range_position_pct']):.0f}/100"
         )
+        if r.get("discipline_summary"):
+            lines.append(f"  한 줄 판단: {r.get('discipline_summary')}")
     return "\n".join(lines)

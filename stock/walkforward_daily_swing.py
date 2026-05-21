@@ -497,6 +497,288 @@ def run_daily_swing_walkforward(
             kapi.set_rest_call_min_interval(saved_ki_interval)
 
 
+def _pct(new: float, old: float) -> float:
+    return (new / old - 1.0) * 100.0 if old else 0.0
+
+
+def _daily_bar_for_date(code: str, d: date) -> dict[str, float] | None:
+    df = get_ohlcv_as_of(_norm_stk_cd(code), d, lookback=30)
+    if df is None or df.empty:
+        return None
+    last_d = pd.Timestamp(df.index[-1]).date()
+    if last_d != d:
+        return None
+    row = df.iloc[-1]
+    return {
+        "open": float(row["Open"]),
+        "high": float(row["High"]),
+        "low": float(row["Low"]),
+        "close": float(row["Close"]),
+        "volume": float(row["Volume"]),
+    }
+
+
+def _condition_label(row: dict) -> str:
+    snap = (row.get("detail") or {}).get("pick_snapshot") or {}
+    source = row.get("source") or "unknown"
+    bucket = row.get("bucket") or snap.get("bucket") or "unknown"
+    diff = float(snap.get("stock_diff") or 0)
+    if diff >= 20:
+        move = "당일 +20% 이상"
+    elif diff >= 15:
+        move = "당일 +15~20%"
+    elif diff >= 7:
+        move = "당일 +7~15%"
+    elif diff >= 2:
+        move = "당일 +2~7%"
+    else:
+        move = "당일 +2% 미만"
+    return f"{source}/{bucket}/{move}"
+
+
+def _close_trade_metrics_for_row(row: dict) -> dict | None:
+    code = _norm_stk_cd(str(row.get("stock_code") or ""))
+    if not code:
+        return None
+    try:
+        rec_d = date.fromisoformat(str(row.get("rec_date"))[:10])
+    except Exception:
+        return None
+    eval_s = ((row.get("detail") or {}).get("eval_date") or "").strip()
+    try:
+        eval_d = date.fromisoformat(eval_s[:10]) if eval_s else _next_weekday(rec_d)
+    except Exception:
+        eval_d = _next_weekday(rec_d)
+
+    rec_bar = _daily_bar_for_date(code, rec_d)
+    eval_bar = _daily_bar_for_date(code, eval_d)
+    if not rec_bar or not eval_bar:
+        return None
+
+    entry_close = float(rec_bar["close"])
+    next_open = float(eval_bar["open"])
+    t1_eval = ((row.get("detail") or {}).get("t1_eval") or {})
+    morning_high = float(t1_eval.get("t1_high") or eval_bar["high"])
+    morning_low = float(t1_eval.get("t1_low") or eval_bar["low"])
+
+    open_return = _pct(next_open, entry_close)
+    high_potential = _pct(morning_high, entry_close)
+    low_risk = _pct(morning_low, entry_close)
+    return {
+        "entry_close": round(entry_close, 4),
+        "next_open": round(next_open, 4),
+        "next_open_return_pct": round(open_return, 4),
+        "morning_high": round(morning_high, 4),
+        "morning_low": round(morning_low, 4),
+        "morning_high_potential_pct": round(high_potential, 4),
+        "morning_low_risk_pct": round(low_risk, 4),
+        "hit_3pct": high_potential >= 3.0,
+        "hit_5pct": high_potential >= 5.0,
+        "touch_minus_5pct": low_risk <= -5.0,
+        "condition": _condition_label(row),
+        "eval_date": eval_d.isoformat(),
+    }
+
+
+def _return_stats(values: list[float]) -> dict:
+    if not values:
+        return {
+            "trade_count": 0,
+            "win_rate_pct": 0.0,
+            "avg_return_pct": 0.0,
+            "cumulative_simple_return_pct": 0.0,
+        }
+    wins = sum(1 for v in values if v > 0)
+    return {
+        "trade_count": len(values),
+        "win_rate_pct": round(wins / len(values) * 100.0, 2),
+        "avg_return_pct": round(sum(values) / len(values), 4),
+        "cumulative_simple_return_pct": round(sum(values), 4),
+    }
+
+
+def _condition_extremes(rows: list[dict], key_path: tuple[str, ...]) -> dict:
+    groups: dict[str, list[float]] = {}
+    for row in rows:
+        cur: Any = row
+        for key in key_path:
+            cur = cur.get(key, {}) if isinstance(cur, dict) else {}
+        if not isinstance(cur, (int, float)):
+            continue
+        label = _condition_label(row)
+        groups.setdefault(label, []).append(float(cur))
+    ranked = [
+        {"condition": k, "count": len(v), "avg_return_pct": round(sum(v) / len(v), 4)}
+        for k, v in groups.items()
+        if v
+    ]
+    ranked.sort(key=lambda x: (x["avg_return_pct"], x["count"]), reverse=True)
+    return {
+        "best": ranked[0] if ranked else None,
+        "worst": ranked[-1] if ranked else None,
+        "all": ranked,
+    }
+
+
+def run_backtest_comparison(
+    since: date,
+    until: date,
+    *,
+    mode: str = "merged",
+    universe_size: int = 120,
+    prefer_kiwoom_ohlcv: bool = False,
+    kiwoom_min_interval_sec: float = 1.0,
+) -> dict[str, Any]:
+    """기존 T+1 평가와 종가매수→다음날 시가매도 기준을 같은 픽으로 비교."""
+    wf = run_daily_swing_walkforward(
+        since,
+        until,
+        mode=mode,
+        universe_size=universe_size,
+        prefer_kiwoom_ohlcv=prefer_kiwoom_ohlcv,
+        kiwoom_min_interval_sec=kiwoom_min_interval_sec,
+    )
+    rows = list(wf.get("rows") or [])
+    for row in rows:
+        metrics = _close_trade_metrics_for_row(row)
+        if metrics:
+            row["close_trade"] = metrics
+
+    judged = [r for r in rows if r.get("outcome") in ("승", "패", "청산")]
+    existing_returns = [float(r.get("return_pct") or 0) for r in judged]
+    close_rows = [r for r in rows if isinstance(r.get("close_trade"), dict)]
+    close_returns = [float(r["close_trade"].get("next_open_return_pct") or 0) for r in close_rows]
+    high_potentials = [float(r["close_trade"].get("morning_high_potential_pct") or 0) for r in close_rows]
+    low_risks = [float(r["close_trade"].get("morning_low_risk_pct") or 0) for r in close_rows]
+
+    close_stats = _return_stats(close_returns)
+    close_stats.update(
+        {
+            "max_possible_avg_pct": round(sum(high_potentials) / len(high_potentials), 4)
+            if high_potentials
+            else 0.0,
+            "worst_window_avg_pct": round(sum(low_risks) / len(low_risks), 4) if low_risks else 0.0,
+            "hit_3pct_rate_pct": round(
+                sum(1 for r in close_rows if r["close_trade"].get("hit_3pct")) / len(close_rows) * 100.0,
+                2,
+            )
+            if close_rows
+            else 0.0,
+            "hit_5pct_rate_pct": round(
+                sum(1 for r in close_rows if r["close_trade"].get("hit_5pct")) / len(close_rows) * 100.0,
+                2,
+            )
+            if close_rows
+            else 0.0,
+            "touch_minus_5pct_rate_pct": round(
+                sum(1 for r in close_rows if r["close_trade"].get("touch_minus_5pct")) / len(close_rows) * 100.0,
+                2,
+            )
+            if close_rows
+            else 0.0,
+        }
+    )
+
+    existing_stats = _return_stats(existing_returns)
+    existing_stats["win_rate_pct"] = float(wf.get("win_rate_pct") or 0.0)
+
+    payload = {
+        "since": since.isoformat(),
+        "until": until.isoformat(),
+        "mode": mode,
+        "universe_size": universe_size,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "notes": [
+            "기존 방식은 현재 SORI의 T+1 평가 규칙을 그대로 사용한다.",
+            "종가매매 기준은 추천일 종가 매수 후 다음 거래일 시가 매도 수익률이다.",
+            "09~10 고점/저점은 기존 T+1 분봉 평가값을 우선 사용하고, 없으면 평가일 일봉 고저로 대체한다.",
+        ],
+        "existing_t1": {
+            **existing_stats,
+            "wins": int(wf.get("wins") or 0),
+            "losses": int(wf.get("losses") or 0),
+            "liquidations": int(wf.get("liquidations") or 0),
+            "best_condition": _condition_extremes(judged, ("return_pct",)).get("best"),
+            "worst_condition": _condition_extremes(judged, ("return_pct",)).get("worst"),
+        },
+        "close_to_next_open": {
+            **close_stats,
+            "best_condition": _condition_extremes(close_rows, ("close_trade", "next_open_return_pct")).get("best"),
+            "worst_condition": _condition_extremes(close_rows, ("close_trade", "next_open_return_pct")).get("worst"),
+        },
+        "walkforward_summary": {
+            "trading_days": wf.get("trading_days"),
+            "picks_total": wf.get("picks_total"),
+            "judged_total": wf.get("judged_total"),
+            "skips": wf.get("skips"),
+            "source_report": wf.get("report"),
+        },
+        "rows": rows,
+    }
+    return json_sanitize(payload)
+
+
+def render_backtest_compare_markdown(payload: dict) -> str:
+    existing = payload.get("existing_t1") or {}
+    close = payload.get("close_to_next_open") or {}
+
+    def _condition(c: dict | None) -> str:
+        if not c:
+            return "-"
+        return f"{c.get('condition')} ({c.get('count')}건, 평균 {c.get('avg_return_pct')}%)"
+
+    lines = [
+        "# SORI 백테스트 비교",
+        "",
+        f"- 기간: **{payload.get('since')}** ~ **{payload.get('until')}**",
+        f"- 모드: `{payload.get('mode')}` · 유니버스 {payload.get('universe_size')}개",
+        f"- 생성시각: {payload.get('generated_at')}",
+        "",
+        "## 한눈에 비교",
+        "",
+        "| 기준 | 거래 수 | 승률 | 평균 수익률 | 누적 단순 수익률 | 가장 좋았던 조건 | 가장 나빴던 조건 |",
+        "|---|---:|---:|---:|---:|---|---|",
+        (
+            f"| 기존 SORI T+1 | {existing.get('trade_count', 0)} | {existing.get('win_rate_pct', 0)}% | "
+            f"{existing.get('avg_return_pct', 0)}% | {existing.get('cumulative_simple_return_pct', 0)}% | "
+            f"{_condition(existing.get('best_condition'))} | {_condition(existing.get('worst_condition'))} |"
+        ),
+        (
+            f"| 종가매수→다음날 시가매도 | {close.get('trade_count', 0)} | {close.get('win_rate_pct', 0)}% | "
+            f"{close.get('avg_return_pct', 0)}% | {close.get('cumulative_simple_return_pct', 0)}% | "
+            f"{_condition(close.get('best_condition'))} | {_condition(close.get('worst_condition'))} |"
+        ),
+        "",
+        "## 09~10시 구간",
+        "",
+        f"- 다음날 09~10시 고점 기준 최대 가능 평균: **{close.get('max_possible_avg_pct', 0)}%**",
+        f"- 다음날 09~10시 저점 기준 최악 구간 평균: **{close.get('worst_window_avg_pct', 0)}%**",
+        f"- +3% 도달률: **{close.get('hit_3pct_rate_pct', 0)}%**",
+        f"- +5% 도달률: **{close.get('hit_5pct_rate_pct', 0)}%**",
+        f"- -5% 터치율: **{close.get('touch_minus_5pct_rate_pct', 0)}%**",
+        "",
+        "## 메모",
+        "",
+    ]
+    for note in payload.get("notes") or []:
+        lines.append(f"- {note}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_backtest_compare_reports(payload: dict, output_dir: Path | None = None) -> tuple[Path, Path]:
+    output_dir = output_dir or (Path(__file__).parent.parent / "data")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    since = str(payload.get("since"))
+    until = str(payload.get("until"))
+    stem = f"backtest_compare_{since}_{until}"
+    json_path = output_dir / f"{stem}.json"
+    md_path = output_dir / f"{stem}.md"
+    write_report(payload, json_path)
+    _atomic_write_utf8_sig(md_path, render_backtest_compare_markdown(payload))
+    return json_path, md_path
+
+
 def write_report(payload: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(

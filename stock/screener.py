@@ -42,6 +42,7 @@ from news.news_db import search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
 from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
+from stock.sori_discipline import analyze_entry_discipline
 from stock.theme_diversify import select_with_theme_diversify
 
 _KSTZ = ZoneInfo("Asia/Seoul")
@@ -261,6 +262,20 @@ def _calc_execution_strength_fallback(row) -> float:
         return 50.0
 
 
+def _attach_entry_guidance(enriched: dict, df=None) -> dict:
+    """설명용 판단만 붙인다. 점수, 버킷, 정렬에는 사용하지 않는다."""
+    guidance = analyze_entry_discipline(
+        df,
+        enriched,
+        current_price=enriched.get("current_price") or enriched.get("close_price"),
+        news_texts=enriched.get("news_issues") or [],
+    )
+    enriched["discipline_json"] = guidance
+    enriched["entry_guidance"] = guidance.get("summary", "")
+    enriched["discipline_notes"] = guidance.get("notes", [])
+    return enriched
+
+
 def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = None) -> dict:
     """as_of 거래일 종가까지의 일봉만 사용해 스크리너용 필드 보강(실시간·당일 키움 스냅샷 없음)."""
     code = stock["stock_code"]
@@ -292,6 +307,7 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
             enriched.get("theme_diff", 0) - enriched.get("stock_diff", 0), 2
         )
         enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+        _attach_entry_guidance(enriched, None)
         return enriched
 
     latest = df.iloc[-1]
@@ -337,6 +353,7 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
         enriched.get("theme_diff", 0) - enriched.get("stock_diff", 0), 2
     )
     enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+    _attach_entry_guidance(enriched, df)
     return enriched
 
 
@@ -575,6 +592,7 @@ def enrich_stock(
 
     # ── 매매 가능 시간 ───────────────────────
     enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+    _attach_entry_guidance(enriched, locals().get("df"))
 
     logger.info(
         "snapshot %s(%s) at %s | price=%s (%s) volume=%s (%s) value=%s strength=%s (%s)",
@@ -710,7 +728,7 @@ def screen_stocks(
                     issues = [reason]
                 elif sentiment:
                     issues = [f"감성:{sentiment}"]
-        if not issues:
+        if not issues and as_of is None:
             issues = _fallback_issues_from_news_search(
                 name, stock.get("theme", ""), limit=3, until_dt=news_cutoff
             )

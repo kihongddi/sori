@@ -44,6 +44,15 @@ def test_swing_ai_body_fallback_when_no_marker():
     assert _swing_ai_body_for_verdict(text) == text
 
 
+def test_plain_text_from_html_escapes_dynamic_text():
+    from news.scheduler import _plain_text_from_html
+
+    out = _plain_text_from_html("<b>제목</b> 종목<A> &amp; 뉴스")
+    assert "<b>" not in out
+    assert "&lt;A&gt;" not in out  # unknown tag is stripped as a Telegram tag candidate
+    assert "뉴스" in out
+
+
 def test_scan_etf_arbitrage_skips_insane_nav_rows(monkeypatch):
     """거래정지·단위 꼬임처럼 가격/NAV 비율이 비정상인 행은 스캔 결과에서 제외."""
     from stock import etf_nav

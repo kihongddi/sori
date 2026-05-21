@@ -50,3 +50,21 @@ def test_normalize_execution_accepts_korean_sell_side():
     assert row["side"] == "SELL"
     assert row["qty"] == 3
     assert row["price"] == 70100.0
+
+
+def test_review_sell_execution_adds_plan_discipline_summary():
+    out = review_sell_execution(
+        {
+            "code": "005930",
+            "side": "SELL",
+            "qty": 1,
+            "price": 10400,
+            "executed_at": "2026-04-29T09:10:00",
+        },
+        {"high": 10500, "low": 9800},
+        entry_price=10000,
+    )
+
+    assert out["followed_plan"] is True
+    assert "discipline_summary" in out
+    assert "계획 수익 구간" in out["discipline_summary"]

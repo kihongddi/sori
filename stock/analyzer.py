@@ -8,6 +8,7 @@ import re
 from stock.data import resolve_code, get_ohlcv, get_fundamental, get_investor_trading, get_realtime_price
 from stock.indicators import get_all_indicators
 from stock.overnight_technical import analyze_overnight_setup, format_overnight_card
+from stock.sori_discipline import analyze_entry_discipline, format_entry_guidance
 
 logger = logging.getLogger("sori.stock.analyzer")
 
@@ -147,6 +148,12 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
         df,
         current_price=realtime.get("price") or indicators.get("price", {}).get("current"),
     )
+    entry_guidance = analyze_entry_discipline(
+        df,
+        {"name": name, "stock_code": code},
+        current_price=realtime.get("price") or indicators.get("price", {}).get("current"),
+        news_texts=news_snippets,
+    )
 
     # 4. AI 분석
     prompt = build_prompt(name, code, indicators, fund, investor, realtime, news_snippets)
@@ -167,7 +174,10 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
             f"📊 <b>{name}</b>\n"
             f"현재가 {realtime.get('price', indicators.get('price',{}).get('current','N/A'))}원  {header_change}%\n\n"
         )
-        return header + format_overnight_card(overnight_technical) + "\n\n" + result
+        guidance_text = format_entry_guidance(entry_guidance)
+        if guidance_text:
+            guidance_text += "\n\n"
+        return header + guidance_text + format_overnight_card(overnight_technical) + "\n\n" + result
 
     except Exception as e:
         logger.error("AI 분석 실패: %s", e)
@@ -181,6 +191,7 @@ def build_swing_prompt(
     investor: dict,
     news: list[str],
     overnight_technical: dict | None = None,
+    entry_guidance: dict | None = None,
 ) -> str:
     """
     오버나이트 스윙 전용 프롬프트.
@@ -212,6 +223,9 @@ def build_swing_prompt(
     news_text = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
     overnight_card = format_overnight_card(
         overnight_technical or stock.get("overnight_technical") or {}
+    )
+    entry_guidance_text = format_entry_guidance(
+        entry_guidance or stock.get("discipline_json") or {}
     )
 
     is_sanghan = stock.get("is_sanghan", False)
@@ -264,6 +278,7 @@ def build_swing_prompt(
 
 ## 종가 진입 → 다음날 아침 매도 전용 4축 기술분석
 {overnight_card}
+{entry_guidance_text or "한 줄 판단: 지금 바로 따라붙기보다 종가 위치와 거래량을 함께 확인할 자리입니다."}
 
 ## 단기 지표 원문
 
@@ -316,7 +331,7 @@ def build_swing_prompt(
 2. **테마 모멘텀** — 이 테마가 내일도 이어질 가능성, 테마 내 선도/후행 종목 여부
 3. **단기 기술 분석** — RSI, MACD, 볼린저밴드가 말하는 단기(1~2일) 모멘텀
 4. **거래량/체결강도 해석** — 오늘 수급이 내일 갭상승을 뒷받침하는지
-5. **매매 전략**
+5. **매매 전략** — 지금 바로 따라붙을 자리인지, 관심만 둘 자리인지, 전고점 돌파 확인이 필요한지, 수익이 오면 짧게 정리해야 하는지 포함
    - 진입가: 추천 시각 현재가 기준 {price}원
    - 목표가 1차 (+3%): {int(price * 1.03) if isinstance(price, (int,float)) else 'N/A'}원
    - 목표가 2차 (+5%): {int(price * 1.05) if isinstance(price, (int,float)) else 'N/A'}원
@@ -362,6 +377,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         theme = s.get("theme", "N/A")
         theme_diff = float(s.get("theme_diff", 0) or 0)
         price = s.get("current_price", "N/A")
+        guidance_text = format_entry_guidance(s.get("discipline_json") or {})
 
         verdict = "보류"
         reason = []
@@ -385,7 +401,8 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
 
         return (
             f"오버나이트 진입 판단: {verdict} — " + ", ".join(reason[:2]) + "\n"
-            f"• 4축 기술엔진: {overnight_verdict} ({overnight_score}/100)\n"
+            + (guidance_text + "\n" if guidance_text else "")
+            + f"• 4축 기술엔진: {overnight_verdict} ({overnight_score}/100)\n"
             f"• 테마 모멘텀: {theme} {theme_diff:+.1f}% / 종목 {diff:+.1f}%\n"
             f"• 기술/수급: RSI {rsi} | MA배열 {ma_align} | 체결강도 {strength:.0f} | 거래량 {vol_ratio:.1f}배\n"
             f"• 뉴스: {n1} / {n2}\n"
@@ -410,6 +427,15 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         stock["overnight_technical"] = overnight_technical
         stock["overnight_score"] = overnight_technical.get("score", 0)
         stock["overnight_verdict"] = overnight_technical.get("verdict", "")
+        entry_guidance = analyze_entry_discipline(
+            df,
+            stock,
+            current_price=stock.get("current_price") or stock.get("close_price"),
+            news_texts=news_snippets,
+        )
+        stock["discipline_json"] = entry_guidance
+        stock["entry_guidance"] = entry_guidance.get("summary", "")
+        stock["discipline_notes"] = entry_guidance.get("notes", [])
         prompt = build_swing_prompt(
             stock,
             indicators,
@@ -417,6 +443,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             investor,
             news_snippets,
             overnight_technical=overnight_technical,
+            entry_guidance=entry_guidance,
         )
 
         from news.summarizer import call_ai
@@ -434,6 +461,9 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
 
         th = stock.get("trading_hours", {})
         nxt_tag = " + NXT" if th.get('nxt') else ""
+        guidance_text = format_entry_guidance(stock.get("discipline_json") or {})
+        if guidance_text:
+            guidance_text += "\n"
         header = (
             f"📈 <b>{name}</b> ({code}) [{th.get('market','불명')}{nxt_tag}]\n"
             f"테마: {stock.get('theme','N/A')} ({stock.get('theme_diff',0):+.1f}%)\n"
@@ -444,6 +474,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             + f"\n데이터시각: {str(stock.get('snapshot_ts',''))[5:] if stock.get('snapshot_ts') else 'N/A'}\n"
             f"4축 기술엔진: {overnight_technical.get('verdict')} ({overnight_technical.get('score')}/100)\n"
             f"⏰ 매수 마감: {th.get('last_buy','')} / 매도 시작: {th.get('first_sell','')}\n\n"
+            f"{guidance_text}"
         )
         return header + result
 

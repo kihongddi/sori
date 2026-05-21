@@ -13,6 +13,8 @@
 
 import json
 import logging
+import html
+import os
 from datetime import datetime, date, timedelta, timezone
 
 import pytz
@@ -42,6 +44,11 @@ _DAILY_RECOMM_PATH = Path(__file__).parent.parent / "data" / "daily_recommendati
 SessionLocal = sessionmaker(bind=_get_engine())
 
 
+def _html(value) -> str:
+    """Telegram HTML parse failures 방지용 동적 텍스트 escape."""
+    return html.escape(str(value or ""), quote=False)
+
+
 def _kst_today() -> date:
     """스케줄·장 운영일 기준 캘린더(한국). date.today()와 혼용 시 전날/당일 꼬임 방지."""
     return datetime.now(tz=_KST).date()
@@ -66,6 +73,8 @@ def _ensure_tables():
             conn.execute(text("ALTER TABLE recommendations ADD COLUMN evaluated_at TEXT"))
         for _col, _ddl in (
             ("trading_hours_json", "TEXT"),
+            ("discipline_json", "TEXT"),
+            ("discipline_summary", "TEXT"),
             ("t1_marks_price", "REAL"),
             ("t1_marks_hhmm", "TEXT"),
             ("t1_marks_method", "TEXT"),
@@ -104,6 +113,8 @@ class Recommendation(Base):
     risk_warnings = Column(Text, default="[]")
     stock_diff = Column(Float)
     trading_hours_json = Column(Text)
+    discipline_json = Column(Text)
+    discipline_summary = Column(Text)
     t1_open = Column(Float)
     t1_high = Column(Float)
     t1_low = Column(Float)
@@ -201,6 +212,15 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
             logger.warning("추천 기록 스킵 (진입가 없음): %s", code)
             return False
 
+        discipline_payload = stock.get("discipline_json") or {
+            "summary": stock.get("entry_guidance", ""),
+            "notes": stock.get("discipline_notes", []),
+        }
+        discipline_summary = (
+            stock.get("entry_guidance")
+            or (discipline_payload.get("summary", "") if isinstance(discipline_payload, dict) else "")
+        )
+
         rec = Recommendation(
             rec_date=rec_date,
             stock_code=code,
@@ -222,6 +242,8 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
             trading_hours_json=json.dumps(
                 stock.get("trading_hours") or {}, ensure_ascii=False
             ),
+            discipline_json=json.dumps(discipline_payload or {}, ensure_ascii=False, default=str),
+            discipline_summary=str(discipline_summary or ""),
             created_at=datetime.now().isoformat(),
         )
         session.add(rec)
@@ -338,6 +360,16 @@ def merge_json_into_db_recommendations(iso: str) -> dict:
                     rec.stock_diff = float(stock.get("stock_diff") or 0)
                 except (TypeError, ValueError):
                     pass
+            discipline_payload = stock.get("discipline_json") or {
+                "summary": stock.get("entry_guidance", ""),
+                "notes": stock.get("discipline_notes", []),
+            }
+            if discipline_payload:
+                rec.discipline_json = json.dumps(discipline_payload, ensure_ascii=False, default=str)
+                if isinstance(discipline_payload, dict):
+                    rec.discipline_summary = str(
+                        stock.get("entry_guidance") or discipline_payload.get("summary", "") or ""
+                    )
 
         session.commit()
     except Exception as e:
@@ -425,6 +457,8 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         "inv_indiv": rec.inv_indiv,
         "news_issues": json.loads(rec.news_issues) if rec.news_issues else [],
         "risk_warnings": json.loads(rec.risk_warnings) if rec.risk_warnings else [],
+        "discipline_summary": rec.discipline_summary or "",
+        "discipline_json": json.loads(rec.discipline_json) if rec.discipline_json else {},
         "stock_diff": rec.stock_diff,
         "rec_date": rec.rec_date,
         "market_tag": _market_tag_from_trading_hours_json(
@@ -659,6 +693,8 @@ def _eval_t1_prices_for_rec(
 
 def _get_t1_intraday_window(stock_code: str, eval_date: date) -> dict | None:
     """T+1 09:00~10:00 구간 가격(시작가/고점/저점/종가) 조회."""
+    if os.environ.get("SORI_SKIP_T1_INTRADAY") == "1":
+        return None
     try:
         from stock import kiwoom_api as kw
     except Exception:
@@ -898,6 +934,10 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                         "risk_warnings": json.loads(rec.risk_warnings)
                         if rec.risk_warnings
                         else [],
+                        "discipline_summary": rec.discipline_summary or "",
+                        "discipline_json": json.loads(rec.discipline_json)
+                        if rec.discipline_json
+                        else {},
                         "stock_diff": rec.stock_diff,
                         "rec_date": out["rec_date"],
                         "market_tag": _market_tag_from_trading_hours_json(rec.trading_hours_json, rec.stock_code),
@@ -949,6 +989,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         warnings_str = ", ".join(warnings) if warnings else "없음"
         issues = r.get("news_issues", [])
         issues_str = ", ".join(issues) if issues else "없음"
+        discipline_summary = str(r.get("discipline_summary") or "").strip() or "없음"
         mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         hh_s = f" [{hh} 봉]" if hh else ""
@@ -961,6 +1002,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
             f"  뉴스 이슈: {issues_str}\n"
             f"  당일등락: {r.get('stock_diff', 0):+.1f}% / 경고: {warnings_str}\n"
+            f"  한 줄 판단: {discipline_summary}\n"
             f"  목표1(+3%) {'도달' if r['hit_target1'] else '미달'} / 손절(-5%) {'터치' if r['hit_stop'] else '안전'}"
         )
 
@@ -1176,17 +1218,18 @@ def build_feedback_detail_report(results: list[dict]) -> str:
     for i, r in enumerate(results, 1):
         pnl = r.get("return_pct", 0.0)
         bucket = r.get("bucket", "main")
-        bucket_label = _bucket_label(bucket)
-        theme = r.get("theme", "")
+        bucket_label = _html(_bucket_label(bucket))
+        theme = _html(r.get("theme", ""))
         issues = r.get("news_issues", []) or []
         warnings = r.get("risk_warnings", []) or []
-        issues_str = ", ".join(issues[:4]) if issues else "없음"
-        warnings_str = ", ".join(warnings[:4]) if warnings else "없음"
+        issues_str = _html(", ".join(str(x) for x in issues[:4]) if issues else "없음")
+        warnings_str = _html(", ".join(str(x) for x in warnings[:4]) if warnings else "없음")
+        discipline_summary = _html(str(r.get("discipline_summary") or "").strip())
         outcome = r.get("outcome") or _result_outcome(r.get("return_pct"), r.get("hit_stop"))
         pnl_icon = {"승": "✅", "패": "❌", "청산": "🧯"}.get(outcome, "❌")
 
         lines.append(
-            f"\n{pnl_icon} <b>{i}. {r.get('market_tag','[KRX]')} {r.get('name','?')} ({r.get('code','')})</b> [{bucket_label}]"
+            f"\n{pnl_icon} <b>{i}. {_html(r.get('market_tag','[KRX]'))} {_html(r.get('name','?'))} ({_html(r.get('code',''))})</b> [{bucket_label}]"
             + (f" | 테마: {theme}" if theme else "")
         )
         mk = r.get("t1_marks", r.get("t1_open")) or 0
@@ -1214,9 +1257,9 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         lines.append(
             f"- 당일등락: {r.get('stock_diff',0):+.1f}% | 뉴스 이슈: {issues_str}"
         )
-        lines.append(
-            f"- 경고 태그: {warnings_str}"
-        )
+        if discipline_summary:
+            lines.append(f"- 한 줄 판단: {discipline_summary}")
+        lines.append(f"- 확인할 점: {warnings_str}")
 
     return "\n".join(lines)
 
@@ -1348,7 +1391,7 @@ def get_report_for_period(
         hit_stop = sum(1 for r in rows if r.t1_hit_stop)
 
         lines = [
-            f"📊 <b>{title}</b>\n",
+            f"📊 <b>{_html(title)}</b>\n",
             "기준: T+1 09:00~10:00 극값, 수익률/청산은 진입가 기준(-5%)\n",
             f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
             f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
@@ -1374,8 +1417,8 @@ def get_report_for_period(
             tag = f"[{bucket_label}]" if bucket_label else ""
             show = float(r.t1_marks_price) if r.t1_marks_price is not None else (r.t1_open or 0)
             lines.append(
-                f"  {icon} {r.rec_date} {tag} {_market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code)} "
-                f"{r.stock_name} | 진입가 {r.entry_price:,.0f}→{show:,.0f} ({ret:+.1f}%) [{outcome}]"
+                f"  {icon} {r.rec_date} {_html(tag)} {_html(_market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code))} "
+                f"{_html(r.stock_name)} | 진입가 {r.entry_price:,.0f}→{show:,.0f} ({ret:+.1f}%) [{outcome}]"
             )
 
         return "\n".join(lines)

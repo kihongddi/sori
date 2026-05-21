@@ -1,6 +1,6 @@
 """스크리너: 오버나이트 '위험' 단독 → high_risk (ultra 아님)."""
 
-from stock.screener import screen_stocks
+from stock.screener import _attach_entry_guidance, screen_stocks
 
 
 def _minimal_candidate(**extra):
@@ -31,7 +31,7 @@ def test_overnight_verdict_only_goes_high_risk(monkeypatch):
     """오버나이트 위험만 있으면 ultra가 아니라 high_risk."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
-        return dict(stock)
+        return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
     monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
@@ -46,3 +46,6 @@ def test_overnight_verdict_only_goes_high_risk(monkeypatch):
     assert len(buckets["ultra_high_risk"]) == 0
     assert len(buckets["high_risk"]) == 1
     assert buckets["high_risk"][0]["overnight_verdict"] == "위험"
+    assert buckets["high_risk"][0]["screen_score"] == 70.0
+    assert "entry_guidance" in buckets["high_risk"][0]
+    assert "discipline_notes" in buckets["high_risk"][0]

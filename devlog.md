@@ -2,6 +2,55 @@
 
 ---
 
+## 2026-05-21
+
+### SORI 판단 문장 덧입히기 + 12시 성적표 DM 복구 + 백테스트 비교 저장
+
+**변경 파일**
+- `stock/sori_discipline.py` — 추격 여부, 관찰 자리, 전고점 돌파 확인, 거래량 의미, 수익 구간 정리를 설명하는 내부 판단 레이어 추가
+- `stock/analyzer.py` — 종목 분석/오버나이트 분석 문장 안에 `한 줄 판단`과 확인 문장 자연 삽입
+- `stock/screener.py` — 후보마다 `entry_guidance`, `discipline_notes`, `discipline_json` 저장. 점수·버킷·정렬은 미변경
+- `stock/backtest.py` — 추천 기록에 `discipline_json`, `discipline_summary` 컬럼 추가, 12시 상세 피드백 HTML escape, 백테스트 실행용 분봉 스킵 env 추가
+- `stock/trade_review.py` — 실제 매도 복기에 계획 수익 구간 준수, 고점 욕심 후 반납 여부 문장 추가
+- `stock/walkforward_daily_swing.py` — 기존 T+1 방식 vs 종가매수→다음날 시가매도 비교 리포트 생성 함수 추가
+- `news/scheduler.py` — 12시 피드백에 승률/평균수익률 요약 자동 전송 복구, HTML 실패 시 일반 텍스트 재전송
+- `AGENTS.md` — 신규 판단 레이어 파일 설명 추가
+- `tests/*` — 판단 레이어, 스크리너 점수 불변, 복기, HTML escape, 백테스트 비교 테스트 추가
+- `data/backtest_compare_2025-01-01_2026-05-20.json`, `data/backtest_compare_2025-01-01_2026-05-20.md` — 실제 저장 추천 기록 기준 비교 결과
+
+**변경 이유 (왜)**
+- 기존 오버나이트 전략의 점수판은 유지하되, 사용자가 실제 매매할 때 헷갈리는 “지금 따라붙어도 되는 자리인가”, “거래량은 관심 신호인가”, “수익이 나면 어디서 욕심을 줄일까”를 SORI가 말로 잡아주기 위함.
+- 12시 작업은 실행되지만 성적표 요약이 `/report` 전용으로 빠져 있어 정오 DM에서 승률/평균수익률이 빠지던 문제를 복구.
+- 텔레그램 HTML 파싱 실패가 종목명/뉴스/테마의 특수문자에서 날 수 있어, 동적 문구를 escape하고 실패 시 plain text로 재전송.
+- 종가매매 실전 기준을 보기 위해 기존 T+1 채점과 `추천일 종가 매수 → 다음 거래일 시가 매도`를 같은 추천 기록으로 비교.
+
+**리스크/롤백 포인트**
+- 새 판단 문장은 점수·추천 제외 기준에 영향을 주지 않음. 문제가 있으면 `stock/sori_discipline.py` 연결부만 제거하면 기존 추천 로직으로 즉시 복귀 가능.
+- `discipline_json`, `discipline_summary`는 SQLite 컬럼 추가라 구버전 코드로 되돌릴 때 남아 있어도 동작에는 영향 없음.
+- 전체 기간을 매일 재스크리닝하는 `merged/screen` 백테스트는 30분 이상 걸려 중단. 이번 결과 파일은 `daily_recommendations.json`에 저장된 실제 SORI 추천 기록만 집계.
+- 백테스트 실행 시간 단축을 위해 `SORI_SKIP_T1_INTRADAY=1`로 분봉 조회를 생략하고 일봉 고저 fallback을 사용. 운영 정오 피드백은 기본값에서 기존처럼 분봉 조회 사용.
+
+**검증**
+```powershell
+py -m pytest -q
+# 64 passed
+py -m py_compile stock/sori_discipline.py stock/analyzer.py stock/screener.py stock/backtest.py stock/trade_review.py stock/walkforward_daily_swing.py news/scheduler.py
+# OK
+git diff --check
+# OK
+$env:SORI_SKIP_T1_INTRADAY='1'; py - <run_backtest_comparison json_only 2025-01-01~2026-05-20>
+# 저장: data/backtest_compare_2025-01-01_2026-05-20.json / .md
+# 기존 T+1: 50건, 승률 42.0%, 평균 +1.322%, 누적 단순 +66.1%
+# 종가→다음 시가: 50건, 승률 48.0%, 평균 +0.7666%, 누적 단순 +38.3276%
+```
+
+**Handoff**
+- **Done**: 판단 문장 레이어 추가, 분석/추천/복기/정오 피드백 연결, 12시 성적표 DM 복구, HTML 안전 전송, 실제 추천 기록 기준 비교 파일 저장, 테스트 64개 통과.
+- **Not done**: 2025-01-01부터 매일 새 후보를 다시 뽑는 full merged 재스크리닝 백테스트는 실행 시간이 길어 완료하지 못함.
+- **Next top 3**: 운영 12시 DM 실제 수신 확인 / 분봉 포함 백테스트를 야간 장시간 작업으로 재실행 / 실제 체결내역 수집과 `trade_review` 자동 매칭 연결.
+
+---
+
 ## 2026-05-20
 
 ### 프로그램 가이드 HTML (다크 UI, 옆 메모, 오프라인 Mermaid 번들)

@@ -169,3 +169,87 @@ def test_render_walkforward_markdown_smoke():
     )
     assert "005930" in md
     assert "상세 보고서" in md
+
+
+def test_run_backtest_comparison_adds_close_trade_metrics(monkeypatch):
+    def fake_run(*args, **kwargs):
+        return {
+            "since": "2026-01-02",
+            "until": "2026-01-02",
+            "mode": "merged",
+            "universe_size": 10,
+            "trading_days": 1,
+            "picks_total": 1,
+            "judged_total": 1,
+            "wins": 1,
+            "losses": 0,
+            "liquidations": 0,
+            "skips": 0,
+            "win_rate_pct": 100.0,
+            "report": {},
+            "rows": [
+                {
+                    "rec_date": "2026-01-02",
+                    "stock_code": "005930",
+                    "stock_name": "삼성전자",
+                    "bucket": "main",
+                    "source": "json",
+                    "outcome": "승",
+                    "return_pct": 2.0,
+                    "hit_stop": 0,
+                    "detail": {
+                        "eval_date": "2026-01-05",
+                        "pick_snapshot": {"stock_diff": 4.0},
+                        "t1_eval": {"t1_high": 108.0, "t1_low": 99.0},
+                    },
+                }
+            ],
+        }
+
+    def fake_bar(code, d):
+        if d == date(2026, 1, 2):
+            return {"open": 98.0, "high": 103.0, "low": 97.0, "close": 100.0, "volume": 1}
+        return {"open": 104.0, "high": 109.0, "low": 99.0, "close": 105.0, "volume": 1}
+
+    monkeypatch.setattr(wf, "run_daily_swing_walkforward", fake_run)
+    monkeypatch.setattr(wf, "_daily_bar_for_date", fake_bar)
+
+    out = wf.run_backtest_comparison(date(2026, 1, 2), date(2026, 1, 2), universe_size=10)
+
+    assert out["existing_t1"]["trade_count"] == 1
+    assert out["close_to_next_open"]["trade_count"] == 1
+    assert out["close_to_next_open"]["avg_return_pct"] == 4.0
+    assert out["close_to_next_open"]["hit_3pct_rate_pct"] == 100.0
+
+
+def test_render_backtest_compare_markdown_smoke():
+    md = wf.render_backtest_compare_markdown(
+        {
+            "since": "2026-01-01",
+            "until": "2026-01-31",
+            "mode": "merged",
+            "universe_size": 10,
+            "generated_at": "2026-02-01T00:00:00",
+            "existing_t1": {
+                "trade_count": 2,
+                "win_rate_pct": 50.0,
+                "avg_return_pct": 1.0,
+                "cumulative_simple_return_pct": 2.0,
+            },
+            "close_to_next_open": {
+                "trade_count": 2,
+                "win_rate_pct": 50.0,
+                "avg_return_pct": 0.5,
+                "cumulative_simple_return_pct": 1.0,
+                "max_possible_avg_pct": 3.0,
+                "worst_window_avg_pct": -2.0,
+                "hit_3pct_rate_pct": 50.0,
+                "hit_5pct_rate_pct": 0.0,
+                "touch_minus_5pct_rate_pct": 0.0,
+            },
+            "notes": ["테스트"],
+        }
+    )
+
+    assert "종가매수" in md
+    assert "+3% 도달률" in md
