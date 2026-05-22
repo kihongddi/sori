@@ -2,6 +2,46 @@
 
 ---
 
+## 2026-05-22
+
+### 최적화 점수표 운영 반영
+
+**변경 파일**
+- `stock/strategy_score.py` — 2026년 분봉 전용 T+1 최적화 결과를 기본 점수표에 반영. 뉴스 0 / 수급 25 / 퀀트 5 / 테마 50 / 리스크 -20 구조로 변경하고, 점수 계산 결과에 실제 weight와 factor를 함께 남기도록 보강.
+- `stock/score_weight_optimizer.py` — 이후 최적화 리포트의 baseline이 현재 운영 점수표와 어긋나지 않도록 `OPTIMIZED_WEIGHTS`를 기준값으로 사용.
+- `news/scheduler.py` — 19:30 야간 시그널의 표시 점수표를 새 기준으로 수정하고, 새 점수대에 맞춰 컷오프를 45점으로 조정.
+- `tests/test_strategy_score.py` 신규 — 최적화 점수표가 재정규화되지 않고 그대로 적용되는지, 악재 뉴스가 리스크 감점으로 실제 총점을 낮추는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-01-01부터 2026-05-20 평가 가능 구간에서 가장 성과가 좋았던 점수 조합은 뉴스 비중을 직접 가점으로 쓰지 않고, 테마 강도와 수급을 중심으로 정렬하는 방식이었다.
+- 기존 운영 점수표가 계속 뉴스25·수급30·퀀트20·테마15 구조로 남아 있으면, 장시간 시뮬레이션으로 찾은 결과가 실제 추천 정렬에 반영되지 않는다.
+- 새 점수대는 최고점 구조가 달라져 19:30 컷오프 70점을 그대로 두면 야간 시그널이 거의 나오지 않으므로, 실제 선택 분포에 맞춰 컷을 낮췄다.
+
+**리스크/롤백 포인트**
+- 이번 점수표는 2026년 1~5월 구간에 최적화된 결과라 다른 장세에서는 과적합 가능성이 있다.
+- 뉴스 가점이 0점이므로 호재 뉴스는 직접 점수를 올리지 않고, 악재 뉴스만 리스크 감점으로 작동한다. 뉴스의 긍정 효과는 테마/수급으로 간접 반영된다.
+- 롤백은 `stock/strategy_score.py`의 `BASE_WEIGHTS`, `RISK_WEIGHT`, `news/scheduler.py`의 야간 컷오프와 표시 문구를 이전 값으로 되돌리면 된다.
+
+**검증**
+```powershell
+py -m pytest -q tests\test_strategy_score.py tests\test_theme_diversify.py tests\test_screener_overnight_tier.py
+# 7 passed
+py -m py_compile stock\strategy_score.py stock\score_weight_optimizer.py news\scheduler.py
+# OK
+py -m pytest -q
+# 72 passed
+git diff --cached --check
+# OK
+```
+
+**Handoff**
+- **Done**: 최적화 점수표를 운영 점수 계산에 반영했고, 야간 시그널 컷오프와 표시 문구도 새 점수대에 맞췄다.
+- **Not done**: 자동매매 연결, 후보 제외 기준 추가, 뉴스 긍정 가점 재도입은 하지 않았다.
+- **Next top 3**: 새 점수표로 며칠간 실제 추천 품질 관찰 / 09~10시 매도 품질 리포트와 연결 / 다른 기간으로 과적합 여부 재검증.
+
+---
+
 ## 2026-05-21
 
 ### SORI 점수판 최적화 시뮬레이터 + 분봉 전용 T+1 채점 구현

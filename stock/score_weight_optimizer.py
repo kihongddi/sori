@@ -13,7 +13,7 @@ from typing import Any
 from stock.data import _norm_stk_cd
 from stock.screener import screen_stocks
 from stock.strict_intraday import StrictIntradayUnavailable, evaluate_t1_strict_intraday
-from stock.strategy_score import issues_to_news_texts, score_factors, score_from_factors
+from stock.strategy_score import OPTIMIZED_WEIGHTS, issues_to_news_texts, score_factors, score_from_factors
 from stock.walkforward_daily_swing import (
     _entry_for_pick,
     build_momentum_candidates_for_date,
@@ -24,7 +24,7 @@ from stock.walkforward_daily_swing import (
 from utils.market_calendar import is_market_day
 
 COMPONENTS = ("news", "flow", "quant", "theme", "risk")
-BASELINE_WEIGHTS = {"news": 25.0, "flow": 30.0, "quant": 20.0, "theme": 15.0, "risk": 15.0}
+BASELINE_WEIGHTS = dict(OPTIMIZED_WEIGHTS)
 
 
 class OptimizerDataError(RuntimeError):

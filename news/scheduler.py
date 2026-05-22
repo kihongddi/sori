@@ -1183,7 +1183,7 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
             return
 
         weight_adj = await loop.run_in_executor(None, get_adaptive_weight_adjustments)
-        cutoff = 70.0
+        cutoff = 45.0
         scored = []
         for s in universe:
             news_items = await loop.run_in_executor(None, lambda n=s.get("name", ""), t=s.get("theme", ""): _get_news_after_1530(n, t))
@@ -1196,7 +1196,7 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         lines = [
             "🌙 <b>[19:30 야간 시그널]</b>",
             f"선정 기준: 총점 {cutoff:.0f}점 이상 (총점=뉴스+수급+퀀트+테마+리스크)",
-            f"점수 기준: 뉴스25·수급30·퀀트20·테마15·리스크(-15) / 적응샘플 {weight_adj.get('sample',0)}건",
+            f"점수 기준: 뉴스0·수급25·퀀트5·테마50·리스크(-20) / 적응샘플 {weight_adj.get('sample',0)}건",
             "",
         ]
         if top:
