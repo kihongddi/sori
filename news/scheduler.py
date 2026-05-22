@@ -4,7 +4,7 @@
 # 타임라인 (월~금):
 #   07:00 — 아침 뉴스 요약 (밤새 텔레그램 채널 뉴스 요약, raw 전송 없음)
 #            ※ 월요일은 금~일 주말 뉴스 포함
-#   12:00 — 어제 추천 피드백 (성적표 요약 + 종목별 상세 + 학습)
+#   12:00 — 어제 추천 피드백 (종목별 상세 + 학습)
 #            ※ 월요일은 금요일 추천 기준 (주말 건너뜀)
 #   14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음, 15:00 스크리너에서 활용)
 #   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
@@ -259,7 +259,6 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             evaluate_yesterday,
             generate_learning_report,
             diagnose_noon_feedback_empty,
-            get_report,
         )
 
         now = datetime.now(tz=_KST)
@@ -282,21 +281,20 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             _record_job_run("job_noon_feedback")
             return
 
-        # 승률/평균수익률 성적표 요약은 정오에도 자동 전송한다.
-        score_report = await _run_sync(get_report, 14, now)
-        if score_report:
-            if not await _send_with_plain_fallback(score_report, label="12:00 score report"):
-                logger.error("12:00 성적표 요약 DM 전송 실패 — job_state 미기록")
-                return
-
         # 종목별 상세 피드백 (복사/재학습용)
         try:
             from stock.backtest import build_feedback_detail_report
             detail_report = await _run_sync(build_feedback_detail_report, results)
             if detail_report:
-                await _send_with_plain_fallback(detail_report, label="12:00 detail feedback")
+                if not await _send_with_plain_fallback(detail_report, label="12:00 detail feedback"):
+                    logger.error("12:00 종목별 상세 피드백 DM 전송 실패 — job_state 미기록")
+                    return
+            else:
+                logger.error("12:00 종목별 상세 피드백이 비어 있음 — job_state 미기록")
+                return
         except Exception as _de:
-            logger.warning("정오 상세 피드백 생성 실패 (계속 진행): %s", _de)
+            logger.error("정오 상세 피드백 생성 실패 — job_state 미기록: %s", _de)
+            return
 
         # 학습 보고서
         learning = await _run_sync(generate_learning_report, results)
