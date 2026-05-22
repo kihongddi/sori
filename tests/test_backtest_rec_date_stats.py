@@ -47,7 +47,8 @@ def test_get_outcome_stats_by_rec_date_range_counts(monkeypatch):
         [
             _make_rec(rec_date="2026-01-15", t1_return_pct=2.0, t1_hit_stop=0),  # 승
             _make_rec(rec_date="2026-02-01", t1_return_pct=-1.0, t1_hit_stop=0),  # 패
-            _make_rec(rec_date="2026-02-01", stock_code="000002", t1_return_pct=-5.0, t1_hit_stop=1),  # 청산
+            _make_rec(rec_date="2026-02-01", stock_code="000002", bucket="high_risk", t1_return_pct=-5.0, t1_hit_stop=1),  # 청산
+            _make_rec(rec_date="2026-02-01", stock_code="000003", bucket="ultra_high_risk", t1_return_pct=3.0, t1_hit_stop=0),  # 과거 버킷은 risk로 합산
             _make_rec(rec_date="2026-06-01", t1_return_pct=9.0, t1_hit_stop=0),  # 범위 밖
             _make_rec(rec_date="2025-12-31", t1_return_pct=1.0, t1_hit_stop=0),  # 범위 밖
         ]
@@ -56,11 +57,12 @@ def test_get_outcome_stats_by_rec_date_range_counts(monkeypatch):
     sess.close()
 
     out = bt.get_outcome_stats_by_rec_date_range("2026-01-01", "2026-05-01")
-    assert out["total"] == 3
-    assert out["wins"] == 1
+    assert out["total"] == 4
+    assert out["wins"] == 2
     assert out["losses"] == 1
     assert out["liquidations"] == 1
     assert "main" in out["by_bucket"]
+    assert out["by_bucket"]["risk"]["total"] == 2
 
 
 def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatch):

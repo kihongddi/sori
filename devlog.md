@@ -4,6 +4,60 @@
 
 ## 2026-05-22
 
+### 메인/위험 2-way 최적화와 운영 반영
+
+**변경 파일**
+- `stock/score_weight_optimizer.py` — 초고위험까지 포함한 전체 후보 T+1 분봉 채점, 메인/위험 2-way 정책 탐색, JSON/MD 리포트 생성 기능 추가.
+- `archive/tools/two_way_bucket_optimizer.py` 신규 — 2-way 최적화 실행 CLI 추가.
+- `stock/screener.py` — 운영 기본 버킷을 `main` / `risk`로 전환. 최적 기준은 점수 39점 이상, 당일등락 12% 이하, MA5 위, 오버나이트 기술엔진 위험/보류 제외.
+- `news/scheduler.py` — 15:00 텔레그램 추천 문구를 메인/위험만 표시하도록 변경.
+- `stock/backtest.py` — 과거 `high_risk`, `ultra_high_risk` 기록을 리포트에서 `risk`로 합산.
+- `tests/test_screener_overnight_tier.py`, `tests/test_strict_intraday_optimizer.py`, `tests/test_backtest_rec_date_stats.py` — 2-way 분류, 초고위험 포함 optimizer, 과거 버킷 합산 테스트 추가/수정.
+- `data/two_way_bucket_optimizer_2026-01-01_2026-05-22.json`, `.md` — 2026년 2-way 최적화 결과 저장.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 필터 패치 이후 메인추천이 거의 나오지 않아, 기존 3분류 구조가 실제 운영에서 너무 딱딱하게 작동했다.
+- 사용자의 목표는 단순히 메인을 억지로 늘리는 것이 아니라, 수익률을 유지하면서 매일 2~4개 안에서 메인/위험이 균형 있게 나오도록 기준을 다시 찾는 것이다.
+- 기존 optimizer 데이터에는 초고위험 종목별 성과가 없어 최종 판단에 부족했으므로, 이번에는 기존 3분류 후보 전체를 모두 T+1 09:00~10:00 분봉 기준으로 재채점했다.
+
+**시뮬레이션 결과**
+- 기간: 2026-01-01 ~ 2026-05-21 평가 가능 추천일.
+- 평가 후보: 3,056건.
+- 탐색 정책: 110,592개.
+- 예비 기준: 365거래, 하루 평균 3.92개, 승률 49.59%, 평균 +6.6581%, -5% 터치 18.36%.
+- 최적 기준: 275거래, 하루 평균 2.957개, 승률 50.18%, 평균 +11.2205%, -5% 터치 16.36%.
+- 최적 기준의 메인 비중은 31.27%, 메인/위험 동시 출현일은 92.47%.
+
+**리스크/롤백 포인트**
+- 최적 기준은 2026년 1~5월 장세에 맞춘 결과라 과적합 가능성이 있다.
+- 새 기준은 거래량/거래대금 미달이어도 점수·추세 조건이 좋으면 메인으로 분류할 수 있다. 대신 위험 사유는 `확인할 점`으로 계속 남긴다.
+- AI 분석의 보류 판정은 그대로 유지했기 때문에, 스크리너가 2~3개를 뽑아도 AI가 모두 보류하면 최종 추천 수는 줄 수 있다.
+- 롤백은 `stock/screener.py`의 `bucket_mode` 기본값과 2-way 선택 로직을 이전 3분류 흐름으로 되돌리면 된다.
+
+**검증**
+```powershell
+py archive\tools\two_way_bucket_optimizer.py --since 2026-01-01 --until 2026-05-22 --universe-size 200 --max-scan 140 --max-candidates 45
+# 후보 3,056건 / 정책 110,592개 / 최적 평균 +11.2205%
+py -m py_compile stock\score_weight_optimizer.py stock\screener.py news\scheduler.py stock\backtest.py archive\tools\two_way_bucket_optimizer.py
+# OK
+py -m pytest -q
+# 75 passed
+rg "고위험|초고위험|관찰 전용|자동 추천 제외급" -n news\scheduler.py stock\backtest.py data\two_way_bucket_optimizer_2026-01-01_2026-05-22.md
+# no matches
+git diff --cached --check
+# OK
+```
+
+**Handoff**
+- **Done**: 초고위험 포함 2-way optimizer 실행, 최적 메인/위험 기준 운영 반영, 텔레그램/리포트 표시를 메인/위험으로 정리.
+- **Not done**: 자동매매 연결, AI 보류 판정 완화, 기존 추천 DB 값의 물리적 마이그레이션은 하지 않음.
+- **Next top 3**: 실제 15:00 추천에서 메인 출현 여부 확인 / AI 보류가 추천 수를 과도하게 줄이는지 점검 / 6월 이후 데이터로 과적합 재검증.
+
+---
+
+## 2026-05-22
+
 ### 12시 자동 피드백 범위 원복
 
 **변경 파일**

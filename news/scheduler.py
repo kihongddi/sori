@@ -629,25 +629,23 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         except Exception as _dm_e:
             logger.warning("digest 메트릭 가드 실패 (계속 진행): %s", _dm_e)
 
-        # 3. 스크리닝 (메인 + 고위험 + 초고위험)
+        # 3. 스크리닝 (메인 + 위험 2-way)
         from stock.screener import screen_stocks
         buckets = await loop.run_in_executor(
-            None, lambda: screen_stocks(candidates, main_top_n=5, high_risk_top_n=3)
+            None, lambda: screen_stocks(candidates)
         )
 
         main_stocks    = buckets.get("main", [])
-        high_risk      = buckets.get("high_risk", [])
-        ultra_high_risk = buckets.get("ultra_high_risk", [])
+        risk_stocks    = buckets.get("risk", [])
         filtered_out   = buckets.get("filtered_out", [])
 
         # 버킷 내부 중복 종목 제거 (동일 코드 중복 분석 방지)
         main_stocks = _dedupe_stocks_by_code(main_stocks)
-        high_risk = _dedupe_stocks_by_code(high_risk)
-        ultra_high_risk = _dedupe_stocks_by_code(ultra_high_risk)
+        risk_stocks = _dedupe_stocks_by_code(risk_stocks)
 
         try:
             from stock.theme_diversify import concentration_stats
-            _pre = concentration_stats(main_stocks + high_risk)
+            _pre = concentration_stats(main_stocks + risk_stocks)
             logger.info(
                 "15:00 추천 테마 분산(스크리너 후): unique=%d max_share=%.0f%% theme=%s",
                 _pre.get("unique_themes", 0),
@@ -658,7 +656,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             pass
 
         try:
-            approved = list(main_stocks) + list(high_risk)
+            approved = list(main_stocks) + list(risk_stocks)
             if approved:
                 nonempty = 0
                 for s in approved:
@@ -680,15 +678,15 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         except Exception as _nr_e:
             logger.warning("뉴스 반영률 가드 실패 (계속 진행): %s", _nr_e)
 
-        if not main_stocks and not high_risk and not ultra_high_risk:
+        if not main_stocks and not risk_stocks:
             filter_summary = ""
             if filtered_out:
                 filter_summary = "\n\n<b>필터링 사유:</b>\n" + "\n".join(
                     f"  ✗ {f['name']}: {f['reason']}" for f in filtered_out[:10]
                 )
             await _run_sync(send_message,
-                f"⚠️ 오늘은 필터를 통과한 종목이 없어요.\n"
-                f"(거래대금↑ + 거래량↑ + 수급↑ + MA5↑ + 상한가✗)"
+                f"⚠️ 오늘은 추천 후보가 없어요.\n"
+                f"(2-way 최적화 기준으로 메인/위험 후보를 찾지 못했습니다)"
                 f"{filter_summary}"
             )
             return
@@ -699,7 +697,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             from news.theme_news import collect_news_for_stock
             stock_counts = []
             # 종목명 뉴스도 순차 수집해 차단 가능성 감소
-            for s in main_stocks + high_risk:
+            for s in main_stocks + risk_stocks:
                 name = s.get("name", "")
                 theme = s.get("theme", "")
                 if not name:
@@ -736,19 +734,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             for t in themes
         )
 
-        filter_note = ""
-        if filtered_out:
-            filter_note = f"\n🚫 하드 필터 제외 {len(filtered_out)}종목"
-
         header = (
             f"📊 <b>[오버나이트 추천] {_get_today_str()}</b>\n\n"
             f"🔥 오늘 상승 테마\n{theme_summary}\n\n"
             f"─────────────────────\n"
             f"추천 시각 현재가(실시간 스냅샷) 기준 진입 → 내일 <b>08:00 프장</b> 또는 <b>09:00 본장</b> 급등 시 매도\n\n"
-            f"📌 메인 추천 {len(main_stocks)}종목"
-            + (f" + ⚠️ 고위험 {len(high_risk)}종목" if high_risk else "")
-            + (f" + 🚨 초고위험 {len(ultra_high_risk)}종목" if ultra_high_risk else "")
-            + filter_note
+            f"📌 메인 {len(main_stocks)}종목"
+            + (f" + ⚠️ 위험 {len(risk_stocks)}종목" if risk_stocks else "")
         )
         await _run_sync(send_message, header)
 
@@ -762,7 +754,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         async def _analyze_and_dispatch(
             stock,
             label_prefix,
-            is_high_risk: bool = False,
+            is_risk: bool = False,
             dispatch: Callable[[str], asyncio.Future] | None = None,
         ):
             """AI 리포트 생성 + 보류 판정 체크 + 분배. 승인되면 True 반환."""
@@ -883,7 +875,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         {
                             "name": tagged_stock_name,
                             "code": stock.get("stock_code", ""),
-                            "bucket": "고위험" if is_high_risk else "메인",
+                            "bucket": "위험" if is_risk else "메인",
                             "reason": compact_reason,
                         }
                     )
@@ -913,10 +905,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     )
                     return False
 
-                # 고위험이면 경고 딱지 추가
+                # 위험이면 경고 딱지 추가
                 warning_tag = ""
-                if is_high_risk and stock.get("risk_warnings"):
-                    warning_tag = "\n⚠️ <b>고위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
+                if is_risk and stock.get("risk_warnings"):
+                    warning_tag = "\n⚠️ <b>위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
                 compact = _compact_report(report_for_ai or report)
                 price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
@@ -932,7 +924,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 return False
 
         approved_items: list[dict] = []
-        ultra_items_for_feedback: list[dict] = []
 
         # ── 메인 추천 (15:00 일괄) ──
         approved_main = 0
@@ -948,62 +939,36 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     approved_main += 1
                     approved_items.append(stock)
 
-        # ── 고위험 종목 (15:00 일괄) ──
+        # ── 위험 종목 (15:00 일괄) ──
         approved_risk = 0
-        if high_risk:
+        if risk_stocks:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚠️ <b>고위험 — 되돌림 주의</b>\n"
-                f"(RSI 과매수 또는 당일 +15%↑ 급등)\n"
-                f"<b>소액만 접근, 프장 즉시 매도 권장</b>"
+                f"⚠️ <b>위험 — 조건부 접근</b>\n"
+                f"(과열/유동성/수급/기술 조건 중 하나 이상 주의)\n"
+                f"<b>소액만 접근, 수익 구간은 짧게 정리 권장</b>"
             )
-            for i, stock in enumerate(high_risk, 1):
+            for i, stock in enumerate(risk_stocks, 1):
                 ok = await _analyze_and_dispatch(
-                    stock, f"[고위험 {i}/{len(high_risk)}]", is_high_risk=True
+                    stock, f"[위험 {i}/{len(risk_stocks)}]", is_risk=True
                 )
                 if ok:
                     approved_risk += 1
                     approved_items.append(stock)
 
-        # ── 초고위험 종목 (관찰 전용) ──
-        if ultra_high_risk:
-            await _run_sync(
-                send_message,
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "🚨 <b>초고위험 — 관찰 전용</b>\n"
-                "(악재/유동성/수급 등 구조적 리스크 감지)\n"
-                "<b>자동 추천 제외급</b>, 반드시 수동 판단",
-            )
-            for i, stock in enumerate(ultra_high_risk, 1):
-                risks = stock.get("risk_warnings", []) or ["초고위험 사유 없음"]
-                # 사용자 요청: 초고위험도 다음날 12:00 성과 피드백에 포함되도록 저장 대상에 넣는다.
-                stock["bucket"] = stock.get("bucket") or "ultra_high_risk"
-                ultra_items_for_feedback.append(stock)
-                await _run_sync(
-                    send_message,
-                    f"[초고위험 {i}/{len(ultra_high_risk)}] <b>{_market_tag(stock.get('name','?'), stock.get('stock_code',''), stock)} {stock.get('name','?')}({stock.get('stock_code','')})</b>\n"
-                    f"- 테마: {stock.get('theme','')} ({stock.get('theme_diff',0):+.1f}%)\n"
-                    f"- 스코어: {stock.get('screen_score',0)}점\n"
-                    f"- 사유: {' / '.join(risks[:4])}",
-                )
-
-        # 20:00 재점검/12:00 피드백용으로 15시 추천/관찰 종목 저장
-        to_save_items = approved_items + ultra_items_for_feedback
+        # 20:00 재점검/12:00 피드백용으로 15시 추천 종목 저장
+        to_save_items = approved_items
         if to_save_items:
             _save_today_recommendations(to_save_items)
 
         total_approved = approved_main + approved_risk
-        ai_candidate_count = len(main_stocks) + len(high_risk)
+        ai_candidate_count = len(main_stocks) + len(risk_stocks)
         if total_approved == 0:
             if ai_candidate_count == 0:
                 no_main_msg = (
-                    "⚠️ <b>메인·고위험 후보가 없어</b> AI 승인 추천을 보내지 않았습니다.\n"
-                    "(스크리너 필터·오버나이트 기술엔진 기준 — 대부분 초고위험으로 분류됨)\n"
+                    "⚠️ <b>메인·위험 후보가 없어</b> AI 승인 추천을 보내지 않았습니다.\n"
+                    "(2-way 최적화 기준에서 추천 후보가 부족했습니다)\n"
                 )
-                if ultra_high_risk:
-                    no_main_msg += (
-                        f"🚨 초고위험 관찰 {len(ultra_high_risk)}종목은 위에서 전송했습니다.\n"
-                    )
                 if filtered_out:
                     top_reasons = filtered_out[:3]
                     no_main_msg += "\n<b>주요 제외 사유:</b>\n" + "\n".join(
@@ -1059,13 +1024,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
             await _run_sync(send_message,
-                f"✅ <b>추천 완료 (메인 {approved_main} + 고위험 {approved_risk})</b>"
+                f"✅ <b>추천 완료 (메인 {approved_main} + 위험 {approved_risk})</b>"
                 f"{theme_div_block}\n\n"
                 "📌 <b>매매 원칙 리마인드</b>\n"
                 "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
                 "2. 한 종목 시드의 <b>51% 이상 투자 금지</b>\n"
                 "3. 매도는 <b>최대 보유수량 20% 단위</b> 분할매도\n"
-                "4. ⚠️ 고위험 종목은 <b>시드 10% 이하</b>, 프장 즉시 매도\n"
+                "4. ⚠️ 위험 종목은 <b>시드 10% 이하</b>, 수익 구간 짧게 정리\n"
                 "5. 같은 테마에 몰리면 <b>테마당 1~2종목</b>만 실매수 권장"
             )
 
@@ -1171,7 +1136,10 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        buckets = await loop.run_in_executor(None, lambda: screen_stocks(candidates, main_top_n=20, high_risk_top_n=10))
+        buckets = await loop.run_in_executor(
+            None,
+            lambda: screen_stocks(candidates, main_top_n=20, high_risk_top_n=10, bucket_mode="legacy"),
+        )
         universe = buckets.get("main", []) + buckets.get("high_risk", [])
         if not universe:
             await _run_sync(
@@ -1428,10 +1396,9 @@ async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> b
     bucket_lines: list[str] = []
     label_map = {
         "main": "메인",
-        "high_risk": "고위험",
-        "ultra_high_risk": "초고위험",
+        "risk": "위험",
     }
-    for key in ("main", "high_risk", "ultra_high_risk"):
+    for key in ("main", "risk"):
         b = by_bucket.get(key)
         if not b:
             continue

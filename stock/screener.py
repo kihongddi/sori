@@ -10,10 +10,9 @@
 #   3. RSI < 75
 #   4. 상한가(+29%↑) 구간
 #
-# 위험등급(2026-04-23):
-#   - main: 기본 추천
-#   - high_risk: 주의 필요
-#   - ultra_high_risk: 초고위험(기존 하드 제외 조건 + 치명/일반 악재)
+# 위험등급(2026-05-22):
+#   - main: 최적화 기준상 다음날 09~10시 기대값이 높은 기본 추천
+#   - risk: 과열/유동성/수급/기술 위험을 달고 가는 추천
 #
 # 정렬 기준:
 #   수급점수(30%) + catch_up_gap(20%) + 거래대금(25%) + 거래량비율(15%) + 체결강도(10%)
@@ -55,6 +54,10 @@ MIN_CATCHUP_GAP     = 3.0             # 테마-종목 최소 gap (메인 조건)
 MIN_VOLUME_RATIO    = float(os.getenv("SCREENER_MIN_VOLUME_RATIO", "1.5"))
 MAX_RSI_MAIN        = 75.0             # RSI 이 이상 → 고위험 분류
 HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위험 분류
+TWO_WAY_MAX_RECOMMENDATIONS = 3        # 2-way 최적화 결과: 하루 최대 3종목
+TWO_WAY_MIN_MAIN = 1                   # 가능하면 메인 1종목 이상 포함
+TWO_WAY_MAIN_SCORE_THRESHOLD = 39.0
+TWO_WAY_MAIN_MAX_DAILY_GAIN = 12.0
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
 
@@ -617,30 +620,26 @@ def screen_stocks(
     main_top_n: int = 5,
     high_risk_top_n: int = 3,
     *,
+    ultra_high_risk_top_n: int = 2,
+    bucket_mode: str = "two_way",
     as_of: date | None = None,
     use_adaptive_weights: bool = True,
 ) -> dict:
     """
-    2-Bucket 스크리닝 (2026-04-17 개편).
+    기본은 2-way 스크리닝이다.
 
-    초고위험 분류 (기존 하드 제외 조건):
-      1. 상한가(+29%↑)
-      2. 거래대금 50억 미만
-      3. 거래량 20일평균 2배 미만
-      4. 외국인+기관 둘 다 순매도
-      5. 종가 < MA5
-      6. 뉴스 악재 1건 이상
+    메인 기준(2026-05-22 optimizer):
+      1. 최적화 점수 39점 이상
+      2. 당일등락 +12% 이하
+      3. MA5 위
+      4. 오버나이트 기술엔진이 위험/보류/데이터 부족이 아님
 
-    소프트 경고 → 고위험 버킷 (제외 대신 경고 딱지):
-      - RSI > 75 → 과매수 경고
-      - 당일 등락률 +15%↑ → 급등 후 되돌림 경고
+    나머지는 모두 위험으로 합친다. legacy 모드는 optimizer 재현용으로만 쓴다.
 
     반환:
       {
         "main":         [...],  # 안전 필터 전체 통과
-        "high_risk":    [...],  # 하드 통과 + 소프트 경고
-        "ultra_high_risk": [...], # 기존 하드 제외/악재 감지
-        "filtered_out": [...],    # 호환용 사유 로그(초고위험과 동일)
+        "risk": [...],
       }
     """
     main_pool     = []
@@ -791,20 +790,101 @@ def screen_stocks(
 
         if ultra_reasons:
             e["bucket"] = "ultra_high_risk"
+            e["legacy_bucket"] = "ultra_high_risk"
             e["risk_warnings"] = ultra_reasons + warnings
             ultra_high_risk_pool.append(e)
             filtered_out.append({"name": name, "reason": "; ".join(ultra_reasons)})
         elif warnings:
             e["bucket"] = "high_risk"
+            e["legacy_bucket"] = "high_risk"
             e["risk_warnings"] = warnings
             high_risk_pool.append(e)
         else:
             e["bucket"] = "main"
+            e["legacy_bucket"] = "main"
             main_pool.append(e)
 
     main_pool.sort(     key=lambda x: x["screen_score"], reverse=True)
     high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
     ultra_high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+
+    if str(bucket_mode or "two_way").lower() == "two_way":
+        all_pool = main_pool + high_risk_pool + ultra_high_risk_pool
+        two_way_main_pool: list[dict] = []
+        risk_pool: list[dict] = []
+        for item in all_pool:
+            s = dict(item)
+            risk_notes = list(s.get("risk_warnings") or [])
+            score_total = float(s.get("screen_score") or 0.0)
+            stock_gain = float(s.get("stock_diff") or 0.0)
+            overnight_verdict = str(s.get("overnight_verdict") or "")
+            main_ok = (
+                score_total >= TWO_WAY_MAIN_SCORE_THRESHOLD
+                and stock_gain <= TWO_WAY_MAIN_MAX_DAILY_GAIN
+                and bool(s.get("above_ma5", True))
+                and overnight_verdict not in ("위험", "보류", "데이터 부족")
+            )
+            if main_ok:
+                s["bucket"] = "main"
+                s["two_way_bucket"] = "main"
+                two_way_main_pool.append(s)
+            else:
+                if score_total < TWO_WAY_MAIN_SCORE_THRESHOLD:
+                    risk_notes.append(f"메인 기준 점수 미달 ({score_total:.1f}점)")
+                if stock_gain > TWO_WAY_MAIN_MAX_DAILY_GAIN:
+                    risk_notes.append(f"당일 +{stock_gain:.1f}% 급등")
+                if not bool(s.get("above_ma5", True)):
+                    risk_notes.append(f"종가 < MA5({s.get('ma5',0):,.0f})")
+                if overnight_verdict in ("위험", "보류", "데이터 부족"):
+                    risk_notes.append(f"오버나이트 기술엔진 {overnight_verdict} ({float(s.get('overnight_score') or 0):.0f}점)")
+                s["bucket"] = "risk"
+                s["two_way_bucket"] = "risk"
+                # 순서를 보존하면서 중복 제거
+                s["risk_warnings"] = list(dict.fromkeys(str(x) for x in risk_notes if str(x).strip()))
+                risk_pool.append(s)
+
+        two_way_main_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+        risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+
+        main_selected = select_with_theme_diversify(
+            two_way_main_pool,
+            min(TWO_WAY_MIN_MAIN, TWO_WAY_MAX_RECOMMENDATIONS),
+        )
+        remaining = max(0, TWO_WAY_MAX_RECOMMENDATIONS - len(main_selected))
+        risk_selected = select_with_theme_diversify(risk_pool, remaining)
+
+        if len(main_selected) + len(risk_selected) < TWO_WAY_MAX_RECOMMENDATIONS:
+            used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
+            fill_pool = [
+                s for s in (two_way_main_pool + risk_pool)
+                if (s.get("stock_code"), s.get("name")) not in used
+            ]
+            fill_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+            fill = select_with_theme_diversify(
+                fill_pool,
+                TWO_WAY_MAX_RECOMMENDATIONS - len(main_selected) - len(risk_selected),
+            )
+            for item in fill:
+                if item.get("bucket") == "main":
+                    main_selected.append(item)
+                else:
+                    risk_selected.append(item)
+
+        logger.info(
+            "-- two-way selected main=%d risk=%d pool_main=%d pool_risk=%d --",
+            len(main_selected),
+            len(risk_selected),
+            len(two_way_main_pool),
+            len(risk_pool),
+        )
+        return {
+            "main": main_selected,
+            "risk": risk_selected,
+            # 하위호환: 아직 high_risk 키를 읽는 오래된 분석 도구는 risk와 같은 목록을 본다.
+            "high_risk": risk_selected,
+            "ultra_high_risk": [],
+            "filtered_out": [],
+        }
 
     # 필터링 로그 출력
     if filtered_out:
@@ -834,6 +914,6 @@ def screen_stocks(
     return {
         "main":         main_selected,
         "high_risk":    high_risk_selected,
-        "ultra_high_risk": ultra_high_risk_pool[:2],
+        "ultra_high_risk": ultra_high_risk_pool[:max(0, int(ultra_high_risk_top_n))],
         "filtered_out": filtered_out,
     }

@@ -1124,23 +1124,29 @@ def generate_learning_report(results: list[dict]) -> str | None:
 
 
 def _bucket_sort_key(item: dict) -> int:
-    b = (item.get("bucket") or "main").strip()
-    return {"main": 0, "high_risk": 1, "ultra_high_risk": 2}.get(b, 9)
+    b = _canonical_bucket(item.get("bucket"))
+    return {"main": 0, "risk": 1}.get(b, 9)
+
+
+def _canonical_bucket(bucket: str | None) -> str:
+    b = (bucket or "main").strip()
+    if b in ("high_risk", "ultra_high_risk", "risk"):
+        return "risk"
+    return "main" if b == "main" else b
 
 
 def _bucket_label(bucket: str | None) -> str:
     return {
         "main": "메인",
-        "high_risk": "고위험",
-        "ultra_high_risk": "초고위험",
-    }.get((bucket or "").strip(), (bucket or "").strip() or "기타")
+        "risk": "위험",
+    }.get(_canonical_bucket(bucket), _canonical_bucket(bucket) or "기타")
 
 
 def _bucket_outcome_counts(items: list[dict]) -> list[str]:
-    buckets = ["main", "high_risk", "ultra_high_risk"]
+    buckets = ["main", "risk"]
     lines: list[str] = []
     for b in buckets:
-        rows = [r for r in items if (r.get("bucket") or "main") == b]
+        rows = [r for r in items if _canonical_bucket(r.get("bucket")) == b]
         if not rows:
             continue
         wins = sum(1 for r in rows if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
@@ -1151,11 +1157,11 @@ def _bucket_outcome_counts(items: list[dict]) -> list[str]:
 
 
 def _bucket_outcome_counts_from_rows(rows) -> tuple[list[str], dict]:
-    buckets = ["main", "high_risk", "ultra_high_risk"]
+    buckets = ["main", "risk"]
     lines: list[str] = []
     stats: dict = {}
     for b in buckets:
-        b_rows = [r for r in rows if (r.bucket or "main") == b]
+        b_rows = [r for r in rows if _canonical_bucket(r.bucket) == b]
         if not b_rows:
             continue
         wins = sum(1 for r in b_rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
