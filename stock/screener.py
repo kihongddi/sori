@@ -43,6 +43,7 @@ from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
 from stock.sori_discipline import analyze_entry_discipline
 from stock.theme_diversify import select_with_theme_diversify
+from stock.filter_audit import build_filter_audit
 
 _KSTZ = ZoneInfo("Asia/Seoul")
 
@@ -877,6 +878,35 @@ def screen_stocks(
             len(two_way_main_pool),
             len(risk_pool),
         )
+        filter_audit = build_filter_audit(
+            mode="two_way",
+            scanned_count=total,
+            strict_main_pool=main_pool,
+            warning_pool=high_risk_pool,
+            blocked_pool=ultra_high_risk_pool,
+            two_way_main_pool=two_way_main_pool,
+            risk_pool=risk_pool,
+            main_selected=main_selected,
+            risk_selected=risk_selected,
+            filtered_out=filtered_out,
+            thresholds={
+                "max_recommendations": TWO_WAY_MAX_RECOMMENDATIONS,
+                "min_main": TWO_WAY_MIN_MAIN,
+                "main_score_threshold": TWO_WAY_MAIN_SCORE_THRESHOLD,
+                "main_max_daily_gain": TWO_WAY_MAIN_MAX_DAILY_GAIN,
+                "min_trading_value": min_trading_value,
+                "min_volume_ratio": MIN_VOLUME_RATIO,
+                "max_rsi_main": MAX_RSI_MAIN,
+            },
+        )
+        logger.info(
+            "filter audit: scanned=%d pool_main=%d pool_risk=%d selected_main=%d selected_risk=%d",
+            filter_audit["scanned_count"],
+            filter_audit["pool_counts"]["two_way_main"],
+            filter_audit["pool_counts"]["two_way_risk"],
+            filter_audit["selected_counts"]["main"],
+            filter_audit["selected_counts"]["risk"],
+        )
         return {
             "main": main_selected,
             "risk": risk_selected,
@@ -884,6 +914,7 @@ def screen_stocks(
             "high_risk": risk_selected,
             "ultra_high_risk": [],
             "filtered_out": [],
+            "filter_audit": filter_audit,
         }
 
     # 필터링 로그 출력
@@ -911,9 +942,31 @@ def screen_stocks(
             ),
         )
 
+    filter_audit = build_filter_audit(
+        mode="legacy",
+        scanned_count=total,
+        strict_main_pool=main_pool,
+        warning_pool=high_risk_pool,
+        blocked_pool=ultra_high_risk_pool,
+        two_way_main_pool=main_pool,
+        risk_pool=high_risk_pool + ultra_high_risk_pool,
+        main_selected=main_selected,
+        risk_selected=high_risk_selected + ultra_high_risk_pool[:max(0, int(ultra_high_risk_top_n))],
+        filtered_out=filtered_out,
+        thresholds={
+            "main_top_n": main_top_n,
+            "high_risk_top_n": high_risk_top_n,
+            "ultra_high_risk_top_n": ultra_high_risk_top_n,
+            "min_trading_value": min_trading_value,
+            "min_volume_ratio": MIN_VOLUME_RATIO,
+            "max_rsi_main": MAX_RSI_MAIN,
+        },
+    )
+
     return {
         "main":         main_selected,
         "high_risk":    high_risk_selected,
         "ultra_high_risk": ultra_high_risk_pool[:max(0, int(ultra_high_risk_top_n))],
         "filtered_out": filtered_out,
+        "filter_audit": filter_audit,
     }

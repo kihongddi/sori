@@ -26,6 +26,7 @@ from news.scheduler_state import load_daily_recommendations as _load_daily_recom
 from news.scheduler_state import load_monthly_report_state as _load_monthly_report_state
 from news.scheduler_state import record_job_run as _record_job_run
 from news.scheduler_state import save_monthly_report_state as _save_monthly_report_state
+from news.scheduler_state import save_today_filter_audit as _save_today_filter_audit
 from news.scheduler_state import save_today_recommendations as _save_today_recommendations
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message, send_message_ok, send_status_alert, _split_message
@@ -638,10 +639,16 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         main_stocks    = buckets.get("main", [])
         risk_stocks    = buckets.get("risk", [])
         filtered_out   = buckets.get("filtered_out", [])
+        filter_audit   = dict(buckets.get("filter_audit") or {})
 
         # 버킷 내부 중복 종목 제거 (동일 코드 중복 분석 방지)
         main_stocks = _dedupe_stocks_by_code(main_stocks)
         risk_stocks = _dedupe_stocks_by_code(risk_stocks)
+        filter_audit["post_dedupe_candidate_counts"] = {
+            "main": len(main_stocks),
+            "risk": len(risk_stocks),
+            "total": len(main_stocks) + len(risk_stocks),
+        }
 
         try:
             from stock.theme_diversify import concentration_stats
@@ -679,6 +686,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             logger.warning("뉴스 반영률 가드 실패 (계속 진행): %s", _nr_e)
 
         if not main_stocks and not risk_stocks:
+            from stock.filter_audit import attach_delivery_result, format_filter_audit_message
+
             filter_summary = ""
             if filtered_out:
                 filter_summary = "\n\n<b>필터링 사유:</b>\n" + "\n".join(
@@ -688,6 +697,30 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 f"⚠️ 오늘은 추천 후보가 없어요.\n"
                 f"(2-way 최적화 기준으로 메인/위험 후보를 찾지 못했습니다)"
                 f"{filter_summary}"
+            )
+            db_date_count = 0
+            try:
+                from stock.backtest import get_recommendations_by_date
+
+                db_date_count = await _run_sync(
+                    lambda: len(get_recommendations_by_date(datetime.now(tz=_KST).date()))
+                )
+            except Exception as _db_e:
+                logger.warning("추천 DB 저장 확인 실패: %s", _db_e)
+            filter_audit = attach_delivery_result(
+                filter_audit,
+                approved_main=0,
+                approved_risk=0,
+                ai_candidate_count=0,
+                held_count=0,
+                json_count=0,
+                db_record_ok_count=0,
+                db_date_count=db_date_count,
+            )
+            await _run_sync(_save_today_filter_audit, filter_audit, datetime.now(tz=_KST))
+            await _send_with_plain_fallback(
+                format_filter_audit_message(filter_audit),
+                label="filter audit",
             )
             return
 
@@ -958,11 +991,28 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
         # 20:00 재점검/12:00 피드백용으로 15시 추천 종목 저장
         to_save_items = approved_items
+        json_saved_count = 0
         if to_save_items:
             _save_today_recommendations(to_save_items)
+            try:
+                store = _load_daily_recommendations()
+                today_key = datetime.now(tz=_KST).strftime("%Y-%m-%d")
+                json_saved_count = len((store.get(today_key) or {}).get("items") or [])
+            except Exception as _json_e:
+                logger.warning("추천 JSON 저장 확인 실패: %s", _json_e)
+                json_saved_count = len(to_save_items)
 
         total_approved = approved_main + approved_risk
         ai_candidate_count = len(main_stocks) + len(risk_stocks)
+        db_date_count = total_approved
+        try:
+            from stock.backtest import get_recommendations_by_date
+
+            db_date_count = await _run_sync(
+                lambda: len(get_recommendations_by_date(datetime.now(tz=_KST).date()))
+            )
+        except Exception as _db_e:
+            logger.warning("추천 DB 저장 확인 실패: %s", _db_e)
         if total_approved == 0:
             if ai_candidate_count == 0:
                 no_main_msg = (
@@ -1033,6 +1083,27 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 "4. ⚠️ 위험 종목은 <b>시드 10% 이하</b>, 수익 구간 짧게 정리\n"
                 "5. 같은 테마에 몰리면 <b>테마당 1~2종목</b>만 실매수 권장"
             )
+
+        try:
+            from stock.filter_audit import attach_delivery_result, format_filter_audit_message
+
+            filter_audit = attach_delivery_result(
+                filter_audit,
+                approved_main=approved_main,
+                approved_risk=approved_risk,
+                ai_candidate_count=ai_candidate_count,
+                held_count=len(held_reports),
+                json_count=json_saved_count,
+                db_record_ok_count=total_approved,
+                db_date_count=db_date_count,
+            )
+            await _run_sync(_save_today_filter_audit, filter_audit, datetime.now(tz=_KST))
+            await _send_with_plain_fallback(
+                format_filter_audit_message(filter_audit),
+                label="filter audit",
+            )
+        except Exception as _audit_e:
+            logger.warning("필터 감사 리포트 저장/전송 실패: %s", _audit_e)
 
     except Exception as e:
         import traceback

@@ -12,6 +12,7 @@ logger = logging.getLogger("sori.scheduler.state")
 
 _KST = pytz.timezone("Asia/Seoul")
 _DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
+_FILTER_AUDIT_PATH = Path("data/filter_audit.json")
 _MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
 _JOB_STATE_PATH = Path("data/job_state.json")
 
@@ -45,6 +46,37 @@ def save_today_recommendations(items: list[dict], now: datetime | None = None) -
         "items": items,
     }
     save_daily_recommendations(store)
+
+
+def load_filter_audit() -> dict:
+    try:
+        if _FILTER_AUDIT_PATH.exists():
+            return json.loads(_FILTER_AUDIT_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("filter_audit 로드 실패: %s", e)
+    return {}
+
+
+def save_filter_audit(payload: dict) -> None:
+    try:
+        _FILTER_AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _FILTER_AUDIT_PATH.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning("filter_audit 저장 실패: %s", e)
+
+
+def save_today_filter_audit(audit: dict, now: datetime | None = None) -> None:
+    now = now or datetime.now(tz=_KST)
+    key = now.strftime("%Y-%m-%d")
+    store = load_filter_audit()
+    store[key] = {
+        "created_at": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "audit": audit or {},
+    }
+    save_filter_audit(store)
 
 
 def load_monthly_report_state() -> dict:

@@ -2,6 +2,48 @@
 
 ---
 
+## 2026-05-24
+
+### 실제 운영용 필터 감사 리포트 추가
+
+**변경 파일**
+- `stock/filter_audit.py` 신규 — 실제 스크리너 결과를 스캔 수, 메인/위험 후보 수, 탈락/주의 사유, 저장 일치 여부로 요약하는 감사 도구 추가.
+- `stock/screener.py` — 15:00 스크리닝 결과에 `filter_audit` payload를 붙여 실제 필터 작동 상태를 반환.
+- `news/scheduler.py` — 15:00 추천 완료 후 필터 감사 요약을 텔레그램으로 전송하고, JSON/DB 저장 수량을 대조.
+- `news/scheduler_state.py` — `data/filter_audit.json`에 날짜별 필터 감사 기록을 저장하는 함수 추가.
+- `tests/test_filter_audit.py` 신규 — 필터 사유 집계, 메시지 문구, 저장 일치 표시 테스트 추가.
+- `tests/test_screener_overnight_tier.py` — 2-way 스크리너가 필터 감사 데이터를 함께 반환하는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 중요하게 보는 것은 시뮬레이션이 아니라 실제 운영에서 메인 추천이 왜 안 나왔는지다.
+- 이전에는 추천 결과만 남아 실제로 몇 개를 봤고, 어떤 조건 때문에 메인에서 밀렸는지 매번 로그를 직접 뒤져야 했다.
+- 이제 15:00 작업마다 “스캔 → 후보 → 최종 전송 → 저장 확인” 흐름을 바로 볼 수 있게 만들어, 새 필터가 실제로 잘 적용되는지 다음 거래일부터 확인할 수 있다.
+
+**리스크/롤백 포인트**
+- 15:00 추천 후 텔레그램 메시지가 필터 감사 1건 더 늘어난다.
+- `data/filter_audit.json`은 운영 데이터라 커밋 대상이 아니며, 문제가 있으면 `news/scheduler.py`의 감사 전송/저장 블록만 제거하면 된다.
+- 감사 리포트는 점수나 추천 종목을 바꾸지 않고 관찰/검증용 데이터만 추가한다.
+
+**검증**
+```powershell
+py -m py_compile stock\filter_audit.py stock\screener.py news\scheduler.py news\scheduler_state.py
+# OK
+py -m pytest tests\test_filter_audit.py tests\test_screener_overnight_tier.py -q
+# 3 passed
+py -m pytest -q
+# 76 passed
+git diff --check -- stock/filter_audit.py stock/screener.py news/scheduler.py news/scheduler_state.py tests/test_filter_audit.py tests/test_screener_overnight_tier.py
+# OK
+```
+
+**Handoff**
+- **Done**: 실제 15:00 운영 기준 필터 감사 payload 생성, 텔레그램 요약 전송, 날짜별 감사 JSON 저장, 테스트 추가.
+- **Not done**: 필터 기준 자체의 추가 완화, 자동매매 연결, 과거 `data/filter_audit.json` 백필은 하지 않음.
+- **Next top 3**: 다음 거래일 15:00 실제 감사 메시지 확인 / 메인 0개일 때 사유가 납득 가능한지 검토 / JSON과 DB 저장 수량 불일치가 다시 나는지 점검.
+
+---
+
 ## 2026-05-22
 
 ### 메인/위험 2-way 최적화와 운영 반영

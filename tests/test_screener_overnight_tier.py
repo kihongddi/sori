@@ -51,6 +51,9 @@ def test_overnight_verdict_only_goes_risk(monkeypatch):
     assert buckets["risk"][0]["screen_score"] == 70.0
     assert "entry_guidance" in buckets["risk"][0]
     assert "discipline_notes" in buckets["risk"][0]
+    assert buckets["filter_audit"]["scanned_count"] == 1
+    assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
+    assert buckets["filter_audit"]["pool_counts"]["two_way_risk"] == 1
 
 
 def test_two_way_main_uses_optimized_policy(monkeypatch):
@@ -74,3 +77,4 @@ def test_two_way_main_uses_optimized_policy(monkeypatch):
     assert len(buckets["main"]) == 1
     assert buckets["main"][0]["bucket"] == "main"
     assert buckets["risk"] == []
+    assert buckets["filter_audit"]["selected_counts"]["main"] == 1
