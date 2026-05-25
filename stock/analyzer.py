@@ -231,6 +231,10 @@ def build_swing_prompt(
     is_sanghan = stock.get("is_sanghan", False)
     catchup_gap = stock.get("catchup_gap", 0)
     bucket = stock.get("bucket", "main")
+    main_selection_reason = str(stock.get("main_selection_reason") or "")
+    warning_text = " / ".join(
+        str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()
+    )
     sb = stock.get("score_breakdown", {}) or {}
 
     rsi_context = (
@@ -240,15 +244,24 @@ def build_swing_prompt(
         f"RSI={rsi} — 70 이상=단기 과열 주의, 50~70=상승 모멘텀 진행 중, 30 이하=반등 기대"
     )
 
-    bucket_context = (
-        f"⚠️ 분류: 상한가 고위험 종목 (+{stock.get('stock_diff',0):.1f}%). "
-        f"오늘 이미 최대치 상승. 내일 갭상승 연속 vs 차익실현 갭다운 모두 가능. "
-        f"시드 10% 이하 소액 접근만 권장."
-        if is_sanghan else
-        f"분류: 테마 2차 수혜주. 테마 등락 {stock.get('theme_diff',0):+.1f}% 대비 "
-        f"종목 등락 {stock.get('stock_diff',0):+.1f}%. "
-        f"catch-up 여지 {catchup_gap:+.1f}%p — 내일 테마 따라잡기 기대."
-    )
+    if is_sanghan:
+        bucket_context = (
+            f"⚠️ 분류: 상한가 고위험 종목 (+{stock.get('stock_diff',0):.1f}%). "
+            f"오늘 이미 최대치 상승. 내일 갭상승 연속 vs 차익실현 갭다운 모두 가능. "
+            f"시드 10% 이하 소액 접근만 권장."
+        )
+    elif bucket == "main" and main_selection_reason == "fallback_best":
+        bucket_context = (
+            f"분류: 오늘 중심 후보. 완전 안전 통과가 아니라 후보 중 우선 확인할 종목이며, "
+            f"수익 구간은 짧게 정리하는 관점이 필요함. "
+            f"주의 조건: {warning_text or '특이 경고 없음'}."
+        )
+    else:
+        bucket_context = (
+            f"분류: 테마 2차 수혜주. 테마 등락 {stock.get('theme_diff',0):+.1f}% 대비 "
+            f"종목 등락 {stock.get('stock_diff',0):+.1f}%. "
+            f"catch-up 여지 {catchup_gap:+.1f}%p — 내일 테마 따라잡기 기대."
+        )
 
     return f"""당신은 단기 스윙 트레이더 전문 애널리스트입니다.
 분석 관점: 추천 시각 현재가에 매수 → 내일 프리마켓(08:00) 또는 본장(09:00) 시작 후 급등 시 매도.

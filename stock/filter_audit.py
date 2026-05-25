@@ -193,6 +193,7 @@ def format_filter_audit_message(audit: dict | None) -> str:
     main_reason_counts = audit.get("main_reason_counts") or {}
     basic_main = int(main_reason_counts.get("basic") or 0)
     strong_main = int(main_reason_counts.get("strong_score") or 0)
+    fallback_main = int(main_reason_counts.get("fallback_best") or 0)
     selected_main = int(selected.get("main") or 0)
     selected_risk = int(selected.get("risk") or 0)
     approved_main = int(delivery.get("approved_main", selected_main) or 0)
@@ -205,8 +206,10 @@ def format_filter_audit_message(audit: dict | None) -> str:
         f"선별 {selected_main + selected_risk}개 → 최종 전송 메인 {approved_main} / 위험 {approved_risk}",
     ]
 
-    if pool_main and strong_main:
-        lines.append(f"메인 후보 구성: 기본 {basic_main}개 / 보완 {strong_main}개")
+    if pool_main and (strong_main or fallback_main):
+        lines.append(
+            f"메인 후보 구성: 기본 {basic_main}개 / 보완 {strong_main}개 / 당일 중심 {fallback_main}개"
+        )
 
     if pool_main == 0:
         lines.append("메인 0개: 메인 조건을 동시에 만족한 후보가 없었습니다.")

@@ -938,10 +938,15 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     )
                     return False
 
-                # 위험이면 경고 딱지 추가
+                # 위험 또는 보완 메인은 경고 딱지를 유지해 "안전한 종목"처럼 보이지 않게 한다.
                 warning_tag = ""
-                if is_risk and stock.get("risk_warnings"):
-                    warning_tag = "\n⚠️ <b>위험:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
+                caution_main = str(stock.get("main_selection_reason") or "") in {
+                    "strong_score",
+                    "fallback_best",
+                }
+                if stock.get("risk_warnings") and (is_risk or caution_main):
+                    warning_label = "위험" if is_risk else "주의"
+                    warning_tag = f"\n⚠️ <b>{warning_label}:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
 
                 compact = _compact_report(report_for_ai or report)
                 price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
@@ -963,8 +968,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         if main_stocks:
             await _run_sync(send_message,
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"📈 <b>메인 추천 — 안전 필터 통과</b>\n"
-                f"(수급 양호 + RSI 정상 + 급등 미해당)"
+                f"📈 <b>메인 추천 — 오늘 중심 후보</b>\n"
+                f"(완전 안전이 아니라 오늘 추천 후보 중 우선 확인할 종목)"
             )
             for i, stock in enumerate(main_stocks, 1):
                 ok = await _analyze_and_dispatch(stock, f"[메인 {i}/{len(main_stocks)}]")

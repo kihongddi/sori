@@ -4,6 +4,54 @@
 
 ## 2026-05-25
 
+### 메인 0개 방지용 오늘 중심 후보 승격 적용
+
+**변경 파일**
+- `stock/screener.py` — 메인이 0개일 때 위험 후보 중 치명 조건이 없는 최고점 종목을 `fallback_best` 메인으로 1개 승격하는 기준 추가.
+- `stock/filter_audit.py` — 필터 감사에서 기본/보완/당일 중심 메인 후보 구성을 표시하도록 확장.
+- `news/scheduler.py` — 메인 추천 제목을 `안전 필터 통과`에서 `오늘 중심 후보`로 변경하고, 보완 메인에도 주의 문구를 표시.
+- `stock/analyzer.py` — 보완 메인 후보는 완전 안전 통과가 아니라 수익 구간을 짧게 볼 후보라는 맥락을 AI 프롬프트에 전달.
+- `tests/test_screener_overnight_tier.py` — 메인 0개일 때 비치명 위험 후보를 중심 후보로 올리는 테스트와 기술 데이터 부족 후보는 승격하지 않는 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 운영 DB 기준으로 `2026-05-19`~`2026-05-22` 구간에 메인 추천이 계속 0개로 나와, 메인이 "오늘 중심 후보"가 아니라 "완벽한 안전 심사 통과 종목"처럼 작동하고 있었다.
+- 사용자가 실제 매매에 참고하는 것은 매일의 중심 후보이므로, 메인이 0개인 날에도 치명 조건이 없다면 가장 가까운 후보 1개는 메인으로 보여줄 필요가 있다.
+- 단, 메인으로 올리더라도 안전한 종목처럼 포장하지 않고 주의 조건과 짧은 수익 정리 관점을 함께 남기도록 했다.
+
+**적용 기준**
+- 기존 기본 메인 기준과 strong-score 기준은 유지한다.
+- 최종 메인이 0개일 때만 fallback 승격이 작동한다.
+- fallback 승격 조건은 `screen_score 48점 이상`, `당일등락 +20% 미만`, `overnight_score 45점 이상`이다.
+- 상한가, 악재 뉴스, 거래대금 부족, 기술 데이터 부족은 메인 0개여도 승격하지 않는다.
+- 승격된 종목은 `main_selection_reason=fallback_best`로 내부 기록하고, 기존 `risk_warnings`는 유지한다.
+
+**리스크/롤백 포인트**
+- 메인 0개 날에는 이전보다 메인 추천이 늘 수 있다. 이는 의도한 변화지만, 보완 메인의 실제 12:00 성과를 며칠 추적해야 한다.
+- 보완 메인이 손절 터치를 자주 만들면 `TWO_WAY_MAIN_FALLBACK_SCORE_THRESHOLD`를 올리거나 `TWO_WAY_MAIN_FALLBACK_MAX_DAILY_GAIN`을 낮추면 된다.
+- 즉시 롤백하려면 `stock/screener.py`의 fallback 승격 블록과 `_two_way_fallback_main_decision()`을 제거하면 된다.
+
+**검증**
+```powershell
+py -m py_compile stock\screener.py stock\filter_audit.py stock\analyzer.py news\scheduler.py
+# OK
+py -m pytest tests\test_screener_overnight_tier.py tests\test_filter_audit.py -q
+# 6 passed
+py -m pytest -q
+# 79 passed
+git diff --check -- stock/screener.py stock/filter_audit.py stock/analyzer.py news/scheduler.py tests/test_screener_overnight_tier.py
+# OK
+```
+
+**Handoff**
+- **Done**: 메인 0개일 때 오늘 중심 후보 1개 승격, 치명 조건 승격 금지, 텔레그램/AI 문구에서 안전 포장 제거, 테스트 추가와 전체 테스트 통과.
+- **Not done**: 새 기준의 실제 15:00 운영 결과와 다음날 12:00 성과는 아직 확인하지 않음, 자동매매 연결 없음, 과거 DB 재라벨링 없음.
+- **Next top 3**: 다음 15:00 필터 감사에서 `당일 중심` 메인 수 확인 / 다음 12:00 상세 피드백에서 fallback_best 성과 확인 / 보완 메인 손절률이 높으면 fallback 점수·등락 기준 즉시 조정.
+
+---
+
+## 2026-05-25
+
 ### 새 점수표 기반 메인 추천 보완 기준 적용
 
 **변경 파일**

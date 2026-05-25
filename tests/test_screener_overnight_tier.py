@@ -80,6 +80,60 @@ def test_overnight_verdict_strong_score_can_be_main(monkeypatch):
     assert buckets["filter_audit"]["main_reason_counts"]["strong_score"] == 1
 
 
+def test_no_main_promotes_best_nonfatal_risk_as_center_candidate(monkeypatch):
+    """메인이 0개면 치명 조건이 없는 최고점 위험 후보를 오늘 중심 후보로 올린다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr(
+        "stock.screener.score_stock",
+        lambda s, texts, adaptive=None: {"total": 54.0},
+    )
+
+    candidate = _minimal_candidate(stock_diff=18.0, overnight_verdict="위험", overnight_score=48.0)
+    buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
+
+    assert len(buckets["main"]) == 1
+    assert buckets["risk"] == []
+    assert buckets["main"][0]["bucket"] == "main"
+    assert buckets["main"][0]["main_selection_reason"] == "fallback_best"
+    assert buckets["main"][0]["risk_warnings"]
+    assert buckets["filter_audit"]["main_reason_counts"]["fallback_best"] == 1
+
+
+def test_no_main_does_not_promote_fatal_technical_data_gap(monkeypatch):
+    """기술 데이터 부족은 메인 0개여도 중심 후보로 올리지 않는다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr(
+        "stock.screener.score_stock",
+        lambda s, texts, adaptive=None: {"total": 60.0},
+    )
+
+    candidate = _minimal_candidate(
+        stock_diff=10.0,
+        overnight_verdict="데이터 부족",
+        overnight_score=80.0,
+    )
+    buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) == 1
+    assert buckets["risk"][0]["bucket"] == "risk"
+    assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
+
+
 def test_two_way_main_uses_optimized_policy(monkeypatch):
     """점수 39 이상, +12% 이하, MA5 위, 기술엔진 정상인 종목은 main."""
 
