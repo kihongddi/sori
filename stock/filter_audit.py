@@ -68,6 +68,14 @@ def _names(items: Iterable[dict], limit: int = 8) -> list[str]:
     return names
 
 
+def _main_reason_counts(items: Iterable[dict]) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for item in items or []:
+        reason = str(item.get("main_selection_reason") or "unknown")
+        counts[reason] += 1
+    return dict(counts)
+
+
 def build_filter_audit(
     *,
     mode: str,
@@ -101,6 +109,7 @@ def build_filter_audit(
             "two_way_main": len(two_way_main_pool or []),
             "two_way_risk": len(risk_pool or []),
         },
+        "main_reason_counts": _main_reason_counts(two_way_main_pool),
         "selected_counts": {
             "main": len(main_selected or []),
             "risk": len(risk_selected or []),
@@ -181,6 +190,9 @@ def format_filter_audit_message(audit: dict | None) -> str:
     scanned = int(audit.get("scanned_count") or 0)
     pool_main = int(pools.get("two_way_main") or 0)
     pool_risk = int(pools.get("two_way_risk") or 0)
+    main_reason_counts = audit.get("main_reason_counts") or {}
+    basic_main = int(main_reason_counts.get("basic") or 0)
+    strong_main = int(main_reason_counts.get("strong_score") or 0)
     selected_main = int(selected.get("main") or 0)
     selected_risk = int(selected.get("risk") or 0)
     approved_main = int(delivery.get("approved_main", selected_main) or 0)
@@ -192,6 +204,9 @@ def format_filter_audit_message(audit: dict | None) -> str:
         f"스캔 {scanned}개 → 후보 메인 {pool_main} / 위험 {pool_risk}",
         f"선별 {selected_main + selected_risk}개 → 최종 전송 메인 {approved_main} / 위험 {approved_risk}",
     ]
+
+    if pool_main and strong_main:
+        lines.append(f"메인 후보 구성: 기본 {basic_main}개 / 보완 {strong_main}개")
 
     if pool_main == 0:
         lines.append("메인 0개: 메인 조건을 동시에 만족한 후보가 없었습니다.")

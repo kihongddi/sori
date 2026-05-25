@@ -59,6 +59,10 @@ TWO_WAY_MAX_RECOMMENDATIONS = 3        # 2-way 최적화 결과: 하루 최대 3
 TWO_WAY_MIN_MAIN = 1                   # 가능하면 메인 1종목 이상 포함
 TWO_WAY_MAIN_SCORE_THRESHOLD = 39.0
 TWO_WAY_MAIN_MAX_DAILY_GAIN = 12.0
+TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD = 52.0
+TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN = 15.0
+TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE = 45.0
+TWO_WAY_MAIN_MIN_VOLUME_RATIO = 1.0
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
 
@@ -66,6 +70,79 @@ _FALLBACK_ISSUE_STOPWORDS = {
     "오늘", "관련", "기자", "시장", "증시", "주가", "종목", "뉴스", "속보", "단독",
     "공시", "발표", "확인", "전망", "실적", "상승", "하락", "투자", "분석",
 }
+
+
+def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool, str, list[str]]:
+    """
+    Decide whether a 2-way candidate can be shown as main.
+
+    기본 메인 조건은 기존 최적화 기준을 유지한다. 다만 실제 운영에서 메인이
+    과도하게 막히던 문제를 줄이기 위해, 새 점수표가 강한 후보는 기술엔진
+    '위험/보류' 라벨 하나만으로 메인에서 제외하지 않는다.
+    """
+    score_total = float(stock.get("screen_score") or 0.0)
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    above_ma5 = bool(stock.get("above_ma5", True))
+    overnight_verdict = str(stock.get("overnight_verdict") or "")
+    overnight_score = float(stock.get("overnight_score") or 0.0)
+
+    base_ok = (
+        score_total >= TWO_WAY_MAIN_SCORE_THRESHOLD
+        and stock_gain <= TWO_WAY_MAIN_MAX_DAILY_GAIN
+        and above_ma5
+        and overnight_verdict not in ("위험", "보류", "데이터 부족")
+    )
+    if base_ok:
+        return True, "basic", ["기본 메인 기준 통과"]
+
+    warnings = [str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()]
+    trading_value = int(stock.get("trading_value") or 0)
+    volume_ratio = float(stock.get("volume_ratio20") or 0.0)
+    inv_foreign = int(stock.get("inv_foreign") or 0)
+    inv_inst = int(stock.get("inv_inst") or 0)
+
+    blockers: list[str] = []
+    if bool(stock.get("is_sanghan")) or any("상한가 구간" in w for w in warnings):
+        blockers.append("상한가 구간")
+    if stock_gain >= 20.0:
+        blockers.append(f"당일 +{stock_gain:.1f}% 과열")
+    if not above_ma5:
+        blockers.append("5일선 이탈")
+    if trading_value < int(min_trading_value or 0):
+        blockers.append(f"거래대금 부족 ({trading_value // 100_000_000}억)")
+    if volume_ratio < TWO_WAY_MAIN_MIN_VOLUME_RATIO:
+        blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
+    if inv_foreign < 0 and inv_inst < 0:
+        blockers.append("외인+기관 동시매도")
+    if any("악재 뉴스" in w for w in warnings):
+        blockers.append("악재 뉴스")
+    if overnight_verdict == "데이터 부족":
+        blockers.append("기술 데이터 부족")
+
+    strong_ok = (
+        not blockers
+        and score_total >= TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD
+        and stock_gain <= TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN
+        and overnight_score >= TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE
+    )
+    if strong_ok:
+        return True, "strong_score", [
+            f"새 점수표 강함 ({score_total:.1f}점)",
+            f"당일등락 허용 범위 ({stock_gain:+.1f}%)",
+            f"기술엔진 점수 {overnight_score:.0f}점",
+        ]
+
+    notes: list[str] = []
+    if score_total < TWO_WAY_MAIN_SCORE_THRESHOLD:
+        notes.append(f"메인 기준 점수 미달 ({score_total:.1f}점)")
+    elif score_total < TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD:
+        notes.append(f"보완 메인 점수 미달 ({score_total:.1f}점)")
+    if stock_gain > TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN:
+        notes.append(f"당일 +{stock_gain:.1f}% 급등")
+    if overnight_verdict in ("위험", "보류") and overnight_score < TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE:
+        notes.append(f"기술엔진 점수 부족 ({overnight_score:.0f}점)")
+    notes.extend(blockers)
+    return False, "risk", list(dict.fromkeys(notes))
 
 
 def _is_kiwoom_configured() -> bool:
@@ -634,6 +711,8 @@ def screen_stocks(
       2. 당일등락 +12% 이하
       3. MA5 위
       4. 오버나이트 기술엔진이 위험/보류/데이터 부족이 아님
+      5. 보완 메인: 점수 52점 이상, 당일 +15% 이하, 유동성/거래량/수급 치명 조건 없음,
+         기술엔진 45점 이상이면 위험/보류 라벨 하나만으로 메인에서 제외하지 않음
 
     나머지는 모두 위험으로 합친다. legacy 모드는 optimizer 재현용으로만 쓴다.
 
@@ -819,21 +898,18 @@ def screen_stocks(
             score_total = float(s.get("screen_score") or 0.0)
             stock_gain = float(s.get("stock_diff") or 0.0)
             overnight_verdict = str(s.get("overnight_verdict") or "")
-            main_ok = (
-                score_total >= TWO_WAY_MAIN_SCORE_THRESHOLD
-                and stock_gain <= TWO_WAY_MAIN_MAX_DAILY_GAIN
-                and bool(s.get("above_ma5", True))
-                and overnight_verdict not in ("위험", "보류", "데이터 부족")
+            main_ok, main_reason, main_notes = _two_way_main_decision(
+                s,
+                min_trading_value=min_trading_value,
             )
             if main_ok:
                 s["bucket"] = "main"
                 s["two_way_bucket"] = "main"
+                s["main_selection_reason"] = main_reason
+                s["main_selection_notes"] = main_notes
                 two_way_main_pool.append(s)
             else:
-                if score_total < TWO_WAY_MAIN_SCORE_THRESHOLD:
-                    risk_notes.append(f"메인 기준 점수 미달 ({score_total:.1f}점)")
-                if stock_gain > TWO_WAY_MAIN_MAX_DAILY_GAIN:
-                    risk_notes.append(f"당일 +{stock_gain:.1f}% 급등")
+                risk_notes.extend(main_notes)
                 if not bool(s.get("above_ma5", True)):
                     risk_notes.append(f"종가 < MA5({s.get('ma5',0):,.0f})")
                 if overnight_verdict in ("위험", "보류", "데이터 부족"):
@@ -894,6 +970,10 @@ def screen_stocks(
                 "min_main": TWO_WAY_MIN_MAIN,
                 "main_score_threshold": TWO_WAY_MAIN_SCORE_THRESHOLD,
                 "main_max_daily_gain": TWO_WAY_MAIN_MAX_DAILY_GAIN,
+                "main_strong_score_threshold": TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD,
+                "main_strong_max_daily_gain": TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN,
+                "main_min_overnight_score": TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE,
+                "main_min_volume_ratio": TWO_WAY_MAIN_MIN_VOLUME_RATIO,
                 "min_trading_value": min_trading_value,
                 "min_volume_ratio": MIN_VOLUME_RATIO,
                 "max_rsi_main": MAX_RSI_MAIN,

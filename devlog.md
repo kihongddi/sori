@@ -2,6 +2,51 @@
 
 ---
 
+## 2026-05-25
+
+### 새 점수표 기반 메인 추천 보완 기준 적용
+
+**변경 파일**
+- `stock/screener.py` — 기존 2-way 메인 기준은 유지하면서, 새 점수표가 강한 후보를 메인으로 올릴 수 있는 보완 기준 추가.
+- `stock/filter_audit.py` — 필터 감사 리포트에 메인 후보가 기본 기준인지 보완 기준인지 집계하는 항목 추가.
+- `tests/test_screener_overnight_tier.py` — 기술엔진 위험 라벨이어도 점수와 안전 조건이 강하면 메인으로 갈 수 있고, 점수가 약하면 위험으로 남는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 최근 필터 패치 이후 실제 운영에서 메인추천이 거의 나오지 않아, 단순히 "왜 안 나오는지"를 보여주는 단계에서 실제로 메인이 나올 수 있게 기준을 보완해야 했다.
+- 기존 기준은 `점수 39점 이상 + 당일등락 12% 이하 + MA5 위 + 기술엔진 위험/보류 아님`을 모두 요구해서, 새 점수표로는 강하지만 기술엔진 라벨 하나 때문에 메인에서 밀리는 종목이 생길 수 있었다.
+- 이번 변경은 점수표 자체나 추천 정렬을 다시 바꾸는 것이 아니라, 새 점수표가 충분히 강한 후보에 한해 메인 진입 문을 하나 더 열어주는 작업이다.
+
+**적용 기준**
+- 기본 메인 기준은 그대로 유지한다.
+- 보완 메인 기준은 `screen_score 52점 이상`, `당일등락 +15% 이하`, `overnight_score 45점 이상`일 때만 작동한다.
+- 상한가 구간, 당일 +20% 이상 과열, 5일선 이탈, 거래대금 부족, 거래량 부족, 외국인+기관 동시매도, 악재 뉴스, 기술 데이터 부족은 보완 기준에서도 메인으로 올리지 않는다.
+- 필터 감사 메시지에는 메인 후보가 `기본` 몇 개, `보완` 몇 개인지 표시한다.
+
+**리스크/롤백 포인트**
+- 메인추천 수는 늘 수 있지만, 2026년 1~5월 최적화 결과에 맞춘 보완 기준이라 이후 장세에서는 과하게 느슨할 수 있다.
+- 보완 기준이 너무 느슨하면 `TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD`, `TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN`, `TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE`를 조정하면 된다.
+- 즉시 롤백하려면 `stock/screener.py`의 `_two_way_main_decision()`에서 `strong_score` 경로를 제거하면 기존 기본 메인 기준으로 돌아간다.
+
+**검증**
+```powershell
+py -m py_compile stock\screener.py stock\filter_audit.py
+# OK
+py -m pytest tests\test_screener_overnight_tier.py tests\test_filter_audit.py -q
+# 4 passed
+py -m pytest -q
+# 77 passed
+git diff --check -- stock/screener.py stock/filter_audit.py tests/test_screener_overnight_tier.py tests/test_filter_audit.py
+# OK
+```
+
+**Handoff**
+- **Done**: 새 점수표가 강한 후보를 보완 메인으로 올리는 기준 추가, 치명 위험 조건 차단 유지, 필터 감사에서 기본/보완 메인 구성 표시, 관련 테스트와 전체 테스트 통과.
+- **Not done**: 실제 15:00 운영 메시지에서 메인이 얼마나 회복되는지 아직 장중 데이터로 확인하지 않음, 자동매매 연결 없음, 새 기준으로 장기간 재최적화 재실행은 하지 않음.
+- **Next top 3**: 다음 거래일 15:00 필터 감사에서 기본/보완 메인 수 확인 / 12:00 상세 피드백에서 보완 메인의 실제 성과 추적 / 메인이 과하게 늘면 보완 기준 점수 또는 당일등락 상한 재조정.
+
+---
+
 ## 2026-05-24
 
 ### 실제 운영용 필터 감사 리포트 추가
