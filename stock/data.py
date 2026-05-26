@@ -392,6 +392,7 @@ def _get_naver_investor_trading_raw(code: str, days: int = 5) -> tuple[dict, str
         "foreign": sum(_parse_naver_trend_int(row.get("foreignerPureBuyQuant")) for row in recent),
         "inst": sum(_parse_naver_trend_int(row.get("organPureBuyQuant")) for row in recent),
         "indiv": sum(_parse_naver_trend_int(row.get("individualPureBuyQuant")) for row in recent),
+        "source": "naver",
     }
     latest = str(
         trends[0].get("bizdate")
@@ -414,6 +415,16 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     cached = _investor_cache.get(ck)
     if cached and now - cached[0] < _TTL_SHORT:
         return dict(cached[1])
+
+    # 15:00 추천처럼 장중 최신 수급이 중요할 때는 ka10063(장중투자자별매매)을 최우선으로 본다.
+    if _KIWOOM and days <= 1:
+        try:
+            result = kw.get_intraday_investor_trading(code)
+            if result.get("foreign") or result.get("inst"):
+                _investor_cache[ck] = (now, dict(result))
+                return result
+        except Exception as e:
+            logger.warning("키움 장중 투자자동향 실패 (%s): %s — fallback", code, e)
 
     # 당일 수급은 키움 장마감후 TR보다 네이버가 먼저 반영되는 경우가 있어 최신 일자면 우선 사용한다.
     naver_out: dict = {}
@@ -459,7 +470,13 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
     if raw:
         def fmt(v: int) -> str:
             return ("+" if v >= 0 else "") + f"{v:,}"
-        return {"외국인": fmt(raw["foreign"]), "기관": fmt(raw["inst"]), "개인": fmt(raw["indiv"]), "_unit": "주"}
+        return {
+            "외국인": fmt(raw["foreign"]),
+            "기관": fmt(raw["inst"]),
+            "개인": fmt(raw["indiv"]),
+            "_unit": "주",
+            "_source": raw.get("source", ""),
+        }
 
     # pykrx fallback
     if not _PYKRX:

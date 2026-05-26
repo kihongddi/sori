@@ -4,6 +4,48 @@
 
 ## 2026-05-26
 
+### 15시 추천 수급을 ka10063 장중 데이터 우선으로 전환
+
+**변경 파일**
+- `stock/kiwoom_api.py` — `get_intraday_investor_trading_map()`, `get_intraday_investor_trading()` 추가. `ka10063`으로 외국인(6)·기관계(7)를 각각 조회해 종목별 장중 수급으로 합산.
+- `stock/data.py` — 당일 1일 수급 조회는 `ka10063`을 최우선으로 사용하고, 실패 시 네이버 당일 데이터와 `ka10066`으로 fallback.
+- `stock/screener.py` — 15:00 추천 스크리너의 투자자 수급 사전 로드를 `ka10066`에서 `ka10063` 우선으로 변경. `ka10063` 실패 시에만 `ka10066` 사용.
+- `stock/analyzer.py` — AI 프롬프트에 수급 출처(`ka10063` 등)를 함께 전달.
+- `tests/test_kiwoom_intraday_investor.py` — `ka10063` 외국인/기관 응답 병합, `_AL` suffix 제거, 순매수 보정 테스트 추가.
+- `tests/test_screener_overnight_tier.py` — 스크리너가 `ka10063` 장중 수급 캐시를 우선 사용하는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자는 15시에 추천을 받아야 하므로 18시 이후 장마감후 값이나 네이버 일별 확정값이 아니라, 15시에 가장 가까운 장중 수급을 써야 한다.
+- 키움 공식 가이드 메뉴 기준 `ka10063`은 `장중투자자별매매요청`, `ka10066`은 `장마감후투자자별매매요청`으로 구분된다. 따라서 15시 추천에는 `ka10063`이 1순위가 맞다.
+- 실제 `ka10063` 응답에서 `순매수수량`이 0인데 `매수수량/매도수량`이 살아있는 종목이 있어, 순매수 필드가 0이고 매수/매도 값이 있으면 `매수-매도`로 보정하도록 했다.
+
+**리스크/롤백 포인트**
+- `ka10063`은 장중 수급에 맞는 소스지만, 장마감 후/휴장일/키움 장애 시 비어 있을 수 있다. 이 경우 기존처럼 네이버 또는 `ka10066`으로 fallback 한다.
+- `순매수수량=0` 보정은 `매수수량/매도수량`이 유효하다는 전제다. 만약 키움 필드 의미가 장중 특정 화면과 다르게 해석되는 사례가 발견되면 보정 조건을 제거하면 된다.
+- 즉시 롤백하려면 `stock/screener.py`의 `get_intraday_investor_trading_map()` 우선 호출을 제거하고 `ka10066` 사전 로드만 남기면 된다.
+
+**검증**
+```powershell
+py -m pytest tests/test_kiwoom_intraday_investor.py tests/test_screener_overnight_tier.py tests/test_investor_signal_units.py -q
+# 9 passed
+py -m py_compile stock/kiwoom_api.py stock/data.py stock/screener.py stock/analyzer.py tests/test_kiwoom_intraday_investor.py tests/test_screener_overnight_tier.py
+# OK
+py -m pytest -q
+# 86 passed
+git diff --check -- stock/kiwoom_api.py stock/data.py stock/screener.py stock/analyzer.py tests/test_kiwoom_intraday_investor.py tests/test_screener_overnight_tier.py
+# OK
+```
+
+**Handoff**
+- **Done**: 15:00 추천 수급을 `ka10063` 장중 데이터 우선으로 전환, 순매수 0/매수수량 존재 케이스 보정, 스크리너/AI 수급 출처 반영, 테스트 추가와 전체 테스트 통과.
+- **Not done**: 실제 다음 15:00 운영 시점의 수급값과 HTS 화면값 대조는 아직 못 함, `ka10063` 장중 값의 장기 성과 통계는 아직 미수집.
+- **Next top 3**: 다음 15:00 리포트에서 수급 출처가 `ka10063`인지 확인 / 사용자가 보는 HTS 외국인·기관 값과 숫자 방향 대조 / `ka10063` 보정값이 과대평가되면 보정 조건 조정.
+
+---
+
+## 2026-05-26
+
 ### AI 판정 오독과 당일 수급 표시 오류 수정
 
 **변경 파일**

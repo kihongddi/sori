@@ -224,6 +224,7 @@ def build_swing_prompt(
     vol        = ind.get("volume", {})
     comp       = ind.get("composite", {})
     inv_sig    = ind.get("investor_signal", {})
+    investor_source = str(investor.get("_source") or "unknown") if investor else "unknown"
 
     news_text = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
     overnight_card = format_overnight_card(
@@ -328,6 +329,7 @@ def build_swing_prompt(
 - 신호: {vol.get('label','N/A')}
 
 [투자자 수급 — 오늘 외국인/기관 방향]
+- 출처: {investor_source}
 - {inv_sig.get('details','데이터 없음')}
 - 수급 판정: {inv_sig.get('label','N/A')} (스코어 {inv_sig.get('score','N/A')}점)
 

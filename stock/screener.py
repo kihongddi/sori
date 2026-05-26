@@ -605,6 +605,7 @@ def enrich_stock(
         enriched["inv_foreign"] = inv_raw.get("foreign", 0)
         enriched["inv_inst"]    = inv_raw.get("inst", 0)
         enriched["inv_indiv"]   = inv_raw.get("indiv", 0)
+        enriched["investor_flow_source"] = inv_raw.get("source", "")
     except Exception as e:
         try:
             import traceback
@@ -615,6 +616,7 @@ def enrich_stock(
         enriched["inv_foreign"] = 0
         enriched["inv_inst"]    = 0
         enriched["inv_indiv"]   = 0
+        enriched["investor_flow_source"] = "error"
 
     # ── 프로그램매매 수급 (ka90004) ──
     try:
@@ -798,34 +800,53 @@ def screen_stocks(
     if as_of is not None:
         news_cutoff = datetime.combine(as_of, dt_time(23, 59, 59), tzinfo=_KSTZ)
 
-    # ── ka10066 투자자별 전 종목 1회 사전 로드 ──────────────────────────
-    # 종목마다 연속조회(수백 건) 반복 시 429 Rate Limit → OHLCV 실패 연쇄 방지
+    # ── 투자자별 전 종목 1회 사전 로드 ──────────────────────────
+    # 15:00 추천은 장중 최신성이 중요하므로 ka10063을 우선 사용한다.
+    # 실패 시 기존 ka10066(장마감후)으로만 fallback 한다.
     investor_cache: dict = {}
     if as_of is None:
         try:
             from stock import kiwoom_api as kw
             if kw.is_configured():
-                _items = kw._call_all(
-                    "ka10066", "/api/dostk/mrkcond",
-                    {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
-                    list_key="opaf_invsr_trde",
-                )
-                for _item in _items:
-                    _c = _item.get("stk_cd", "").strip().split("_")[0]
-                    if _c:
-                        investor_cache[_c] = {
-                            "foreign": kw._parse_int(_item.get("frgnr_invsr")),
-                            "inst":    kw._parse_int(_item.get("orgn")),
-                            "indiv":   kw._parse_int(_item.get("ind_invsr")),
-                        }
-                logger.info("ka10066 사전 로드 완료: %d종목", len(investor_cache))
+                investor_cache = kw.get_intraday_investor_trading_map()
+                if investor_cache:
+                    # ka10063에 안 잡힌 후보는 0으로 고정해 ka10066 전일/마감후 값이 섞이지 않게 한다.
+                    for _row in candidates:
+                        _c = str(_row.get("stock_code") or _row.get("code") or "").strip().split("_")[0]
+                        if _c and _c not in investor_cache:
+                            investor_cache[_c] = {
+                                "foreign": 0,
+                                "inst": 0,
+                                "indiv": 0,
+                                "source": "ka10063",
+                            }
+                    logger.info("ka10063 장중 투자자별 사전 로드 완료: %d종목", len(investor_cache))
         except Exception as _e:
-            logger.warning("ka10066 사전 로드 실패: %s — 종목별 API 조회로 fallback", _e)
+            logger.warning("ka10063 장중 투자자별 사전 로드 실패: %s — ka10066 fallback", _e)
             try:
-                from telegram_bot.sender import send_error_alert
-                send_error_alert("ka10066 투자자별 사전 로드 실패 (종목별 fallback 전환)", _e)
+                from stock import kiwoom_api as kw
+                if kw.is_configured():
+                    _items = kw._call_all(
+                        "ka10066", "/api/dostk/mrkcond",
+                        {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
+                        list_key="opaf_invsr_trde",
+                    )
+                    for _item in _items:
+                        _c = _item.get("stk_cd", "").strip().split("_")[0]
+                        if _c:
+                            investor_cache[_c] = {
+                                "foreign": kw._parse_int(_item.get("frgnr_invsr")),
+                                "inst":    kw._parse_int(_item.get("orgn")),
+                                "indiv":   kw._parse_int(_item.get("ind_invsr")),
+                                "source":  "ka10066",
+                            }
+                    logger.info("ka10066 투자자별 fallback 사전 로드 완료: %d종목", len(investor_cache))
             except Exception:
-                pass
+                try:
+                    from telegram_bot.sender import send_error_alert
+                    send_error_alert("ka10063/ka10066 투자자별 사전 로드 실패 (종목별 fallback 전환)", _e)
+                except Exception:
+                    pass
 
     for i, stock in enumerate(candidates, 1):
         name = stock.get("name", stock.get("stock_code"))

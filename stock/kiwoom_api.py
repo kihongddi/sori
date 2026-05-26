@@ -38,6 +38,7 @@ _last_call_ts: float = 0.0
 _REST_CALL_LOCK = threading.RLock()
 _TOKEN_LOCK = threading.RLock()
 _CIRCUIT_LOCK = threading.RLock()
+_intraday_investor_cache: tuple[float, dict] | None = None
 
 # Circuit Breaker — 연쇄 실패 방지
 _CIRCUIT_FAILURE_THRESHOLD = 3
@@ -695,10 +696,90 @@ def get_orderbook(code: str) -> dict:
 
 
 # ─────────────────────────────────────────
-# 투자자별 매매동향 (ka10066)
+# 투자자별 매매동향 (ka10063 장중, ka10066 장마감후)
 # ─────────────────────────────────────────
 # 주의: 시장 전체 조회 API (종목별 X)
 # 응답에서 종목코드로 필터링
+
+def get_intraday_investor_trading_map(
+    market: str = "000",
+    stex_tp: str = "3",
+    *,
+    cache_ttl_sec: float = 45.0,
+) -> dict:
+    """
+    ka10063 장중투자자별매매요청으로 외국인/기관계 순매수 수량을 한 번에 조회한다.
+
+    15:00 오버나이트 추천처럼 장마감 전후 최신 수급이 필요한 흐름에서 사용한다.
+    반환: code6 -> {foreign, inst, indiv, source, ...}
+    """
+    global _intraday_investor_cache
+    now = _time.time()
+    if _intraday_investor_cache and now - _intraday_investor_cache[0] < cache_ttl_sec:
+        return {k: dict(v) for k, v in _intraday_investor_cache[1].items()}
+
+    def fetch(invsr: str) -> list[dict]:
+        return _call_all(
+            "ka10063",
+            "/api/dostk/mrkcond",
+            {
+                "mrkt_tp": market,
+                "amt_qty_tp": "2",       # 수량 기준
+                "invsr": invsr,          # 6=외국인, 7=기관계
+                "frgn_all": "0",
+                "smtm_netprps_tp": "0",
+                "stex_tp": stex_tp,
+            },
+            list_key="opmr_invsr_trde",
+        )
+
+    out: dict[str, dict] = {}
+    for investor_key, invsr in (("foreign", "6"), ("inst", "7")):
+        for item in fetch(invsr):
+            code = str(item.get("stk_cd", "")).strip().split("_")[0]
+            if not code:
+                continue
+            reported_net = _parse_int(item.get("netprps_qty"))
+            buy_qty = _parse_int(item.get("buy_qty"))
+            sell_qty = _parse_int(item.get("sell_qty"))
+            net_qty = reported_net
+            if net_qty == 0 and (buy_qty or sell_qty):
+                net_qty = buy_qty - sell_qty
+            row = out.setdefault(
+                code,
+                {
+                    "foreign": 0,
+                    "inst": 0,
+                    "indiv": 0,
+                    "source": "ka10063",
+                    "name": str(item.get("stk_nm", "")).strip(),
+                },
+            )
+            row[investor_key] = net_qty
+            row[f"{investor_key}_reported_net"] = reported_net
+            row[f"{investor_key}_buy"] = buy_qty
+            row[f"{investor_key}_sell"] = sell_qty
+            row[f"{investor_key}_prev_net"] = _parse_int(item.get("prev_pot_netprps_qty"))
+            row[f"{investor_key}_net_change"] = _parse_int(item.get("netprps_irds"))
+            if not row.get("name"):
+                row["name"] = str(item.get("stk_nm", "")).strip()
+
+    _intraday_investor_cache = (now, {k: dict(v) for k, v in out.items()})
+    return out
+
+
+def get_intraday_investor_trading(code: str, market: str = "000", stex_tp: str = "3") -> dict:
+    """ka10063 장중투자자별매매요청에서 특정 종목의 외국인/기관 순매수를 추출한다."""
+    code6 = str(code or "").strip().split("_")[0]
+    if not code6:
+        return {"foreign": 0, "inst": 0, "indiv": 0, "source": "ka10063"}
+    return dict(
+        get_intraday_investor_trading_map(market=market, stex_tp=stex_tp).get(
+            code6,
+            {"foreign": 0, "inst": 0, "indiv": 0, "source": "ka10063"},
+        )
+    )
+
 
 def get_investor_trading(code: str, market: str = "000",
                          stex_tp: str = "3") -> dict:
@@ -730,6 +811,7 @@ def get_investor_trading(code: str, market: str = "000",
                     "inst": _parse_int(item.get("orgn")),
                     "indiv": _parse_int(item.get("ind_invsr")),
                     "name": item.get("stk_nm", "").strip(),
+                    "source": "ka10066",
                 }
         if body.get("cont-yn") == "Y":
             next_key = body.get("next-key", "")
@@ -739,7 +821,7 @@ def get_investor_trading(code: str, market: str = "000",
         else:
             break
 
-    return {"foreign": 0, "inst": 0, "indiv": 0}
+    return {"foreign": 0, "inst": 0, "indiv": 0, "source": "ka10066"}
 
 
 def get_investor_trading_top(market: str = "000", limit: int = 20) -> list[dict]:

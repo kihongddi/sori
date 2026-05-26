@@ -156,3 +156,51 @@ def test_two_way_main_uses_optimized_policy(monkeypatch):
     assert buckets["main"][0]["bucket"] == "main"
     assert buckets["risk"] == []
     assert buckets["filter_audit"]["selected_counts"]["main"] == 1
+
+
+def test_screen_stocks_prefers_ka10063_intraday_investor_cache(monkeypatch):
+    """15:00 추천용 스크리너는 장마감후 ka10066보다 장중 ka10063 수급을 먼저 쓴다."""
+
+    captured = {}
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        captured["cache"] = investor_cache
+        out = _attach_entry_guidance(dict(stock), None)
+        inv = investor_cache[out["stock_code"]]
+        out["inv_foreign"] = inv["foreign"]
+        out["inv_inst"] = inv["inst"]
+        out["inv_indiv"] = inv["indiv"]
+        out["investor_flow_source"] = inv["source"]
+        return out
+
+    monkeypatch.setattr("stock.kiwoom_api.is_configured", lambda: True)
+    monkeypatch.setattr(
+        "stock.kiwoom_api.get_intraday_investor_trading_map",
+        lambda: {
+            "005930": {
+                "foreign": 123,
+                "inst": 456,
+                "indiv": 0,
+                "source": "ka10063",
+            }
+        },
+    )
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr(
+        "stock.screener.score_stock",
+        lambda s, texts, adaptive=None: {"total": 41.0},
+    )
+
+    buckets = screen_stocks(
+        [_minimal_candidate(overnight_verdict="양호", overnight_score=70.0, stock_diff=8.0)],
+        main_top_n=5,
+        high_risk_top_n=3,
+    )
+
+    assert captured["cache"]["005930"]["source"] == "ka10063"
+    assert buckets["main"][0]["inv_foreign"] == 123
+    assert buckets["main"][0]["inv_inst"] == 456
+    assert buckets["main"][0]["investor_flow_source"] == "ka10063"
