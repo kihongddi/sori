@@ -70,7 +70,7 @@ def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
     for row in items or []:
-        code = str(row.get("stock_code") or row.get("code") or "").strip()
+        code = _display_stock_code(row.get("stock_code") or row.get("code") or "")
         if not code:
             out.append(row)
             continue
@@ -79,6 +79,14 @@ def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
         seen.add(code)
         out.append(row)
     return out
+
+
+def _display_stock_code(code: object) -> str:
+    """텔레그램/요약 표시용 종목코드는 KRX 6자리로 정리한다."""
+    c = str(code or "").strip()
+    if "_" in c:
+        c = c.split("_", 1)[0]
+    return c
 
 
 @lru_cache(maxsize=4096)
@@ -116,6 +124,38 @@ def _swing_ai_body_for_verdict(full_report: str) -> str:
         if "오버나이트 진입 판단" in line:
             return "\n".join(lines[i:]).strip()
     return text
+
+
+def _parse_swing_entry_verdict(report: str) -> str:
+    """
+    AI 리포트 첫 판정 줄만 읽어 buy/hold/risk/unknown 으로 변환한다.
+    본문에 '위험'이라는 단어가 있어도 첫 줄이 '매수 적합'이면 승인 후보로 둔다.
+    """
+    body = _swing_ai_body_for_verdict(report)
+    if not body:
+        return "unknown"
+
+    for raw_line in body.splitlines():
+        line = re.sub(r"<[^>]*>", "", raw_line).strip()
+        if not line:
+            continue
+        if "오버나이트 진입 판단" not in line:
+            continue
+        _, _, verdict_text = line.partition(":")
+        verdict_text = verdict_text.strip()
+        if verdict_text.startswith("매수 적합"):
+            return "buy"
+        if verdict_text.startswith("보류") or "매수 부적합" in verdict_text or "진입 부적합" in verdict_text:
+            return "hold"
+        if verdict_text.startswith("위험"):
+            return "risk"
+        return "unknown"
+    return "unknown"
+
+
+def _is_swing_ai_rejected(report: str) -> bool:
+    """AI 첫 줄 결론이 보류/위험일 때만 최종 추천에서 제외한다."""
+    return _parse_swing_entry_verdict(report) in {"hold", "risk"}
 
 
 def _extract_reject_reason(report: str) -> str:
@@ -895,10 +935,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     await dispatch(f"{label_prefix}\n{report}")
                     return False
 
-                # AI 판정 결과에서 "보류" 또는 "위험" 키워드 체크 (📈 카드 제외 본문 앞 300자)
+                # AI 판정 결과는 첫 줄의 "오버나이트 진입 판단" 결론만 신뢰한다.
+                # 본문 리스크 설명의 "위험" 단어만으로 매수 적합 종목을 탈락시키지 않는다.
                 report_for_ai = _swing_ai_body_for_verdict(report)
-                first_300 = (report_for_ai or report)[:300]
-                is_rejected = any(kw in first_300 for kw in ["보류", "위험", "매수 부적합", "진입 부적합"])
+                is_rejected = _is_swing_ai_rejected(report_for_ai or report)
 
                 if is_rejected:
                     # 보류 이유를 정확하고 구체적으로 추출해서 전송
@@ -907,7 +947,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     held_reports.append(
                         {
                             "name": tagged_stock_name,
-                            "code": stock.get("stock_code", ""),
+                            "code": _display_stock_code(stock.get("stock_code", "")),
                             "bucket": "위험" if is_risk else "메인",
                             "reason": compact_reason,
                         }

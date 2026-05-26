@@ -41,7 +41,12 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
     change_pct = realtime.get("change_pct")
     if change_pct is None:
         change_pct = price.get("change_pct", "N/A")
-    inv_lines  = "\n".join(f"  - {k}: {v}원" for k, v in investor.items()) if investor else "  - 데이터 없음"
+    investor_unit = str(investor.get("_unit") or "주") if investor else "주"
+    inv_lines = "\n".join(
+        f"  - {k}: {v}{investor_unit}"
+        for k, v in investor.items()
+        if not str(k).startswith("_")
+    ) if investor else "  - 데이터 없음"
     news_text  = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
 
     cross_str  = f"{cross.get('type','없음')} ({cross.get('days_ago','-')}일 전)" if cross.get('type') else "없음"
@@ -426,7 +431,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         df, fund, investor = await asyncio.gather(
             loop.run_in_executor(None, lambda: get_ohlcv(code, days=90)),
             loop.run_in_executor(None, lambda: get_fundamental(code)),
-            loop.run_in_executor(None, lambda: get_investor_trading(code, days=5)),
+            loop.run_in_executor(None, lambda: get_investor_trading(code, days=1)),
         )
 
         if df.empty:

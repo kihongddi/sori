@@ -372,6 +372,36 @@ def get_fundamental(code: str) -> dict:
 # 투자자별 매매동향 (외국인/기관/개인)
 # ─────────────────────────────────────────
 
+def _parse_naver_trend_int(value: object) -> int:
+    val = str(value or "0").replace(",", "").replace("+", "").strip()
+    try:
+        return int(val)
+    except ValueError:
+        return 0
+
+
+def _get_naver_investor_trading_raw(code: str, days: int = 5) -> tuple[dict, str]:
+    """네이버 dealTrendInfos 기준 최근 N거래일 순매수 수량과 최신 일자를 반환."""
+    data = _get_naver_integration(code)
+    trends = data.get("dealTrendInfos", [])
+    if not trends:
+        return {}, ""
+
+    recent = trends[:days]
+    out = {
+        "foreign": sum(_parse_naver_trend_int(row.get("foreignerPureBuyQuant")) for row in recent),
+        "inst": sum(_parse_naver_trend_int(row.get("organPureBuyQuant")) for row in recent),
+        "indiv": sum(_parse_naver_trend_int(row.get("individualPureBuyQuant")) for row in recent),
+    }
+    latest = str(
+        trends[0].get("bizdate")
+        or trends[0].get("localTradedAt")
+        or trends[0].get("date")
+        or ""
+    ).replace("-", "")[:8]
+    return out, latest
+
+
 def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     """최근 N일 외국인/기관/개인 순매수 수량 (정수 반환).
     반환: {"foreign": int, "inst": int, "indiv": int} 또는 빈 dict
@@ -385,7 +415,19 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     if cached and now - cached[0] < _TTL_SHORT:
         return dict(cached[1])
 
-    # 키움 API 우선
+    # 당일 수급은 키움 장마감후 TR보다 네이버가 먼저 반영되는 경우가 있어 최신 일자면 우선 사용한다.
+    naver_out: dict = {}
+    naver_latest = ""
+    try:
+        naver_out, naver_latest = _get_naver_investor_trading_raw(code, days)
+        today_ymd = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
+        if naver_out and naver_latest == today_ymd:
+            _investor_cache[ck] = (now, dict(naver_out))
+            return naver_out
+    except Exception as e:
+        logger.warning("네이버 투자자 동향 raw 실패 (%s): %s", code, e)
+
+    # 키움 API 우선. 단, ka10066은 장마감후 데이터라 장중/마감 직후에는 전 거래일 값일 수 있다.
     if _KIWOOM:
         try:
             result = kw.get_investor_trading(code)
@@ -397,30 +439,11 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
 
     # 네이버 fallback
     try:
-        data = _get_naver_integration(code)
-        trends = data.get("dealTrendInfos", [])
-        if trends:
-            recent = trends[:days]
-
-            def sum_quant(key: str) -> int:
-                total = 0
-                for row in recent:
-                    val = str(row.get(key, "0")).replace(",", "").replace("+", "")
-                    try:
-                        total += int(val)
-                    except ValueError:
-                        pass
-                return total
-
-            out = {
-                "foreign": sum_quant("foreignerPureBuyQuant"),
-                "inst": sum_quant("organPureBuyQuant"),
-                "indiv": sum_quant("individualPureBuyQuant"),
-            }
-            _investor_cache[ck] = (now, dict(out))
-            return out
+        if naver_out:
+            _investor_cache[ck] = (now, dict(naver_out))
+            return naver_out
     except Exception as e:
-        logger.warning("네이버 투자자 동향 raw 실패 (%s): %s", code, e)
+        logger.warning("네이버 투자자 동향 raw fallback 실패 (%s): %s", code, e)
         try:
             import traceback
             from telegram_bot.sender import send_error_alert
@@ -436,7 +459,7 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
     if raw:
         def fmt(v: int) -> str:
             return ("+" if v >= 0 else "") + f"{v:,}"
-        return {"외국인": fmt(raw["foreign"]), "기관": fmt(raw["inst"]), "개인": fmt(raw["indiv"])}
+        return {"외국인": fmt(raw["foreign"]), "기관": fmt(raw["inst"]), "개인": fmt(raw["indiv"]), "_unit": "주"}
 
     # pykrx fallback
     if not _PYKRX:
@@ -457,6 +480,8 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
                 val = int(df[col].sum())
                 label = "+" + f"{val:,}" if val >= 0 else f"{val:,}"
                 result[col.replace("합계", "")] = label
+        if result:
+            result["_unit"] = "원"
         return result
     except Exception as e:
         logger.warning("투자자 매매동향 실패 (%s): %s", code, e)

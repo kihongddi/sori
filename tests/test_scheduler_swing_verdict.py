@@ -1,6 +1,12 @@
-"""오버나이트 스윙 리포트: 카드 헤더 제거 후 보류 근거 추출."""
+"""오버나이트 스윙 리포트: 카드 헤더 제거 후 판정/보류 근거 추출."""
 
-from news.scheduler import _extract_reject_reason, _swing_ai_body_for_verdict
+from news.scheduler import (
+    _display_stock_code,
+    _extract_reject_reason,
+    _is_swing_ai_rejected,
+    _parse_swing_entry_verdict,
+    _swing_ai_body_for_verdict,
+)
 
 
 def test_swing_ai_body_strips_card_header():
@@ -42,6 +48,31 @@ def test_extract_reject_reason_after_strip():
 def test_swing_ai_body_fallback_when_no_marker():
     text = "짧은 응답만 있음"
     assert _swing_ai_body_for_verdict(text) == text
+
+
+def test_swing_ai_verdict_uses_first_judgement_line_only():
+    report = (
+        "📈 카드 헤더\n\n"
+        "오버나이트 진입 판단: 매수 적합 – 체결강도는 좋지만 과열 위험은 관리 필요\n"
+        "1. **리스크 요인**\n"
+        "위험 단어가 본문에 있어도 첫 줄 결론은 매수 적합입니다."
+    )
+    assert _parse_swing_entry_verdict(report) == "buy"
+    assert _is_swing_ai_rejected(report) is False
+
+
+def test_swing_ai_verdict_rejects_hold_or_risk_first_line():
+    hold = "오버나이트 진입 판단: 보류\n근거: 거래량 부족"
+    risk = "오버나이트 진입 판단: 위험\n근거: 변동성 과다"
+    assert _parse_swing_entry_verdict(hold) == "hold"
+    assert _parse_swing_entry_verdict(risk) == "risk"
+    assert _is_swing_ai_rejected(hold) is True
+    assert _is_swing_ai_rejected(risk) is True
+
+
+def test_display_stock_code_strips_internal_suffix():
+    assert _display_stock_code("009470_AL") == "009470"
+    assert _display_stock_code("007810") == "007810"
 
 
 def test_plain_text_from_html_escapes_dynamic_text():

@@ -301,7 +301,7 @@ def calc_macd(df: pd.DataFrame, fast: int = 12, slow: int = 26, signal: int = 9)
 
 def calc_investor_signal(investor: dict) -> dict:
     """
-    외국인/기관/개인 순매수 금액 → 수급 신호 스코어.
+    외국인/기관/개인 순매수 → 수급 신호 스코어.
     investor: get_investor_trading() 반환값
     """
     if not investor:
@@ -309,6 +309,7 @@ def calc_investor_signal(investor: dict) -> dict:
 
     score = 0
     details = []
+    unit = str(investor.get("_unit") or "주")
 
     def parse_amount(val_str: str) -> int:
         """'+1,234,567' → 1234567"""
@@ -321,21 +322,32 @@ def calc_investor_signal(investor: dict) -> dict:
     inst    = parse_amount(investor.get("기관",   "0"))
     indiv   = parse_amount(investor.get("개인",   "0"))
 
+    is_amount = unit == "원"
+    foreign_strong = 5_000_000_000 if is_amount else 50_000
+    inst_strong = 3_000_000_000 if is_amount else 30_000
+    display_divisor = 100_000_000 if is_amount else 1
+    display_unit = "억 원" if is_amount else "주"
+
+    def fmt_flow(v: int) -> str:
+        if is_amount:
+            return f"{v // display_divisor:+,}{display_unit}"
+        return f"{v:+,}{display_unit}"
+
     # 외국인 순매수
     if foreign > 0:
-        score += 2 if foreign > 5_000_000_000 else 1   # 50억 이상이면 강력
-        details.append(f"외국인 순매수 {foreign//100_000_000:,}억")
+        score += 2 if foreign >= foreign_strong else 1
+        details.append(f"외국인 순매수 {fmt_flow(foreign)}")
     elif foreign < 0:
         score -= 1
-        details.append(f"외국인 순매도")
+        details.append(f"외국인 순매도 {fmt_flow(foreign)}")
 
     # 기관 순매수
     if inst > 0:
-        score += 2 if inst > 3_000_000_000 else 1       # 30억 이상이면 강력
-        details.append(f"기관 순매수 {inst//100_000_000:,}억")
+        score += 2 if inst >= inst_strong else 1
+        details.append(f"기관 순매수 {fmt_flow(inst)}")
     elif inst < 0:
         score -= 1
-        details.append(f"기관 순매도")
+        details.append(f"기관 순매도 {fmt_flow(inst)}")
 
     # 외국인+기관 동반 매수 보너스
     if foreign > 0 and inst > 0:

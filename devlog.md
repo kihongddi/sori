@@ -2,6 +2,50 @@
 
 ---
 
+## 2026-05-26
+
+### AI 판정 오독과 당일 수급 표시 오류 수정
+
+**변경 파일**
+- `news/scheduler.py` — AI 리포트 보류 판정을 본문 키워드 검색이 아니라 첫 줄의 `오버나이트 진입 판단` 결론만 파싱하도록 변경, 보류 요약 코드의 `_AL` 내부 suffix 제거.
+- `stock/data.py` — 네이버 투자자 동향이 당일 날짜를 제공하면 키움 장마감후 TR보다 먼저 사용하도록 보강, 투자자 수급 포맷에 단위 정보를 추가.
+- `stock/indicators.py` — 외국인/기관 순매수 수량을 `0억`처럼 금액으로 잘못 표시하지 않고 `주` 단위로 표시하도록 수정.
+- `stock/analyzer.py` — 오버나이트 분석의 수급 판단을 최근 5일 합산이 아니라 당일 기준으로 조회하도록 변경, 일반 분석 프롬프트의 수급 단위 표시도 정리.
+- `tests/test_scheduler_swing_verdict.py` — `매수 적합` 본문에 `위험` 단어가 있어도 보류 처리하지 않는 테스트와 코드 suffix 제거 테스트 추가.
+- `tests/test_investor_signal_units.py` — 수급 수량이 `0억`으로 표시되지 않는 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 15:00 리포트에서 코리아써키트가 첫 줄은 `매수 적합`인데 본문에 `위험`이라는 단어가 있다는 이유로 `AI 판정 보류` 처리되는 모순이 발생했다.
+- 키움 공식 가이드상 `ka10063`은 장중투자자별매매요청, `ka10066`은 장마감후투자자별매매요청인데, 기존 코드는 15:00 판단에도 장마감후 성격의 값을 먼저 믿어 당일 수급이 늦게 반영될 수 있었다.
+- 키움/네이버에서 가져오는 외국인/기관 값은 대부분 수량(주)인데, 지표 계산은 금액(원)처럼 `1억` 단위로 나누고 있어 `71,258주` 같은 값이 AI에게 `0억`처럼 전달될 수 있었다.
+
+**리스크/롤백 포인트**
+- 당일 수급이 네이버에 먼저 반영된 경우 네이버 값을 우선 사용하므로, 키움 장마감후 데이터와 숫자가 다를 수 있다. 다만 15:00 추천에서는 최신 날짜 수급을 보는 것이 우선이다.
+- 오버나이트 AI 보류 기준은 이제 첫 줄 결론에 더 의존한다. AI가 첫 줄 형식을 어기면 `unknown`으로 남아 통과될 수 있으므로, 추후 `unknown` 전용 안전 처리도 검토 가능하다.
+- 즉시 롤백하려면 `news/scheduler.py`의 `_parse_swing_entry_verdict()` 사용부를 이전 키워드 검사로 되돌리고, `stock/data.py`의 네이버 당일 우선 블록을 제거하면 된다.
+
+**검증**
+```powershell
+py -m pytest tests/test_scheduler_swing_verdict.py tests/test_investor_signal_units.py -q
+# 9 passed
+py -m py_compile news/scheduler.py stock/data.py stock/indicators.py stock/analyzer.py tests/test_scheduler_swing_verdict.py tests/test_investor_signal_units.py
+# OK
+py -m pytest -q
+# 83 passed
+git diff --check -- news/scheduler.py stock/data.py stock/indicators.py stock/analyzer.py tests/test_scheduler_swing_verdict.py tests/test_investor_signal_units.py
+# OK
+git diff --check
+# 실패: 작업 전부터 수정 상태였던 data/backtest_compare_2025-01-01_2026-05-20.json/.md의 trailing whitespace 때문. 이번 변경 파일은 위 명령으로 별도 OK 확인.
+```
+
+**Handoff**
+- **Done**: AI 판정 오독 수정, 보류 요약 코드 표시 정리, 당일 수급 우선 조회 보강, 수급 단위 표시 수정, 관련 테스트 추가와 전체 테스트 통과.
+- **Not done**: 15:00 실운영에서 AI가 첫 줄 형식을 어기는 경우의 별도 차단 정책은 아직 미적용, 키움/네이버 수급 차이의 장기 품질 통계는 아직 미수집.
+- **Next top 3**: 다음 15:00 리포트에서 `매수 적합` 후보가 본문 리스크 단어 때문에 보류되지 않는지 확인 / 당일 수급 숫자가 사용자가 보는 HTS 값과 방향이 맞는지 확인 / `unknown` 판정이 나오면 안전하게 보류할지 운영 기준 결정.
+
+---
+
 ## 2026-05-25
 
 ### 메인 0개 방지용 오늘 중심 후보 승격 적용
