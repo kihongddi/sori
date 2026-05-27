@@ -64,9 +64,12 @@ def parse_intraday_window_rows(
     high_candle = max(candles, key=lambda x: x[2])
     low_candle = min(candles, key=lambda x: x[3])
     close_candle = candles[-1]
+    sell_window_candles = [x for x in candles if 900 <= x[0] <= 910] or candles
+    sell_high_candle = max(sell_window_candles, key=lambda x: x[2])
     high_hh, high_mm = divmod(high_candle[0], 100)
     low_hh, low_mm = divmod(low_candle[0], 100)
     close_hh, close_mm = divmod(close_candle[0], 100)
+    sell_high_hh, sell_high_mm = divmod(sell_high_candle[0], 100)
     return {
         "source_note": source_note,
         "base_dt": base_dt,
@@ -75,6 +78,9 @@ def parse_intraday_window_rows(
         "window_high": high_candle[2],
         "window_low": low_candle[3],
         "window_close": close_candle[4],
+        "sell_window_high": sell_high_candle[2],
+        "sell_high_hh": sell_high_hh,
+        "sell_high_mm": sell_high_mm,
         "window_volume": sum(x[5] for x in candles),
         "high_hh": high_hh,
         "high_mm": high_mm,
@@ -240,31 +246,11 @@ def evaluate_t1_strict_intraday(
     hit_t2 = 1 if t1_max >= 5.0 else 0
     hit_stop = 1 if t1_min <= -5.0 else 0
 
-    if hit_t2:
-        mark_price = t1_high
-        mark_hh, mark_mm = int(window["high_hh"]), int(window["high_mm"])
-        t1_return = t1_max
-        outcome = "승"
-    elif hit_stop:
-        mark_price = round(entry * 0.95, 4)
-        mark_hh, mark_mm = int(window["low_hh"]), int(window["low_mm"])
-        t1_return = -5.0
-        outcome = "청산"
-    elif hit_t1:
-        mark_price = t1_high
-        mark_hh, mark_mm = int(window["high_hh"]), int(window["high_mm"])
-        t1_return = t1_max
-        outcome = "승"
-    elif t1_min < 0:
-        mark_price = t1_low
-        mark_hh, mark_mm = int(window["low_hh"]), int(window["low_mm"])
-        t1_return = t1_min
-        outcome = "패"
-    else:
-        mark_price = t1_high
-        mark_hh, mark_mm = int(window["high_hh"]), int(window["high_mm"])
-        t1_return = t1_max
-        outcome = "승" if t1_return > 0 else "패"
+    mark_price = float(window.get("sell_window_high") or t1_high)
+    mark_hh = int(window.get("sell_high_hh") or window["high_hh"])
+    mark_mm = int(window.get("sell_high_mm") or window["high_mm"])
+    t1_return = round((mark_price - entry) / entry * 100.0, 4)
+    outcome = "승" if t1_return > 0 else "패"
 
     return {
         "day_open": t1_open,
@@ -283,7 +269,7 @@ def evaluate_t1_strict_intraday(
         "mh": mark_hh,
         "mmc": mark_mm,
         "outcome": outcome,
-        "mnote": f"T+1 09:00~10:00 strict intraday ({window.get('source_note')})",
+        "mnote": f"T+1 09:00~09:10 sell-window high; 09:00~10:00 risk window ({window.get('source_note')})",
         "source": window.get("source"),
         "source_note": window.get("source_note"),
         "window": window,

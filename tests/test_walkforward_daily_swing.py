@@ -33,7 +33,7 @@ def test_eval_t1_prices_for_rec_ohlcv_as_of_finds_historical_bar(monkeypatch):
     rec = SimpleNamespace(stock_code="005930", stock_name="TEST", entry_price=100.0)
     out = bt._eval_t1_prices_for_rec(rec, eval_d, "2026-01-02", ohlcv_as_of=eval_d)
     assert out is not None
-    assert out["outcome"] in ("승", "패", "청산")
+    assert out["outcome"] in ("승", "패")
     m = out.get("mnote") or ""
     assert "T+1" in m
     assert ("일봉" in m) or ("09:00" in m) or ("분봉" in m)

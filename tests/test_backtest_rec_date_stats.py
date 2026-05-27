@@ -47,7 +47,7 @@ def test_get_outcome_stats_by_rec_date_range_counts(monkeypatch):
         [
             _make_rec(rec_date="2026-01-15", t1_return_pct=2.0, t1_hit_stop=0),  # 승
             _make_rec(rec_date="2026-02-01", t1_return_pct=-1.0, t1_hit_stop=0),  # 패
-            _make_rec(rec_date="2026-02-01", stock_code="000002", bucket="high_risk", t1_return_pct=-5.0, t1_hit_stop=1),  # 청산
+            _make_rec(rec_date="2026-02-01", stock_code="000002", bucket="high_risk", t1_return_pct=-5.0, t1_hit_stop=1),  # -5% 터치지만 패로 집계
             _make_rec(rec_date="2026-02-01", stock_code="000003", bucket="ultra_high_risk", t1_return_pct=3.0, t1_hit_stop=0),  # 과거 버킷은 risk로 합산
             _make_rec(rec_date="2026-06-01", t1_return_pct=9.0, t1_hit_stop=0),  # 범위 밖
             _make_rec(rec_date="2025-12-31", t1_return_pct=1.0, t1_hit_stop=0),  # 범위 밖
@@ -59,10 +59,32 @@ def test_get_outcome_stats_by_rec_date_range_counts(monkeypatch):
     out = bt.get_outcome_stats_by_rec_date_range("2026-01-01", "2026-05-01")
     assert out["total"] == 4
     assert out["wins"] == 2
-    assert out["losses"] == 1
-    assert out["liquidations"] == 1
+    assert out["losses"] == 2
+    assert out["liquidations"] == 0
+    assert out["stop_touches"] == 1
     assert "main" in out["by_bucket"]
     assert out["by_bucket"]["risk"]["total"] == 2
+    assert out["by_bucket"]["risk"]["stop_touches"] == 1
+
+
+def test_result_outcome_does_not_liquidate_on_stop_touch():
+    assert bt._result_outcome(6.31, 1) == "승"
+    assert bt._result_outcome(-1.0, 1) == "패"
+
+
+def test_parse_intraday_rows_adds_early_sell_window_high():
+    out = bt._parse_intraday_window_rows(
+        [
+            {"time": "20260527090000", "open": 100, "high": 103, "low": 99, "close": 102},
+            {"time": "20260527090900", "open": 102, "high": 105, "low": 101, "close": 104},
+            {"time": "20260527093000", "open": 104, "high": 112, "low": 95, "close": 97},
+        ],
+        base_dt="20260527",
+    )
+    assert out["window_high"] == 112
+    assert out["window_low"] == 95
+    assert out["sell_window_high"] == 105
+    assert (out["sell_high_hh"], out["sell_high_mm"]) == (9, 9)
 
 
 def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatch):

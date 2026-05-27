@@ -1519,7 +1519,7 @@ async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> b
         if not b:
             continue
         bucket_lines.append(
-            f"- {label_map.get(key,key)}: {int(b.get('wins',0))}승/{int(b.get('losses',0))}패/{int(b.get('liquidations',0))}청산"
+            f"- {label_map.get(key,key)}: {int(b.get('wins',0))}승/{int(b.get('losses',0))}패 / -5%터치 {int(b.get('stop_touches',0))}건"
         )
     bucket_block = ("\n" + "\n".join(bucket_lines)) if bucket_lines else ""
     await _run_sync(
@@ -1530,7 +1530,7 @@ async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> b
             f"- 평균 수익률: {float(stats.get('avg_return', 0.0)):+.2f}%\n"
             f"- 승: {int(stats.get('wins', 0))}건 ({float(stats.get('win_rate', 0.0)):.1f}%)\n"
             f"- 패: {int(stats.get('losses', 0))}건 ({float(stats.get('loss_rate', 0.0)):.1f}%)\n"
-            f"- 청산: {int(stats.get('liquidations', 0))}건 ({float(stats.get('liquidation_rate', 0.0)):.1f}%)"
+            f"- -5% 터치: {int(stats.get('stop_touches', 0))}건 ({float(stats.get('stop_touch_rate', 0.0)):.1f}%)"
             + bucket_block
         ),
     )

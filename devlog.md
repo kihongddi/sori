@@ -4,6 +4,51 @@
 
 ## 2026-05-27
 
+### 장초반 매도 기준 승패 판정으로 청산 카테고리 제거
+
+**변경 파일**
+- `stock/backtest.py` — T+1 판정을 `09:00~09:10 최고가` 기준 승/패로 변경하고, `-5% 터치`는 리스크 참고 지표로만 남김.
+- `stock/strict_intraday.py` — 최적화/엄격 분봉 평가도 같은 `09:00~09:10` 매도 기준을 사용하도록 맞춤.
+- `stock/walkforward_daily_swing.py` — 워크포워드 요약에서 청산 문구를 제거하고 `-5%터치` 참고 지표로 변경.
+- `news/scheduler.py` — 월간 확률 분석의 청산 표시를 제거하고 `-5% 터치` 표시로 변경.
+- `tests/test_backtest_rec_date_stats.py`, `tests/test_walkforward_daily_swing.py` — 새 승패 기준과 `-5% 터치` 별도 집계 테스트 보강.
+- `devlog.md`
+
+**운영 처리**
+- `reprice_evaluated_recommendations(rec_date_eq="2026-05-26")`로 2026-05-26 추천분 3건을 새 기준으로 재계산했다.
+- 새 기준 결과는 삼화전기 +3.96% 승, 코리아써키트 +6.31% 승, 삼화콘덴서 +23.23% 승이다.
+- 삼화전기와 코리아써키트는 09~10 구간에서 -5%를 터치했지만, 09:00~09:10 매도 기준 수익 구간이 있었으므로 승으로 유지하고 `-5% 터치` 리스크만 표시한다.
+- 텔레그램에 `[수정 기준 재전송] 2026-05-26 추천분` 리포트를 재전송했다.
+
+**변경 이유 (왜)**
+- 사용자는 장 시작 후 보통 몇 분 안에 매도하므로, 09~10 전체 저점이 -5%를 찍었다는 이유만으로 `청산` 처리하면 실제 매매 성과와 복기 결과가 어긋난다.
+- `청산`을 승패와 같은 카테고리로 두면 수익 매도한 종목도 손절처럼 보여 집계가 혼란스러워진다.
+- 앞으로는 “수익 구간에서 팔 수 있었는지”를 승패 기준으로 보고, “안 팔고 버텼으면 위험했는지”는 별도 리스크로 보는 구조가 더 맞다.
+
+**리스크/롤백 포인트**
+- `09:00~09:10 최고가`는 실제 체결가가 아니라 매도 가능 구간의 기준가다. 실제 체결내역 연동 전까지는 복기용 근사치로 해석해야 한다.
+- 1분봉이 없고 60분봉/일봉 fallback을 쓰는 경우에는 장초반 매도 품질이 덜 정확할 수 있다.
+- 즉시 롤백하려면 `_result_outcome()`의 `hit_stop` 우선 판정과 `_eval_t1_prices_for_rec()`의 기존 09~10 극값 판정 분기를 되돌리면 된다.
+
+**검증**
+```powershell
+py -m py_compile stock/backtest.py stock/strict_intraday.py stock/walkforward_daily_swing.py news/scheduler.py tests/test_backtest_rec_date_stats.py tests/test_walkforward_daily_swing.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py tests/test_strict_intraday_optimizer.py tests/test_walkforward_daily_swing.py -q
+# 21 passed
+py -m pytest -q
+# 88 passed
+git diff --check -- stock/backtest.py stock/strict_intraday.py stock/walkforward_daily_swing.py news/scheduler.py tests/test_backtest_rec_date_stats.py tests/test_walkforward_daily_swing.py
+# OK
+rg -n "청산|🧯|window_low_liquidation" stock news tests
+# no matches
+```
+
+**Handoff**
+- **Done**: `청산` 카테고리 제거, 09:00~09:10 최고가 기준 승패 판정 반영, 2026-05-26 추천분 재평가, 텔레그램 재전송 완료.
+- **Not done**: 실제 체결내역 기반 매도 품질 계산은 아직 미연동. `data/backtest_compare_2025-01-01_2026-05-20.*`의 기존 변경/공백 문제는 이번 작업 범위에서 건드리지 않음.
+- **Next top 3**: 내일 12시 정오 피드백이 새 기준으로 자동 전송되는지 확인 / 실제 체결내역 연동 시 “내 실제 매도가 09:00~09:10 최고가 대비 얼마나 차이났는지” 계산 추가 / 1분봉 미수집 시 평가 보류 또는 네이버 분봉 보강 정책 정리.
+
 ### 2026-05-26 노출 후보 복구와 빈 피드백 진단 개선
 
 **변경 파일**

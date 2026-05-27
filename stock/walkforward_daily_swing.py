@@ -375,8 +375,8 @@ def simulate_trading_day(
             "ohlcv_eval_tail": ohlcv_tail_as_dicts(code, eval_d, tail=10),
             "t1_eval": json_sanitize(dict(ev)),
             "t1_rule_note": (
-                "T+1 09:00~10:00 분봉 우선, 실패 시 일봉 fallback; "
-                "진입가=추천일 entry; +5% 한 번 터치 시 승, -5% 저가 시 청산 등 stock.backtest._eval_t1_prices_for_rec"
+                "T+1 09:00~09:10 매도 기준, 09:00~10:00 리스크 참고; "
+                "진입가=추천일 entry; -5% 저가는 승패가 아닌 위험 표시로만 사용"
             ),
             "day_meta": day_meta,
         }
@@ -453,11 +453,11 @@ def run_daily_swing_walkforward(
             )
             all_rows.extend(day_rows)
 
-        judged = [r for r in all_rows if r.get("outcome") in ("승", "패", "청산")]
+        judged = [r for r in all_rows if r.get("outcome") in ("승", "패") or r.get("return_pct") is not None]
         total_j = len(judged)
-        wins = sum(1 for r in judged if r["outcome"] == "승")
-        liq = sum(1 for r in judged if r["outcome"] == "청산")
-        losses = total_j - wins - liq
+        wins = sum(1 for r in judged if r.get("outcome") == "승")
+        losses = total_j - wins
+        stop_touches = sum(1 for r in judged if r.get("hit_stop"))
         skips = len(all_rows) - total_j
 
         ohlcv_mode = "kiwoom_preferred" if prefer_kiwoom_ohlcv else "pykrx_preferred"
@@ -482,7 +482,8 @@ def run_daily_swing_walkforward(
             "judged_total": total_j,
             "wins": wins,
             "losses": losses,
-            "liquidations": liq,
+            "liquidations": 0,
+            "stop_touches": stop_touches,
             "skips": skips,
             "win_rate_pct": round(wins / total_j * 100, 1) if total_j else 0.0,
             "per_day": per_day,
@@ -644,7 +645,7 @@ def run_backtest_comparison(
         if metrics:
             row["close_trade"] = metrics
 
-    judged = [r for r in rows if r.get("outcome") in ("승", "패", "청산")]
+    judged = [r for r in rows if r.get("outcome") in ("승", "패") or r.get("return_pct") is not None]
     existing_returns = [float(r.get("return_pct") or 0) for r in judged]
     close_rows = [r for r in rows if isinstance(r.get("close_trade"), dict)]
     close_returns = [float(r["close_trade"].get("next_open_return_pct") or 0) for r in close_rows]
@@ -697,7 +698,8 @@ def run_backtest_comparison(
             **existing_stats,
             "wins": int(wf.get("wins") or 0),
             "losses": int(wf.get("losses") or 0),
-            "liquidations": int(wf.get("liquidations") or 0),
+            "liquidations": 0,
+            "stop_touches": int(wf.get("stop_touches") or 0),
             "best_condition": _condition_extremes(judged, ("return_pct",)).get("best"),
             "worst_condition": _condition_extremes(judged, ("return_pct",)).get("worst"),
         },
@@ -798,7 +800,7 @@ def render_walkforward_markdown(payload: dict) -> str:
     lines.append(
         f"- 요약: 거래일 {payload.get('trading_days')}일 / "
         f"픽 {payload.get('picks_total')}건 / 채점 {payload.get('judged_total')}건 / "
-        f"승 {payload.get('wins')} 패 {payload.get('losses')} 청산 {payload.get('liquidations')} / "
+        f"승 {payload.get('wins')} 패 {payload.get('losses')} -5%터치 {payload.get('stop_touches')} / "
         f"스킵 {payload.get('skips')} / 승률(채점분모) {payload.get('win_rate_pct')}%"
     )
     rep = payload.get("report") or {}
@@ -894,7 +896,7 @@ def _t1_chapter_stats(rows: list[dict]) -> tuple[int, int]:
     intr = 0
     daily = 0
     for r in rows:
-        if r.get("outcome") not in ("승", "패", "청산"):
+        if r.get("outcome") not in ("승", "패") and r.get("return_pct") is None:
             continue
         t1 = (r.get("detail") or {}).get("t1_eval") or {}
         m = str(t1.get("mnote") or "")
@@ -908,7 +910,7 @@ def _t1_chapter_stats(rows: list[dict]) -> tuple[int, int]:
 
 
 def render_walkforward_brief_report(payload: dict) -> str:
-    """사람이 읽는 한 장 요약(승·패·청산 + 규칙·근거 + 거래일 한 줄). 상세 JSON/긴 MD는 시뮬용."""
+    """사람이 읽는 한 장 요약(승·패 + 규칙·근거 + 거래일 한 줄). 상세 JSON/긴 MD는 시뮬용."""
     since = payload.get("since")
     until = payload.get("until")
     mode = payload.get("mode")
@@ -921,16 +923,15 @@ def render_walkforward_brief_report(payload: dict) -> str:
     lines.append("")
     lines.append(f"- 기간: **{since}** ~ **{until}** · 모드 `{mode}` · 거래일 {payload.get('trading_days', '-')}일")
     lines.append(
-        f"- **결과**: 승 **{payload.get('wins')}** / 패 **{payload.get('losses')}** / 청산 **{payload.get('liquidations')}** "
+        f"- **결과**: 승 **{payload.get('wins')}** / 패 **{payload.get('losses')}** / -5%터치 **{payload.get('stop_touches')}** "
         f"(채점 {total_j}건 · 스킵 {payload.get('skips')}건 · 승률 {payload.get('win_rate_pct')}% )"
     )
     lines.append("")
     lines.append("## 시뮬이 따른 규칙·근거")
     lines.append("")
     lines.append(
-        "1. **종가매매 T+1 채점**: 추천일에 확정한 **진입가(entry)** 를 고정하고, **다음 거래일(T+1) 09:00~10:00** 구간의 "
-        "**분봉(키움 1분 → 없으면 60분)** 이 있으면 그 구간의 **고가·저가·종가**로 +5% 승·-5% 청산 등을 판정합니다. "
-        "분봉이 없을 때만 **그날 일봉**으로 대체합니다."
+        "1. **종가매매 T+1 채점**: 추천일에 확정한 **진입가(entry)** 를 고정하고, **다음 거래일(T+1) 09:00~09:10** 구간의 "
+        "**최고가**를 매도 기준으로 승패를 판정합니다. 09:00~10:00 저점의 -5% 터치는 위험 표시로만 남깁니다."
     )
     lines.append(
         "2. **추천 후보**: merged면 `daily_recommendations.json` 에 해당 날짜 키가 있으면 그 **items** 를 그대로 쓰고, "
