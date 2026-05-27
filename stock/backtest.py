@@ -517,6 +517,29 @@ def diagnose_noon_feedback_empty(days_back: int) -> str:
     if n_all == 0:
         jline = ""
         explain_dates = ""
+        audit_line = ""
+        audit_path = Path(__file__).parent.parent / "data" / "filter_audit.json"
+        if audit_path.exists():
+            try:
+                audit_store = json.loads(audit_path.read_text(encoding="utf-8"))
+                audit = ((audit_store.get(target) or {}).get("audit") or {})
+                delivery = audit.get("delivery") or {}
+                approved_total = int(delivery.get("approved_total") or 0)
+                held_count = int(delivery.get("held_count") or 0)
+                ai_count = int(delivery.get("ai_candidate_count") or 0)
+                if ai_count and approved_total == 0 and held_count:
+                    samples = audit.get("samples") or {}
+                    names = (samples.get("selected_main") or []) + (samples.get("selected_risk") or [])
+                    name_text = ", ".join(str(x) for x in names if str(x).strip())
+                    audit_line = (
+                        f"\n\n🧾 <b>필터 감사 확인</b>\n"
+                        f"- 스크리너 후보: {ai_count}건"
+                        f"{f' ({html.escape(name_text, quote=False)})' if name_text else ''}\n"
+                        f"- AI 승인: {approved_total}건 / AI 보류: {held_count}건\n"
+                        "- 즉, 후보는 있었지만 최종 승인 추천으로 저장되지 않아 12:00 복기 대상에서 빠졌습니다."
+                    )
+            except Exception:
+                pass
         if _DAILY_RECOMM_PATH.exists():
             try:
                 store = json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
@@ -551,7 +574,7 @@ def diagnose_noon_feedback_empty(days_back: int) -> str:
         return (
             f"📋 <b>[피드백]</b> 추천일 <b>{target}</b> (전 거래일 15:00쯤 확정된 건)이 DB·JSON에 없습니다.\n"
             "그날에 AI 승인으로 추천이 나갔는지, DB 기록이 실패하지 않았는지 sori.log 를 봐 주세요."
-            f"{jline}{explain_dates}"
+            f"{audit_line}{jline}{explain_dates}"
         )
     if n_pending > 0:
         return (
