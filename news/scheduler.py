@@ -110,6 +110,91 @@ def _market_tag(name: str = "", code: str = "", payload: dict | None = None) -> 
     return "[KRX]"
 
 
+def _to_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_saved_swing_recommendations_summary(
+    items: list[dict],
+    *,
+    rec_date_iso: str,
+    notice: str = "",
+) -> str:
+    """
+    저장된 15시 추천을 안전하게 재전송할 때 쓰는 요약문.
+    셸/PowerShell에 한글 문장을 직접 넣지 않아도 되도록 코드 안에서 UTF-8 문자열을 만든다.
+    """
+    lines = [
+        f"📌 <b>[15:00 오버나이트 추천 재전송]</b> {html.escape(rec_date_iso, quote=False)}",
+    ]
+    if notice:
+        lines.append(html.escape(str(notice), quote=False))
+    lines.append("")
+
+    if not items:
+        lines.append("저장된 승인 추천이 없습니다. DB·JSON 저장 상태를 확인해 주세요.")
+        return "\n".join(lines)
+
+    for i, item in enumerate(items, 1):
+        name = html.escape(str(item.get("name") or "?"), quote=False)
+        code = html.escape(_display_stock_code(item.get("stock_code")), quote=False)
+        bucket = "메인" if str(item.get("bucket") or "").lower() == "main" else "위험"
+        theme = html.escape(str(item.get("theme") or ""), quote=False)
+        price = int(_to_float(item.get("current_price") or item.get("entry_price_locked")))
+        score = _to_float(item.get("screen_score"))
+        rsi = _to_float(item.get("rsi"))
+        volume_ratio = _to_float(item.get("volume_ratio20"))
+        catchup_gap = _to_float(item.get("catchup_gap"))
+        stock_diff = _to_float(item.get("stock_diff"))
+        inv_foreign = int(_to_float(item.get("inv_foreign")))
+        inv_inst = int(_to_float(item.get("inv_inst")))
+        verdict = html.escape(str(item.get("overnight_verdict") or ""), quote=False)
+        guidance = str(item.get("entry_guidance") or "").replace("한 줄 판단: ", "").strip()
+        guidance = html.escape(guidance or "없음", quote=False)
+        warnings = item.get("risk_warnings") or []
+        warnings_text = " / ".join(html.escape(str(x), quote=False) for x in warnings[:3]) if warnings else "없음"
+
+        lines.extend(
+            [
+                f"{i}. <b>[{bucket}] {name} ({code})</b>",
+                f"- 테마: {theme}",
+                f"- 진입 기준가: {price:,}원 | 당일등락 {stock_diff:+.2f}%",
+                (
+                    f"- 점수: {score:.1f} | RSI {rsi:.2f} | "
+                    f"거래량 {volume_ratio:.2f}x | catch-up {catchup_gap:+.2f}"
+                ),
+                f"- 수급: 외국인 {inv_foreign:+,} / 기관 {inv_inst:+,}",
+                f"- 기술판정: {verdict}",
+                f"- 한 줄 판단: {guidance}",
+                f"- 주의: {warnings_text}",
+                "",
+            ]
+        )
+
+    lines.append("매매 기준: 종가 근처 진입 → 다음 거래일 장초반 수익 구간에서 짧게 정리.")
+    return "\n".join(lines)
+
+
+async def resend_saved_swing_recommendations(rec_date_iso: str | None = None) -> bool:
+    """
+    저장된 15시 승인 추천을 안전하게 재전송한다.
+    사용 예:
+      py -c "import asyncio; from news.scheduler import resend_saved_swing_recommendations; asyncio.run(resend_saved_swing_recommendations('2026-05-27'))"
+    """
+    rec_date_iso = rec_date_iso or datetime.now(tz=_KST).strftime("%Y-%m-%d")
+    store = _load_daily_recommendations()
+    items = (store.get(rec_date_iso) or {}).get("items") or []
+    text = _format_saved_swing_recommendations_summary(
+        items,
+        rec_date_iso=rec_date_iso,
+        notice="저장된 승인 추천을 UTF-8 안전 경로로 다시 보냅니다.",
+    )
+    return await _send_with_plain_fallback(text, label="15:00 saved recommendation resend")
+
+
 def _swing_ai_body_for_verdict(full_report: str) -> str:
     """
     analyze_swing()이 AI 답변 앞에 붙이는 📈 종목 카드(요약)를 제외하고,
@@ -988,7 +1073,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
                 compact = _compact_report(report_for_ai or report)
                 price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
-                full = f"<b>{label_prefix}</b> {warning_tag}{price_lock_line}{compact}"
+                full = (
+                    f"<b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b>"
+                    f" {warning_tag}{price_lock_line}{compact}"
+                )
                 for chunk in _split_message(full):
                     await dispatch(chunk)
                 return True

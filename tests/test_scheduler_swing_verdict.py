@@ -3,6 +3,7 @@
 from news.scheduler import (
     _display_stock_code,
     _extract_reject_reason,
+    _format_saved_swing_recommendations_summary,
     _is_swing_ai_rejected,
     _parse_swing_entry_verdict,
     _swing_ai_body_for_verdict,
@@ -73,6 +74,38 @@ def test_swing_ai_verdict_rejects_hold_or_risk_first_line():
 def test_display_stock_code_strips_internal_suffix():
     assert _display_stock_code("009470_AL") == "009470"
     assert _display_stock_code("007810") == "007810"
+
+
+def test_saved_swing_recommendation_summary_keeps_names_and_escapes_html():
+    text = _format_saved_swing_recommendations_summary(
+        [
+            {
+                "stock_code": "006280_AL",
+                "name": "녹십자<A>",
+                "bucket": "main",
+                "theme": "신약<개발>",
+                "current_price": 150600,
+                "screen_score": 39.2,
+                "rsi": 63.96,
+                "volume_ratio20": 4.2,
+                "catchup_gap": -4.39,
+                "stock_diff": 4.89,
+                "inv_foreign": 6000,
+                "inv_inst": 11000,
+                "overnight_verdict": "종가 진입 적합",
+                "entry_guidance": "한 줄 판단: 관심은 둘 수 있지만 확인 필요",
+                "risk_warnings": ["확인 <필요>"],
+            }
+        ],
+        rec_date_iso="2026-05-27",
+    )
+
+    assert "녹십자" in text
+    assert "006280" in text
+    assert "메인" in text
+    assert "신약&lt;개발&gt;" in text
+    assert "확인 &lt;필요&gt;" in text
+    assert "?" not in text
 
 
 def test_plain_text_from_html_escapes_dynamic_text():

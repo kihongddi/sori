@@ -4,6 +4,47 @@
 
 ## 2026-05-27
 
+### 15시 승인 추천 메시지 종목명 누락 수정
+
+**변경 파일**
+- `news/scheduler.py` — 15:00 오버나이트 승인 추천 메시지 제목에 `[시장] 종목명`을 포함하고, 저장된 추천을 UTF-8 안전 경로로 재전송하는 함수 추가.
+- `tests/test_scheduler_swing_verdict.py` — 저장 추천 재전송 요약에 종목명·한글·HTML escape가 정상 반영되는지 테스트 추가.
+- `devlog.md`
+
+**운영 처리**
+- 2026-05-27 15:00 추천 데이터는 `daily_recommendations.json`과 DB에 정상 저장돼 있음을 확인했다.
+- 저장된 승인 추천 3건을 이름이 보이는 짧은 형식으로 텔레그램에 재전송했다.
+  - 메인: 녹십자
+  - 위험: SK하이닉스, DB하이텍
+- 첫 재전송은 PowerShell stdin 한글 인코딩 때문에 문구가 `?`로 깨져, 셸 한글 입력을 쓰지 않는 UTF-8 안전 방식으로 즉시 다시 보냈다.
+
+**변경 이유 (왜)**
+- 보류 메시지는 종목명을 제목에 넣고 있었지만, 승인 메시지는 `[메인 1/1]`, `[위험 1/2]`만 제목에 넣어 사용자 화면에서 어떤 종목인지 바로 보이지 않았다.
+- AI 본문 요약이 길거나 텔레그램 화면에서 접히면 종목명을 찾기 어려워 실제 매매 판단에 방해가 된다.
+- 앞으로는 승인 메시지 첫 줄부터 종목명이 보이게 해서, 메시지가 접혀도 핵심 식별 정보가 남도록 했다.
+- 수동 재전송 때 셸에 한글 본문을 직접 넣으면 Windows PowerShell이 한글을 `?`로 바꿀 수 있어, 재전송 본문은 코드 내부 UTF-8 문자열과 저장 JSON만으로 만들게 했다.
+
+**리스크/롤백 포인트**
+- 표시 제목만 바꾸는 수정이라 추천 점수, 후보 선정, DB 저장, JSON 저장에는 영향이 없다.
+- 종목명에 HTML 특수문자가 들어와도 깨지지 않도록 제목에서 escape 처리했다.
+- 롤백하려면 승인 메시지의 `full` 문자열과 `_format_saved_swing_recommendations_summary()`, `resend_saved_swing_recommendations()`를 되돌리면 된다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`의 기존 수정 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile news\scheduler.py
+# OK
+py -m pytest tests\test_scheduler_swing_verdict.py -q
+# 9 passed
+git diff --check -- news\scheduler.py tests\test_scheduler_swing_verdict.py devlog.md
+# OK
+```
+
+**Handoff**
+- **Done**: 오늘 15시 승인 추천 3건 UTF-8 안전 방식 재전송, 승인 메시지 제목 종목명 누락 수정, 안전 재전송 함수 추가.
+- **Not done**: 15시 추천 점수·가격 데이터 자체는 이번 작업에서 변경하지 않음.
+- **Next top 3**: 내일 15시 승인 메시지 첫 줄에 종목명이 보이는지 확인 / SK하이닉스 가격 단위가 운영 의도와 맞는지 별도 점검 / 메시지 길이 접힘 방지용 승인 카드 포맷 추가 개선.
+
 ### 복구 후보 스크리너 지표 0 표시 방지
 
 **변경 파일**
