@@ -4,6 +4,44 @@
 
 ## 2026-05-27
 
+### 학습 보고서 표 깨짐과 수동 재전송 헤더 인코딩 보완
+
+**변경 파일**
+- `stock/backtest.py` — AI 학습 보고서에서 마크다운 표 구분선, 굵게 표시, `청산` 표현, 수급 수량의 잘못된 `원` 단위를 전송 전 정리하도록 후처리 추가.
+- `news/scheduler.py` — 정오 피드백 재전송 함수도 HTML 전송 실패 시 일반 텍스트 fallback을 쓰도록 통일.
+- `tests/test_backtest_rec_date_stats.py` — 학습 보고서 후처리 테스트 추가.
+- `devlog.md`
+
+**운영 처리**
+- 깨진 헤더가 포함됐던 2026-05-26 상세 피드백을 안전한 문자열 생성 방식으로 다시 전송했다.
+- 학습 보고서 정리본과 최종 정리본을 텔레그램으로 재전송했다.
+- 최종 저장된 학습 보고서에서 `|------|`, `**`, `청산`, 잘못된 ` 원` 단위가 없는 것을 확인했다.
+
+**변경 이유 (왜)**
+- 텔레그램은 HTML 모드로 전송되므로 AI가 만든 마크다운 표의 `|------|` 줄이 표가 아니라 그대로 보인다.
+- 이전 수동 재전송은 PowerShell stdin 인코딩 영향으로 직접 적은 한글 헤더만 깨졌고, 본문 리포트는 정상 생성됐다.
+- 학습 보고서의 수급 값은 금액이 아니라 수량인데 AI가 `원`을 붙이면 복기 해석이 틀어진다.
+
+**리스크/롤백 포인트**
+- 후처리는 표시 안정화용이다. AI가 분석 자체를 과장하면 완전히 막지는 못하므로, 실제 지표가 `미기록`인 경우 분석 근거에서 제외하라는 프롬프트를 함께 유지한다.
+- 롤백하려면 `_clean_learning_report_text()` 적용과 `resend_noon_feedback_for_rec_date()`의 fallback 전송 변경을 되돌리면 된다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`의 기존 수정 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m pytest tests/test_backtest_rec_date_stats.py tests/test_scheduler_swing_verdict.py -q
+# 15 passed
+py -m pytest -q
+# 90 passed
+py -m py_compile stock/backtest.py news/scheduler.py tests/test_backtest_rec_date_stats.py
+# OK
+```
+
+**Handoff**
+- **Done**: 학습 보고서 마크다운 표/청산/수급 단위 후처리, 재전송 fallback 개선, 2026-05-26 상세 피드백 및 학습 보고서 최종 정리본 재전송.
+- **Not done**: 학습 보고서 자체를 완전 규칙 기반 문장 생성기로 대체하지는 않음.
+- **Next top 3**: 내일 12시 자동 학습 보고서에서 표/문자깨짐이 없는지 확인 / 복구 후보의 RSI·거래량 등 누락값 보강 정책 결정 / 실제 체결내역 기반 복기 설계 착수.
+
 ### 장초반 매도 기준 승패 판정으로 청산 카테고리 제거
 
 **변경 파일**

@@ -438,31 +438,29 @@ async def resend_noon_feedback_for_rec_date(
     )
 
     label = f"추천일 {rec_date_iso}"
-    await _run_sync(
-        send_message,
+    await _send_with_plain_fallback(
         f"{intro_prefix} {label} 기준 종목별 상세·학습을 다시 보냅니다…",
+        label="12:00 resend intro",
     )
     results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date_iso)
     if not results:
-        await _run_sync(
-            send_message,
+        await _send_with_plain_fallback(
             f"⚠️ {label} 에 evaluated=1 인 추천이 없습니다. DB·날짜를 확인하세요.",
+            label="12:00 resend empty",
         )
         return False
 
     try:
         detail_report = await _run_sync(build_feedback_detail_report, results)
         if detail_report:
-            for chunk in _split_message(detail_report):
-                await _run_sync(send_message, chunk)
+            await _send_with_plain_fallback(detail_report, label="12:00 resend detail")
     except Exception as _de:
         logger.warning("정오 상세 재전송 실패: %s", _de)
 
     learning = await _run_sync(generate_learning_report, results)
     if learning:
         full = f"🎓 <b>[학습 보고서]</b> {label} 분석 (재전송)\n\n" + learning
-        for chunk in _split_message(full):
-            await _run_sync(send_message, chunk)
+        await _send_with_plain_fallback(full, label="12:00 resend learning")
 
     if not include_extras:
         return True

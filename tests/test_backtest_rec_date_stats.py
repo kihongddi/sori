@@ -87,6 +87,31 @@ def test_parse_intraday_rows_adds_early_sell_window_high():
     assert (out["sell_high_hh"], out["sell_high_mm"]) == (9, 9)
 
 
+def test_clean_learning_report_removes_markdown_table_and_liquidation_word():
+    raw = """**1. 승패 원인 분석**
+| 종목 | 결과 | 상세 |
+|------|------|------|
+| 삼화전기 | 청산 | -5% 터치 후 장초반 수익 |
+
+## 핵심 교훈
+청산으로 보지 말고 리스크로 본다."""
+
+    out = bt._clean_learning_report_text(raw)
+    assert "|------|" not in out
+    assert "**" not in out
+    assert "##" not in out
+    assert "청산" not in out
+    assert "- 삼화전기:" in out
+    assert "-5% 터치" in out
+
+
+def test_clean_learning_report_fixes_flow_unit_wording():
+    out = bt._clean_learning_report_text("외국인 매도 27,000 원, 기관 매수 6,000 원")
+    assert "27,000주" in out
+    assert "6,000주" in out
+    assert " 원" not in out
+
+
 def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatch):
     """rec_date에 시각이 붙어도 앞 10자로 구간에 포함된다."""
     engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")

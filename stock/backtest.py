@@ -15,6 +15,7 @@ import json
 import logging
 import html
 import os
+import re
 from datetime import datetime, date, timedelta, timezone
 
 import pytz
@@ -968,6 +969,20 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     return evaluate_pending_for_rec_date(target)
 
 
+def _learning_metric(value, *, suffix: str = "") -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "미기록"
+    if v == 0:
+        return "미기록"
+    if abs(v) >= 1000:
+        body = f"{v:,.0f}"
+    else:
+        body = f"{v:g}"
+    return f"{body}{suffix}"
+
+
 def generate_learning_report(results: list[dict]) -> str | None:
     """
     백테스트 결과를 AI가 분석해서 학습 보고서 생성.
@@ -990,6 +1005,10 @@ def generate_learning_report(results: list[dict]) -> str | None:
         issues = r.get("news_issues", [])
         issues_str = ", ".join(issues) if issues else "없음"
         discipline_summary = str(r.get("discipline_summary") or "").strip() or "없음"
+        screen_score = _learning_metric(r.get("screen_score"), suffix="점")
+        rsi = _learning_metric(r.get("rsi"))
+        volume_ratio = _learning_metric(r.get("volume_ratio"), suffix="x")
+        catchup_gap = _learning_metric(r.get("catchup_gap"))
         mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         hh_s = f" [{hh} 봉]" if hh else ""
@@ -997,8 +1016,8 @@ def generate_learning_report(results: list[dict]) -> str | None:
             f"[{icon}] {r.get('market_tag','[KRX]')} {r['name']} ({r['theme']}) [{r['bucket']}]\n"
             f"  진입가(=시작가) {r['entry']:,.0f} | 기준가{hh_s} {mk:,.0f} ({(r.get('return_pct') or 0):+.2f}%) [{outcome}]\n"
             f"  T+1 09:00~10:00 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
-            f"  스크리너: score={r['screen_score']}, RSI={r['rsi']}, "
-            f"거래량배율={r['volume_ratio']}x, catch-up gap={r['catchup_gap']}\n"
+            f"  스크리너: score={screen_score}, RSI={rsi}, "
+            f"거래량배율={volume_ratio}, catch-up gap={catchup_gap}\n"
             f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
             f"  뉴스 이슈: {issues_str}\n"
             f"  당일등락: {r.get('stock_diff', 0):+.1f}% / 경고: {warnings_str}\n"
@@ -1041,7 +1060,14 @@ def generate_learning_report(results: list[dict]) -> str | None:
 
 5. **핵심 교훈 한 줄** — 이번 백테스트에서 가장 중요한 교훈 한 문장.
 
-한국어로 작성. 군더더기 없이."""
+한국어로 작성. 군더더기 없이.
+중요:
+- 마크다운 표를 쓰지 마라. `|---|---|` 같은 표 구분선을 절대 쓰지 마라.
+- `**굵게**`, `## 제목` 같은 마크다운 문법을 쓰지 마라.
+- `청산`이라는 단어를 쓰지 마라. -5%는 승패가 아니라 `-5% 터치 리스크`라고만 표현해라.
+- 화면에 보이는 결과가 승이면, -5% 터치가 있어도 승으로 설명해라.
+- `미기록` 값은 실제 0으로 해석하지 말고 분석 근거에서 제외해라.
+- 수급 숫자는 금액이 아니라 수량이다. 외국인/기관/개인 수급에 `원`을 붙이지 마라."""
 
     report = call_ai(
         "너는 주식 오버나이트 스윙 전략을 백테스트하는 퀀트 애널리스트야. 데이터 기반으로만 판단해.",
@@ -1052,6 +1078,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
     if not report:
         logger.warning("학습 보고서 AI 응답 없음")
         return None
+    report = _clean_learning_report_text(report)
 
     # 핵심 교훈 추출 — "고칠 점"과 "핵심 교훈" 섹션의 본문까지 수집
     key_lessons = ""
@@ -1121,6 +1148,74 @@ def generate_learning_report(results: list[dict]) -> str | None:
         wins / total * 100,
     )
     return report
+
+
+def _clean_learning_report_text(report: str) -> str:
+    """Telegram에 그대로 보낼 수 있게 AI가 섞은 Markdown 표/문법을 정리한다."""
+    lines = str(report or "").splitlines()
+    out: list[str] = []
+    table_headers: list[str] | None = None
+    in_table = False
+
+    for raw in lines:
+        line = raw.strip()
+        if _is_markdown_table_separator(line):
+            in_table = True
+            continue
+        if line.startswith("|") and line.endswith("|") and "|" in line[1:-1]:
+            cells = [
+                c.strip().replace("**", "").replace("청산", "-5% 터치")
+                for c in line.strip("|").split("|")
+            ]
+            if not cells:
+                continue
+            if any(c in ("종목", "결과", "결정적 요인", "상세 설명") for c in cells):
+                table_headers = cells
+                in_table = True
+                continue
+            if table_headers and len(cells) == len(table_headers):
+                title = cells[0]
+                rest = [
+                    f"{h}: {c}"
+                    for h, c in zip(table_headers[1:], cells[1:])
+                    if c
+                ]
+                out.append(f"- {title}: " + " / ".join(rest))
+            else:
+                out.append("- " + " / ".join(c for c in cells if c))
+            in_table = True
+            continue
+        if in_table and not line:
+            table_headers = None
+            in_table = False
+            out.append("")
+            continue
+
+        line = line.replace("**", "")
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = line.replace("청산", "-5% 터치")
+        line = _fix_flow_unit_wording(line)
+        out.append(line)
+
+    return "\n".join(out).strip()
+
+
+def _fix_flow_unit_wording(line: str) -> str:
+    """AI가 수급 수량을 금액처럼 `원`으로 쓰는 표현을 줄인다."""
+    return re.sub(
+        r"(외국인|기관|개인)([^.\n]{0,40}?\d[\d,]*)\s*원",
+        r"\1\2주",
+        line,
+    )
+
+
+def _is_markdown_table_separator(line: str) -> bool:
+    if "|" not in line or "-" not in line:
+        return False
+    cells = [c.strip() for c in line.strip("|").split("|")]
+    if len(cells) < 2:
+        return False
+    return all(re.fullmatch(r":?-{3,}:?", c or "") for c in cells)
 
 
 def _bucket_sort_key(item: dict) -> int:
