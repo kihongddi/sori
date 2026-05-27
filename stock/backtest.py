@@ -50,6 +50,16 @@ def _html(value) -> str:
     return html.escape(str(value or ""), quote=False)
 
 
+def _optional_float(value):
+    """원본 지표가 없을 때 0으로 둔갑하지 않도록 None으로 보존한다."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _kst_today() -> date:
     """스케줄·장 운영일 기준 캘린더(한국). date.today()와 혼용 시 전날/당일 꼬임 방지."""
     return datetime.now(tz=_KST).date()
@@ -229,11 +239,11 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
             theme=stock.get("theme", ""),
             bucket=stock.get("bucket", "main"),
             entry_price=float(entry_price),
-            screen_score=stock.get("screen_score", 0),
-            catchup_gap=stock.get("catchup_gap", 0),
+            screen_score=_optional_float(stock.get("screen_score")),
+            catchup_gap=_optional_float(stock.get("catchup_gap")),
             trading_value=stock.get("trading_value", 0),
-            rsi=stock.get("rsi", 0),
-            volume_ratio=stock.get("volume_ratio20", 0),
+            rsi=_optional_float(stock.get("rsi")),
+            volume_ratio=_optional_float(stock.get("volume_ratio20")),
             inv_foreign=stock.get("inv_foreign", 0),
             inv_inst=stock.get("inv_inst", 0),
             inv_indiv=stock.get("inv_indiv", 0),
@@ -361,6 +371,20 @@ def merge_json_into_db_recommendations(iso: str) -> dict:
                     rec.stock_diff = float(stock.get("stock_diff") or 0)
                 except (TypeError, ValueError):
                     pass
+            optional_metrics = (
+                ("screen_score", "screen_score"),
+                ("catchup_gap", "catchup_gap"),
+                ("rsi", "rsi"),
+                ("volume_ratio", "volume_ratio20"),
+            )
+            for rec_attr, stock_key in optional_metrics:
+                val = _optional_float(stock.get(stock_key))
+                if val is None:
+                    continue
+                old = getattr(rec, rec_attr, None)
+                if old is None or abs(float(old) - val) > 0.0001:
+                    setattr(rec, rec_attr, val)
+                    n_upd += 1
             discipline_payload = stock.get("discipline_json") or {
                 "summary": stock.get("entry_guidance", ""),
                 "notes": stock.get("discipline_notes", []),
@@ -983,6 +1007,48 @@ def _learning_metric(value, *, suffix: str = "") -> str:
     return f"{body}{suffix}"
 
 
+def _feedback_metric(value, *, suffix: str = "", zero_is_missing: bool = False) -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "미기록"
+    if zero_is_missing and v == 0:
+        return "미기록"
+    if abs(v) >= 1000:
+        body = f"{v:,.0f}"
+    else:
+        body = f"{v:g}"
+    return f"{body}{suffix}"
+
+
+def _feedback_screener_metric_line(r: dict) -> str:
+    raw = [
+        r.get("screen_score"),
+        r.get("rsi"),
+        r.get("volume_ratio"),
+        r.get("catchup_gap"),
+    ]
+    parsed = [_optional_float(v) for v in raw]
+    all_missingish = all(v is None or v == 0 for v in parsed)
+    if all_missingish:
+        return "- 스크리너 입력값: 원본 지표 미기록 (복구 후보라 점수·RSI·거래량배율 없음)"
+    score = _feedback_metric(r.get("screen_score"), zero_is_missing=True)
+    rsi = _feedback_metric(r.get("rsi"), zero_is_missing=True)
+    volume_ratio = _feedback_metric(
+        r.get("volume_ratio"),
+        suffix="x",
+        zero_is_missing=True,
+    )
+    catchup_gap = _feedback_metric(
+        r.get("catchup_gap"),
+        zero_is_missing=all_missingish,
+    )
+    return (
+        f"- 스크리너 입력값: score={score}, RSI={rsi}, "
+        f"거래량배율={volume_ratio}, catch-up gap={catchup_gap}"
+    )
+
+
 def generate_learning_report(results: list[dict]) -> str | None:
     """
     백테스트 결과를 AI가 분석해서 학습 보고서 생성.
@@ -1348,10 +1414,7 @@ def build_feedback_detail_report(results: list[dict]) -> str:
             f"+5% {'도달' if r.get('hit_target2') else '미달'} / "
             f"-5% {'터치' if r.get('hit_stop') else '미터치'}"
         )
-        lines.append(
-            f"- 스크리너 입력값: score={r.get('screen_score',0)}, RSI={r.get('rsi',0)}, "
-            f"거래량배율={r.get('volume_ratio',0)}x, catch-up gap={r.get('catchup_gap',0)}"
-        )
+        lines.append(_feedback_screener_metric_line(r))
         inv_f, inv_i, inv_j = _inv_display_for_detail(str(r.get("code") or ""), r)
         lines.append(
             f"- 수급: 외국인 {inv_f:+,} / 기관 {inv_i:+,} / 개인 {inv_j:+,}"

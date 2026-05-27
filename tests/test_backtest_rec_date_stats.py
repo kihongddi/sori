@@ -210,3 +210,74 @@ def test_feedback_detail_report_escapes_dynamic_html():
     assert "계약 &lt;확대&gt;" in text
     assert "확인 &lt;필요&gt;" in text
     assert "한 줄 &lt;판단&gt;" in text
+    assert "score=80" in text
+    assert "RSI=60" in text
+    assert "거래량배율=2x" in text
+
+
+def test_record_recommendation_preserves_missing_screener_metrics(monkeypatch):
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    ok = bt.record_recommendation(
+        {
+            "stock_code": "000001",
+            "name": "테스트",
+            "current_price": 10000,
+            "bucket": "main",
+        },
+        rec_date="2026-05-26",
+    )
+    assert ok is True
+
+    sess = bt.SessionLocal()
+    rec = sess.query(bt.Recommendation).one()
+    sess.close()
+
+    assert rec.screen_score is None
+    assert rec.rsi is None
+    assert rec.volume_ratio is None
+    assert rec.catchup_gap is None
+
+
+def test_feedback_detail_report_marks_all_zero_screener_metrics_as_missing():
+    text = bt.build_feedback_detail_report(
+        [
+            {
+                "code": "000001",
+                "name": "복구종목",
+                "market_tag": "[KRX]",
+                "bucket": "main",
+                "theme": "테마",
+                "entry": 10000,
+                "t1_marks": 10300,
+                "t1_high": 10400,
+                "t1_low": 9700,
+                "t1_close": 9900,
+                "return_pct": 3.0,
+                "max_pct": 4.0,
+                "min_pct": -3.0,
+                "hit_target1": 1,
+                "hit_target2": 0,
+                "hit_stop": 0,
+                "screen_score": 0.0,
+                "rsi": 0.0,
+                "volume_ratio": 0.0,
+                "catchup_gap": 0.0,
+                "inv_foreign": 0,
+                "inv_inst": 0,
+                "inv_indiv": 0,
+                "stock_diff": 0.0,
+                "news_issues": [],
+                "risk_warnings": [],
+                "discipline_summary": "",
+            }
+        ]
+    )
+
+    assert "원본 지표 미기록" in text
+    assert "score=0.0" not in text
+    assert "RSI=0.0" not in text
