@@ -10,6 +10,7 @@
 
 import json
 import logging
+import re
 from datetime import date
 
 logger = logging.getLogger("sori.news.digest")
@@ -68,6 +69,28 @@ def _normalize_digest_entry(info: dict) -> dict:
         "sentiment": sentiment,
         "reason": reason,
     }
+
+
+def _parse_digest_json(raw: str) -> dict:
+    """AI가 JSON 앞뒤에 설명을 붙이거나 코드펜스를 섞어도 객체만 최대한 복구한다."""
+    cleaned = str(raw or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned[3:]
+        cleaned = cleaned.rsplit("```", 1)[0].strip()
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\{.*\}", cleaned, flags=re.S)
+    if not match:
+        return {}
+    try:
+        parsed = json.loads(match.group(0))
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 def build_daily_digest() -> dict:
@@ -158,17 +181,9 @@ def build_daily_digest() -> dict:
         }
         return {}
 
-    # JSON 파싱
-    try:
-        # AI가 ```json ... ``` 감싸는 경우 처리
-        cleaned = result.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned[3:]
-            cleaned = cleaned.rsplit("```", 1)[0]
-        digest = json.loads(cleaned)
-    except json.JSONDecodeError:
+    digest = _parse_digest_json(result)
+    if not digest:
         logger.warning("다이제스트 JSON 파싱 실패: %s", result[:200])
-        digest = {}
 
     normalized: dict = {}
     schema_mismatch_count = 0

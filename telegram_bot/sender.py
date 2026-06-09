@@ -25,6 +25,33 @@ _BALANCE_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "sp
 _TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)(?:\s[^>]*)?>")
 
 
+def _plain_text_from_html(text: str) -> str:
+    """HTML 파싱 실패 시 태그를 제거하고 동적 꺾쇠문자는 안전하게 escape한다."""
+    def _strip_known_tag(match: re.Match) -> str:
+        tag = match.group(2).lower()
+        return "" if tag in _BALANCE_TAGS else match.group(0)
+
+    plain = _TAG_RE.sub(_strip_known_tag, str(text or ""))
+    return html.escape(html.unescape(plain), quote=False)
+
+
+def _is_html_parse_error(resp: requests.Response) -> bool:
+    if resp.status_code != 400:
+        return False
+    body = ""
+    try:
+        body = resp.text or ""
+    except Exception:
+        body = ""
+    lowered = body.lower()
+    return (
+        "can't parse entities" in lowered
+        or "unsupported start tag" in lowered
+        or "can't find end tag" in lowered
+        or "bad request: can't parse" in lowered
+    )
+
+
 def _get_open_tags(text: str) -> list[str]:
     """text 끝에 열린 상태로 남아있는 HTML 태그 목록을 반환한다."""
     open_tags: list[str] = []
@@ -122,6 +149,30 @@ def _post_send_message_chunks(
                 if resp.status_code == 200:
                     logger.info("메시지 전송 성공: %s...", chunk[:50])
                     chunk_ok = True
+                    break
+                if _is_html_parse_error(resp):
+                    logger.warning(
+                        "HTML 파싱 실패 — 일반 텍스트로 재전송: %s",
+                        (resp.text or "")[:160],
+                    )
+                    plain_resp = requests.post(
+                        f"{_tg_url()}/sendMessage",
+                        json={
+                            "chat_id": TELEGRAM_CHAT_ID,
+                            "text": _plain_text_from_html(chunk),
+                            "parse_mode": "HTML",
+                        },
+                        timeout=timeout_sec,
+                    )
+                    if plain_resp.status_code == 200:
+                        logger.info("메시지 일반 텍스트 재전송 성공: %s...", chunk[:50])
+                        chunk_ok = True
+                        break
+                    logger.error(
+                        "메시지 일반 텍스트 재전송 실패 (%s): %s",
+                        plain_resp.status_code,
+                        plain_resp.text,
+                    )
                     break
                 if resp.status_code == 429:
                     wait = 5
@@ -277,5 +328,3 @@ async def _tg_post(endpoint: str, **kwargs):
             logger.error("전송 오류 (%s/%s): %s", attempt + 1, 3, e)
             if attempt < 2:
                 await asyncio.sleep(2)
-
-

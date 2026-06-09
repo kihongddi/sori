@@ -918,7 +918,14 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             stock_name = stock.get("name", "?")
             stock_code = stock.get("stock_code", "")
             tagged_stock_name = f"{_market_tag(stock_name, stock_code, stock)} {stock_name}"
-            dispatch = dispatch or (lambda msg: _run_sync(send_message, msg))
+
+            async def _default_dispatch(msg: str) -> bool:
+                return await _send_with_plain_fallback(
+                    msg,
+                    label="15:00 swing recommendation",
+                )
+
+            dispatch = dispatch or _default_dispatch
 
             def _compact_report(raw_report: str) -> str:
                 """
@@ -1010,7 +1017,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
                 if not report:
                     await dispatch(
-                        f"⚠️ <b>{label_prefix} {tagged_stock_name}</b> — AI 분석 결과 없음 (API 오류 가능)"
+                        f"⚠️ <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — AI 분석 결과 없음 (API 오류 가능)"
                     )
                     return False
                 # analyze_swing이 실패 문자열(❌ ...)을 반환하는 경우, 성공 리포트로 처리하지 않는다.
@@ -1036,8 +1043,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         }
                     )
                     await dispatch(
-                        f"🚫 <b>{label_prefix} {tagged_stock_name}</b> — AI 판정 보류\n\n"
-                        f"<b>보류 근거:</b>\n{compact_reason}"
+                        f"🚫 <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — AI 판정 보류\n\n"
+                        f"<b>보류 근거:</b>\n{html.escape(compact_reason, quote=False)}"
                     )
                     return False
 
@@ -1045,7 +1052,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 locked_price = int(stock.get("current_price") or 0)
                 if locked_price <= 0:
                     await dispatch(
-                        f"⚠️ <b>{label_prefix} {tagged_stock_name}</b> — 실시간 가격 잠금에 실패했습니다. "
+                        f"⚠️ <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — 실시간 가격 잠금에 실패했습니다. "
                         "(current_price 없음) 추천을 건너뜁니다."
                     )
                     return False
@@ -1056,7 +1063,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 rec_ok = await _run_sync(record_recommendation, stock)
                 if not rec_ok:
                     await dispatch(
-                        f"⚠️ <b>{label_prefix} {tagged_stock_name}</b> — 추천 DB 기록에 실패했습니다. "
+                        f"⚠️ <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — 추천 DB 기록에 실패했습니다. "
                         "(진입가 없음 또는 DB 오류) 12:00 피드백에 반영되지 않을 수 있어요."
                     )
                     return False
@@ -1069,16 +1076,22 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 }
                 if stock.get("risk_warnings") and (is_risk or caution_main):
                     warning_label = "위험" if is_risk else "주의"
-                    warning_tag = f"\n⚠️ <b>{warning_label}:</b> " + " / ".join(stock["risk_warnings"]) + "\n"
+                    warning_text = " / ".join(
+                        html.escape(str(x), quote=False)
+                        for x in (stock.get("risk_warnings") or [])
+                    )
+                    warning_tag = f"\n⚠️ <b>{warning_label}:</b> {warning_text}\n"
 
-                compact = _compact_report(report_for_ai or report)
+                compact = html.escape(_compact_report(report_for_ai or report), quote=False)
                 price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
                 full = (
                     f"<b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b>"
                     f" {warning_tag}{price_lock_line}{compact}"
                 )
                 for chunk in _split_message(full):
-                    await dispatch(chunk)
+                    if not await dispatch(chunk):
+                        logger.error("15:00 승인 추천 전송 실패: %s", tagged_stock_name)
+                        return False
                 return True
 
             except Exception as e:

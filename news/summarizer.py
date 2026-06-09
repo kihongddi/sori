@@ -7,6 +7,7 @@ import os
 import logging
 import time
 import hashlib
+import re
 from datetime import date
 from openai import OpenAI
 from config import OPENROUTER_API_KEY, GROQ_API_KEY
@@ -363,11 +364,87 @@ def simplify(text: str) -> str:
     return result if result else text
 
 
+def _dedupe_messages(messages: list[str], *, limit: int = 40) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for msg in messages:
+        text = re.sub(r"\s+", " ", str(msg or "")).strip()
+        if not text:
+            continue
+        key = text.lower()[:180]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _english_ratio(text: str) -> float:
+    letters = [ch for ch in str(text or "") if ch.isalpha()]
+    if not letters:
+        return 0.0
+    ascii_letters = [ch for ch in letters if ch.isascii()]
+    return len(ascii_letters) / len(letters)
+
+
+def _clean_catchup_summary(text: str) -> str:
+    """
+    아침 브리핑용 AI 출력 후처리.
+    영어 원문 나열, 번호 목록, 중복 줄이 텔레그램에 그대로 나가지 않게 막는다.
+    """
+    cleaned_lines: list[str] = []
+    seen: set[str] = set()
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            if cleaned_lines and cleaned_lines[-1]:
+                cleaned_lines.append("")
+            continue
+        if re.match(r"^\d+\.\s", line):
+            continue
+        if "Telegram:" in line or "프리마켓 뉴스:" in line:
+            continue
+        if not re.search(r"[가-힣]", line) and _english_ratio(line) >= 0.55:
+            continue
+        key = re.sub(r"\s+", " ", line).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned_lines.append(line)
+
+    while cleaned_lines and cleaned_lines[-1] == "":
+        cleaned_lines.pop()
+    return "\n".join(cleaned_lines).strip()
+
+
+def _fallback_korean_catchup_summary(messages: list[str]) -> str:
+    korean_titles = []
+    for msg in _dedupe_messages(messages, limit=12):
+        text = re.sub(r"^\[[^\]]+\]\s*", "", msg).strip()
+        if not re.search(r"[가-힣]", text):
+            continue
+        korean_titles.append(text[:90])
+        if len(korean_titles) >= 8:
+            break
+    if not korean_titles:
+        return (
+            "[아침 뉴스]\n"
+            "- 영문 원문 뉴스 비중이 높아 한국어 요약 품질이 기준에 못 미쳤습니다.\n"
+            "- 원문을 그대로 보내지 않도록 이번 브리핑에서는 영어 제목 나열을 생략했습니다."
+        )
+    lines = ["[아침 뉴스]"]
+    lines.extend(f"- {title}" for title in korean_titles)
+    return "\n".join(lines)
+
+
 def summarize_catchup(messages: list[str]) -> str:
     """오프라인 동안 쌓인 채널 메시지들을 종합 요약."""
     if not messages:
         return ""
-    combined = "\n\n---\n\n".join(messages[:30])
+    deduped = _dedupe_messages(messages, limit=40)
+    combined = "\n\n---\n\n".join(deduped[:30])
     prompt = f"""아래 주식/경제 속보들을 투자자 관점에서 종합 정리하세요.
 
 출력 예시:
@@ -386,6 +463,11 @@ def summarize_catchup(messages: list[str]) -> str:
 - 각 항목은 '- '로 시작, 이모지 포함
 - 1~2줄로 짧게, 중요도 높은 것부터
 - 어려운 용어엔 (짧은뜻) 추가
+- 반드시 한국어로만 작성
+- 영어 원문 제목을 그대로 복사하지 말고 한국어로 요약
+- 번호 목록(예: 1., 2., 23.) 출력 금지
+- 같은 문장, 같은 뉴스, 같은 표현 반복 금지
+- 전체는 최대 12개 항목까지만
 - 서론, 마무리, 사고 과정, 주의사항, 구조 설명, 계획 등 절대 금지
 - 오직 최종 요약 결과만 출력
 
@@ -393,13 +475,17 @@ def summarize_catchup(messages: list[str]) -> str:
 {combined}"""
 
     result = _call_ai(
-        "주식/경제 속보 요약 전문가. 오직 최종 요약 본문만 출력. "
-        "서론, 마무리, 사고 과정, 분석 단계, 주의사항, 계획 수립, 구조 설명 등은 절대 출력하지 않음. "
-        "중간 내용 하나도 허용하지 않음.",
+        "주식/경제 속보 요약 전문가. 반드시 한국어로만 답한다. "
+        "영어 원문 제목, 번호 목록, 중복 문장 출력 금지. 오직 최종 요약 본문만 출력. "
+        "서론, 마무리, 사고 과정, 분석 단계, 주의사항, 계획 수립, 구조 설명 등은 절대 출력하지 않음.",
         prompt,
         max_tokens=2000,
     )
-    return result or ""
+    cleaned = _clean_catchup_summary(result or "")
+    if not cleaned or _english_ratio(cleaned) >= 0.45:
+        logger.warning("아침 뉴스 AI 요약 품질 미달 — 한국어 fallback 사용")
+        return _fallback_korean_catchup_summary(deduped)
+    return cleaned
 
 
 def simplify_batch(titles: list[str]) -> list[str]:

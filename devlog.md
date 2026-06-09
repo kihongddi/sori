@@ -2,6 +2,64 @@
 
 ---
 
+## 2026-06-09
+
+### 텔레그램 HTML 실패·아침 뉴스 영어 출력 방지
+
+**변경 파일**
+- `telegram_bot/sender.py` — HTML 파싱 실패 시 일반 텍스트로 자동 재전송하는 공통 fallback 추가.
+- `news/scheduler.py` — 15:00 승인 추천 메시지의 AI 본문·경고문·종목명 동적 텍스트를 escape하고, 승인 추천 전송 실패 시 성공 처리하지 않도록 보완.
+- `news/summarizer.py` — 아침 뉴스 요약에서 영어 원문 제목, 번호 목록, 중복 줄을 제거하고 한국어 fallback을 적용.
+- `news/digest.py` — AI가 JSON 앞뒤에 설명/코드펜스를 붙여도 종목별 뉴스 다이제스트 JSON 객체를 복구하도록 파서 보강.
+- `tests/test_sender.py` — Telegram HTML 파싱 실패 시 일반 텍스트 재전송 테스트 추가.
+- `tests/test_summarizer_quality.py` — 아침 뉴스 영어 원문/중복 제거 및 한국어 fallback 테스트 추가.
+- `tests/test_digest_parser.py` — 다이제스트 JSON 복구 파서 테스트 추가.
+- `devlog.md`
+
+**운영 처리**
+- 2026-06-09 15:00 추천은 저장 기준 `메인 1 / 위험 2`가 맞았다.
+  - 메인: 유진테크
+  - 위험: 주성엔지니어링, 삼성전자
+- 위험 2종목은 DB/JSON에는 정상 저장됐지만, Telegram HTML 파싱 오류로 실제 DM 전송이 실패했다.
+- 저장된 2026-06-09 승인 추천을 `resend_saved_swing_recommendations("2026-06-09")`로 재전송했다.
+- 오늘 텔레그램 이상점:
+  - 07:58 부팅 catch-up으로 07:00 아침 브리핑이 늦게 실행됨.
+  - 아침 뉴스 요약 일부가 영어 원문/번호 목록 형태로 잘려 전송됨.
+  - 15:06 재부팅 catch-up으로 정오 피드백, 14:50 뉴스 다이제스트, 15:00 추천이 연달아 실행되어 메시지가 몰림.
+  - 14:50 뉴스 다이제스트가 한 차례 JSON 파싱 실패로 0종목 처리됐고, 15시 추천 흐름에서 다시 생성할 때는 정상 복구됨.
+  - 15:18~15:20 위험 추천 2건이 HTML 파싱 오류로 전송 실패했지만, 기존 코드가 이를 성공 추천 완료처럼 보이게 함.
+
+**변경 이유 (왜)**
+- AI 본문에 `<...>` 같은 꺾쇠 표현이 섞이면 Telegram HTML 모드가 이를 지원하지 않는 태그로 오해해 메시지 전체를 거절한다.
+- 기존 `send_message()`는 이 실패를 로그에만 남기고 일반 텍스트 재전송을 하지 않아 중요한 추천 메시지가 사라졌다.
+- 아침 뉴스 요약은 “한국어만”과 “원문 번호 목록 금지”가 약해, 영어 프리마켓 뉴스 제목이 그대로 섞였다.
+- 뉴스 다이제스트는 AI 응답이 완전한 JSON만 오지 않으면 빈 결과가 되어 이후 추천 품질이 흔들릴 수 있었다.
+
+**리스크/롤백 포인트**
+- 일반 텍스트 fallback은 메시지를 살리는 안전장치다. HTML 태그 서식은 일부 사라질 수 있지만, 추천 내용 자체는 보존된다.
+- 아침 뉴스 후처리는 영어 원문 나열을 막기 위해 영어 비중이 높은 줄을 제거한다. 드물게 영문 기업명만 있는 줄이 빠질 수 있다.
+- 롤백하려면 `sender.py`의 HTML fallback, `summarizer.py`의 catch-up 후처리, `digest.py`의 `_parse_digest_json()` 변경을 되돌리면 된다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m pytest tests\test_sender.py tests\test_summarizer_quality.py tests\test_digest_parser.py tests\test_scheduler_swing_verdict.py -q
+# 15 passed
+py -m py_compile telegram_bot\sender.py news\scheduler.py news\summarizer.py news\digest.py
+# OK
+git diff --check -- telegram_bot\sender.py news\scheduler.py news\summarizer.py news\digest.py tests\test_sender.py tests\test_summarizer_quality.py tests\test_digest_parser.py
+# OK
+py -m pytest -q
+# 99 passed
+```
+
+**Handoff**
+- **Done**: 오늘 위험 추천 2종목 재전송, Telegram HTML 실패 자동 복구, 15시 승인 추천 전송 성공 확인 강화, 아침 뉴스 영어/중복 출력 방지, 다이제스트 JSON 파서 보강.
+- **Not done**: 부팅 catch-up 자체의 실행 정책은 유지했다. 15시 이후 재부팅 때 오래 지난 정오/다이제스트를 보낼지 여부는 별도 운영 정책 결정 필요.
+- **Next top 3**: catch-up 시간대별 허용 범위 재설계 / 오늘 20:00 재점검 메시지 정상 여부 확인 / 내일 07:00 아침 브리핑 한국어 품질 확인.
+
+---
+
 ## 2026-05-27
 
 ### 15시 승인 추천 메시지 종목명 누락 수정
