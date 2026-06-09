@@ -4,6 +4,47 @@
 
 ## 2026-06-09
 
+### 저우선순위 텔레그램 기능 3종 아카이브 비활성화
+
+**변경 파일**
+- `news/realtime_alerts.py` — ETF NAV 괴리율 알림과 공포/변동성 알림을 스위치로 비활성화. 쇼트스퀴즈 실시간 스캔은 유지.
+- `news/scheduler.py` — 07:00 아침 뉴스 요약을 스케줄에 등록하지 않도록 스위치 추가. 기존 등록 잡은 재시작 시 제거되도록 이름 목록은 유지.
+- `boot_catchup.py` — 부팅/누락 스케줄 복구에서 `job_morning_review`를 제외.
+- `archive/disabled/README.md` — 당분간 사용하지 않는 기능 3종의 원래 위치와 복구 방법 기록.
+- `tests/test_disabled_telegram_features.py` — 비활성화 스위치와 아침뉴스 catch-up 제외 상태를 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 실제로 필요한 텔레그램 자료는 12:00 상세 피드백과 15:00 추천 중심으로 정리되고 있다.
+- 아침뉴스보고, ETF 괴리율 알림, 공포/변동성주의 알림은 당장 매매 판단에 비해 알림 피로도가 커서 당분간 숨기는 편이 낫다.
+- 삭제하지 않고 스위치와 archive 메모로 남겨두면, 나중에 다시 필요할 때 복구가 빠르다.
+- 아침뉴스는 스케줄만 꺼도 부팅 catch-up으로 다시 날아올 수 있으므로 catch-up 목록에서도 함께 제외했다.
+
+**리스크/롤백 포인트**
+- 07:00 아침 뉴스 요약은 더 이상 자동 전송되지 않는다. 필요하면 `ENABLE_MORNING_NEWS_REPORT = True`로 되돌리고 `boot_catchup.py`의 `_DISABLED_JOBS`에서 `job_morning_review`를 빼면 된다.
+- ETF NAV 괴리율과 공포/변동성 알림은 전송되지 않는다. 필요하면 `news/realtime_alerts.py`의 `ENABLE_ETF_NAV_ALERTS`, `ENABLE_FEAR_VOLATILITY_ALERTS`를 `True`로 되돌리면 된다.
+- 쇼트스퀴즈, 정오 피드백, 15시 추천, 20시 재점검, 월말 리포트는 유지했다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m pytest tests\test_disabled_telegram_features.py tests\test_realtime_alerts.py -q
+# 5 passed
+py -m py_compile news\realtime_alerts.py news\scheduler.py boot_catchup.py tests\test_disabled_telegram_features.py
+# OK
+git diff --check -- news\realtime_alerts.py news\scheduler.py boot_catchup.py archive\disabled\README.md tests\test_disabled_telegram_features.py
+# OK
+py -m pytest -q
+# 101 passed
+```
+
+**Handoff**
+- **Done**: 아침뉴스보고, ETF NAV 괴리율 알림, 공포/변동성주의 알림을 archive 보관 상태로 비활성화했다.
+- **Not done**: 쇼트스퀴즈 실시간 알림은 사용자가 말한 3개에 포함되지 않아 유지했다.
+- **Next top 3**: 내일 07:00 아침뉴스 미전송 확인 / 12:00 상세 피드백 정상 수신 확인 / 15:00 추천 메시지 정상 수신 확인.
+
+---
+
 ### 텔레그램 HTML 실패·아침 뉴스 영어 출력 방지
 
 **변경 파일**

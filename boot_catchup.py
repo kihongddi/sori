@@ -20,8 +20,12 @@ _KST = pytz.timezone("Asia/Seoul")
 _STATE_PATH = Path("data/job_state.json")
 _WEEKDAYS = (0, 1, 2, 3, 4)
 
+# Archived on 2026-06-09: the morning news report is kept in scheduler.py but
+# excluded from boot/missed catch-up until the user wants it back.
+_DISABLED_JOBS = {"job_morning_review"}
+
 # (job_name, scheduled_time, 설명)
-_JOBS = [
+_ALL_JOBS = [
     ("job_morning_review", time(7, 0), "아침 뉴스 브리핑"),
     ("job_noon_feedback", time(12, 0), "정오 피드백"),
     ("job_news_digest", time(14, 50), "뉴스 다이제스트"),
@@ -30,6 +34,7 @@ _JOBS = [
     ("job_close_issue_check", time(20, 0), "장마감 재점검"),
     ("job_holiday_notice", time(20, 0), "휴장 안내"),
 ]
+_JOBS = [job for job in _ALL_JOBS if job[0] not in _DISABLED_JOBS]
 
 
 def _load_state() -> dict:

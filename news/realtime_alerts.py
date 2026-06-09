@@ -23,6 +23,11 @@ _WEEKDAYS = (0, 1, 2, 3, 4)
 REALTIME_INTERVAL_SECONDS = 120
 _REALTIME_ALERT_STATE_PATH = Path("data/realtime_alert_state.json")
 
+# Archived on 2026-06-09: keep the code available, but stop sending these
+# lower-priority Telegram alerts until the user wants them back.
+ENABLE_ETF_NAV_ALERTS = False
+ENABLE_FEAR_VOLATILITY_ALERTS = False
+
 # ETF: 여전히 잦은 편 → 상위 1개만, 약한 괴리(info)는 알림 생략, 쿨다운 연장
 _REALTIME_ETF_TOP_N = 1
 _REALTIME_ETF_COOLDOWN_MULT = 6.0
@@ -239,8 +244,8 @@ def _already_alerted_today(key: str, now: datetime) -> bool:
 async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
     """
     2분마다 실행 — 장중(08:00~20:00) 평일에만 동작.
-    1) ETF NAV: 3분 간격, 괴리 강도 strong만
-    2) 공포지수: 대차 상위 후보를 8종씩 회전 분석
+    1) ETF NAV: archived/disabled, kept here for easy restore
+    2) 공포지수: archived/disabled, kept here for easy restore
     3) 쇼트 스퀴즈: 15분 간격, 대차 캐시 재사용 + 후보 수 제한
     """
     global _realtime_alert_running
@@ -264,7 +269,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
         loans: list[dict] | None = None
 
         # 1. ETF NAV 괴리율: 별도 최소 간격을 두고 스캔한다.
-        if _is_realtime_scan_due("etf", now, _REALTIME_ETF_SCAN_INTERVAL_SEC):
+        if ENABLE_ETF_NAV_ALERTS and _is_realtime_scan_due("etf", now, _REALTIME_ETF_SCAN_INTERVAL_SEC):
             try:
                 from stock.etf_nav import scan_etf_arbitrage
                 etfs = await _run_realtime_cached("etf_arbitrage", 60, scan_etf_arbitrage)
@@ -296,7 +301,7 @@ async def job_realtime_alerts(context: ContextTypes.DEFAULT_TYPE):
                 logger.warning("ETF 알림 오류: %s", e)
 
         # 2. 공포지수: 대차 리스트는 15분 캐시, 분석은 8종씩 회전.
-        if _is_realtime_scan_due("fear", now, _REALTIME_FEAR_SCAN_INTERVAL_SEC):
+        if ENABLE_FEAR_VOLATILITY_ALERTS and _is_realtime_scan_due("fear", now, _REALTIME_FEAR_SCAN_INTERVAL_SEC):
             try:
                 from stock.short_squeeze import get_securities_loan_by_stock, analyze_fear_index
                 loans = await _run_realtime_cached(

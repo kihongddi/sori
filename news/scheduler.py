@@ -40,6 +40,10 @@ _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 _swing_reco_running: bool = False
 _evening_signal_running: bool = False
 
+# Archived on 2026-06-09: keep job_morning_review available, but do not
+# schedule or catch it up until the user wants the morning news report back.
+ENABLE_MORNING_NEWS_REPORT = False
+
 
 def _run_sync(func, *args):
     """동기 함수를 executor에서 실행 (이벤트 루프 블로킹 방지)."""
@@ -1742,7 +1746,8 @@ def setup_jobs(application):
         first=120,
         name="놓친스케줄복구",
     )
-    job_queue.run_daily(job_morning_review,       time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
+    if ENABLE_MORNING_NEWS_REPORT:
+        job_queue.run_daily(job_morning_review,   time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
@@ -1755,14 +1760,17 @@ def setup_jobs(application):
     logger.info("봇 잡 등록 완료 (전체 기능)")
 
     logger.info("자동 스케줄 등록 완료 (로컬 단일봇)")
-    logger.info(" - 07:00 아침 뉴스 요약")
+    if ENABLE_MORNING_NEWS_REPORT:
+        logger.info(" - 07:00 아침 뉴스 요약")
+    else:
+        logger.info(" - 07:00 아침 뉴스 요약: 비활성화 (archive/disabled)")
     logger.info(" - 12:00 정오 피드백")
     logger.info(" - 14:50 뉴스 다이제스트")
     logger.info(" - 15:00 오버나이트 스윙 추천 (모든 승인 종목)")
     logger.info(" - 19:30 야간 시그널 탐지 (뉴스/지표/수급 종합 점수)")
     logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
     logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
-    logger.info(" - 08:00~20:00 실시간 알림 (ETF NAV / 공포지수 / 쇼트스퀴즈, 2분간격)")
+    logger.info(" - 08:00~20:00 실시간 알림 (쇼트스퀴즈만 유지, 2분간격)")
     logger.info(" - 10분마다 누락 스케줄 점검(절전/슬립 복구, boot_catchup와 동일 판정)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")
     logger.info(" - 매일 20:00 휴장일 안내")
