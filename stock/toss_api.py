@@ -51,6 +51,16 @@ def _mask(value: object) -> str:
     return f"{text[:4]}...{text[-4:]}"
 
 
+def _mask_path(path: str) -> str:
+    text = str(path or "")
+    prefix = "/api/v1/orders/"
+    if text.startswith(prefix):
+        tail = text[len(prefix):]
+        if "/" not in tail and tail:
+            return f"{prefix}{_mask(tail)}"
+    return text
+
+
 def _base_url() -> str:
     return str(TOSS_API_BASE_URL or "https://openapi.tossinvest.com").rstrip("/")
 
@@ -207,7 +217,7 @@ def _request(
                 wait_s = max(0.25, min(10.0, float(wait)))
             except (TypeError, ValueError):
                 wait_s = min(10.0, 1.0 * (2 ** attempt))
-            logger.warning("Toss rate limit; retrying in %.2fs (%s %s)", wait_s, method, path)
+            logger.warning("Toss rate limit; retrying in %.2fs (%s %s)", wait_s, method, _mask_path(path))
             time.sleep(wait_s)
             continue
         break

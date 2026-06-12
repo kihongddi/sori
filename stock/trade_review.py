@@ -189,7 +189,34 @@ def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dic
             "manual_user_confirmed": 1,
         }
         rows.sort(key=lambda r: (priority.get(str(r.source or ""), 9), r.id or 0))
-        r = rows[0]
+        best_source = str(rows[0].source or "")
+        selected = [r for r in rows if str(r.source or "") == best_source]
+        if best_source == "toss_order_detail" and selected:
+            total_qty = sum(int(r.qty or 0) for r in selected)
+            total_amount = sum(float(r.price or 0) * int(r.qty or 0) for r in selected)
+            avg_price = (total_amount / total_qty) if total_qty > 0 else float(selected[0].price or 0)
+            latest = max(selected, key=lambda r: str(r.executed_at or ""))
+            return {
+                "id": latest.id,
+                "rec_date": latest.rec_date,
+                "order_id": ",".join(str(r.order_id or "") for r in selected if r.order_id),
+                "trace_status": "AGGREGATED" if len(selected) > 1 else (latest.trace_status or ""),
+                "source": best_source,
+                "account": latest.account or "",
+                "trade_date": latest.trade_date,
+                "executed_at": latest.executed_at,
+                "stock_code": latest.stock_code,
+                "stock_name": latest.stock_name or "",
+                "side": latest.side,
+                "qty": total_qty,
+                "price": float(avg_price or 0),
+                "fee": sum(float(r.fee or 0) for r in selected),
+                "tax": sum(float(r.tax or 0) for r in selected),
+                "memo": f"Toss official aggregated sells ({len(selected)} orders)",
+                "raw_json": "{}",
+            }
+
+        r = selected[0]
         return {
             "id": r.id,
             "rec_date": r.rec_date,

@@ -105,6 +105,11 @@ def test_closed_orders_follow_cursor(monkeypatch):
     assert seen_params[1]["cursor"] == "n2"
 
 
+def test_order_detail_path_is_masked_for_logs():
+    assert toss_api._mask_path("/api/v1/orders/abcdefghijklmnopqrstuvwxyz") == "/api/v1/orders/abcd...wxyz"
+    assert toss_api._mask_path("/api/v1/orders") == "/api/v1/orders"
+
+
 def test_current_price_normalizes_result(monkeypatch):
     _configure(monkeypatch)
     monkeypatch.setattr(

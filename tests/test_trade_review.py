@@ -1,8 +1,14 @@
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
+from stock import trade_review
 from stock.trade_review import (
+    Base,
     calculate_sell_quality,
+    get_sell_execution_for_recommendation,
     normalize_execution,
+    record_execution,
     review_sell_execution,
 )
 
@@ -89,3 +95,53 @@ def test_review_sell_execution_adds_plan_discipline_summary():
     assert out["followed_plan"] is True
     assert "discipline_summary" in out
     assert "계획 수익 구간" in out["discipline_summary"]
+
+
+def test_official_sell_execution_aggregates_multiple_orders(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'trade_review.db'}")
+    local_session = sessionmaker(bind=engine)
+    monkeypatch.setattr(trade_review, "_get_engine", lambda: engine)
+    monkeypatch.setattr(trade_review, "SessionLocal", local_session)
+    Base.metadata.create_all(engine)
+
+    record_execution(
+        {
+            "rec_date": "2026-06-11",
+            "order_id": "ord-a",
+            "source": "toss_order_detail",
+            "trace_status": "PARTIAL_FILLED",
+            "code": "030530",
+            "name": "원익홀딩스",
+            "side": "SELL",
+            "qty": 18,
+            "price": 29800,
+            "fee": 10,
+            "tax": 1,
+            "executed_at": "2026-06-12T09:00:32+09:00",
+        }
+    )
+    record_execution(
+        {
+            "rec_date": "2026-06-11",
+            "order_id": "ord-b",
+            "source": "toss_order_detail",
+            "trace_status": "FILLED",
+            "code": "030530",
+            "name": "원익홀딩스",
+            "side": "SELL",
+            "qty": 2,
+            "price": 29750,
+            "fee": 2,
+            "tax": 0,
+            "executed_at": "2026-06-12T09:01:11+09:00",
+        }
+    )
+
+    out = get_sell_execution_for_recommendation("2026-06-11", "030530")
+
+    assert out["source"] == "toss_order_detail"
+    assert out["trace_status"] == "AGGREGATED"
+    assert out["qty"] == 20
+    assert out["price"] == 29795.0
+    assert out["fee"] == 12.0
+    assert out["executed_at"] == "2026-06-12T09:01:11+09:00"

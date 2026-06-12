@@ -4,6 +4,51 @@
 
 ## 2026-06-12
 
+### 토스 공식 체결 백필 성공 및 다중 매도 집계 수정
+
+**변경 파일**
+- `stock/toss_api.py` — `/api/v1/orders/{orderId}` 상세조회 경로가 rate-limit 로그에 그대로 찍히지 않도록 `orderId` 마스킹 추가.
+- `stock/trade_review.py` — 같은 추천일/종목에 토스 공식 매도 체결이 여러 건 있으면 총수량과 가중평균 매도가로 집계해 반환하도록 수정.
+- `tests/test_toss_api.py` — 주문 상세 경로 마스킹 검증 추가.
+- `tests/test_trade_review.py` — 여러 공식 매도 주문이 하나의 평균 매도가/총수량으로 집계되는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 토스 계좌 조회가 가능해진 뒤 2026-06-11 추천분을 백필해 보니, 원익홀딩스 매도가 18주와 2주로 나뉘어 체결됐다.
+- 기존 피드백은 여러 공식 체결 중 한 건만 잡을 수 있어 실제 매도 수량과 평균가가 틀어질 수 있었다.
+- 토스 `orderId`는 민감한 값이므로, API 재시도 로그에도 그대로 남지 않게 해야 한다.
+
+**리스크/롤백 포인트**
+- 집계는 공식 토스 체결(`source=toss_order_detail`)끼리만 수행한다. 사용자 수동 입력은 기존처럼 단일 보정 기록으로 유지한다.
+- 체결시각은 여러 공식 매도 중 마지막 체결시각을 대표값으로 사용한다.
+- 로컬 `.env`는 UTF-8로 정리하고 토스 키를 반영했지만, `.gitignore` 대상이라 커밋에는 포함하지 않는다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\trade_review.py stock\toss_api.py stock\backtest.py stock\toss_order_tracker.py
+# OK
+py -m pytest tests/test_trade_review.py tests/test_toss_api.py tests/test_toss_order_tracker.py -q
+# 15 passed
+py -m pytest -q
+# 118 passed
+py main.py --test
+# 테스트 완료
+backfill_closed_recommended_sell_orders("2026-06-11", trade_date=2026-06-12)
+# watching=2, captured=7, updated=3
+resend_noon_feedback_for_rec_date("2026-06-11")
+# sent_ok=True
+```
+
+**Handoff**
+- **Done**: 토스 키 로컬 반영 후 2026-06-11 추천분의 공식 매도 체결을 백필했고, 다중 매도 체결은 평균가/총수량으로 집계되도록 고쳤다.
+- **Not done**: 2026-06-12 오늘 15시 추천 3개는 아직 평가일이 오지 않았다. 다음 실제 거래일 2026-06-15 12시에 평가된다.
+- **Next top 3**: 2026-06-15 오전 `OPEN`+`CLOSED` 추적 로그 확인 / 12시 피드백에서 오늘 추천 3개 모두 평가되는지 확인 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-12
+
 ### 매도 미확인 원인 표시 보강
 
 **변경 파일**
