@@ -33,3 +33,31 @@ def test_plain_text_from_html_removes_known_tags_but_keeps_unknown_angles():
     out = sender._plain_text_from_html("<b>제목</b> 종목<A> &amp; <위험>")
 
     assert out == "제목 종목&lt;A&gt; &amp; &lt;위험&gt;"
+
+
+def test_split_message_keeps_long_korean_text_ordered():
+    text = "긴 문장입니다. " * 900
+
+    chunks = sender._split_message(text)
+
+    assert len(chunks) > 1
+    assert all(len(c) <= sender.SAFE_CHUNK_LEN for c in chunks)
+    assert "".join(chunks) == text
+
+
+def test_splitter_avoids_entity_boundary_when_forced():
+    text = ("A" * (sender.SAFE_CHUNK_LEN - 3)) + "&amp;" + ("B" * 100)
+
+    chunks = sender._split_message(text)
+
+    assert "".join(chunks) == text
+    assert not any(c.endswith("&") or c.endswith("&a") or c.endswith("&am") for c in chunks)
+
+
+def test_split_and_balance_html_keeps_chunks_under_telegram_limit():
+    text = "<b>" + ("추천 종목 복기입니다. " * 900) + "</b>"
+
+    chunks = sender.split_and_balance_html(text)
+
+    assert len(chunks) > 1
+    assert all(len(c) <= sender.MAX_LEN for c in chunks)

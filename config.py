@@ -55,6 +55,14 @@ TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")
 KIWOOM_SECRET_KEY = os.getenv("KIWOOM_SECRET_KEY")
 
+# 토스증권 Open API (토스증권 WTS > Open API에서 발급)
+# 실제 키는 절대 코드에 쓰지 않고 .env 에만 둔다.
+TOSS_CLIENT_ID = os.getenv("TOSS_CLIENT_ID")
+TOSS_CLIENT_SECRET = os.getenv("TOSS_CLIENT_SECRET")
+TOSS_ACCOUNT_SEQ = os.getenv("TOSS_ACCOUNT_SEQ", "")
+TOSS_API_BASE_URL = os.getenv("TOSS_API_BASE_URL", "https://openapi.tossinvest.com")
+SORI_BROKER = os.getenv("SORI_BROKER", "toss").strip().lower()
+
 def _safe_print(text: str):
     """cp949 콘솔에서도 이모지 출력 시 예외를 방지."""
     try:
@@ -78,4 +86,3 @@ def check_config():
         raise ValueError("❌ TELEGRAM_CHAT_ID를 입력해주세요!")
 
     _safe_print("✅ 설정값 확인 완료!")
-

@@ -29,7 +29,7 @@ from news.scheduler_state import save_monthly_report_state as _save_monthly_repo
 from news.scheduler_state import save_today_filter_audit as _save_today_filter_audit
 from news.scheduler_state import save_today_recommendations as _save_today_recommendations
 from news.summarizer import summarize_catchup
-from telegram_bot.sender import send_message, send_message_ok, send_status_alert, _split_message
+from telegram_bot.sender import send_message, send_message_ok, send_status_alert
 from utils.market_calendar import is_market_day
 import pytz
 
@@ -59,14 +59,11 @@ def _plain_text_from_html(text: str) -> str:
 
 async def _send_with_plain_fallback(text: str, *, label: str = "telegram message") -> bool:
     """HTML 전송 실패 시 일반 텍스트로 한 번 더 보낸다."""
-    ok = True
-    for chunk in _split_message(str(text or "")):
-        sent = await _run_sync(send_message_ok, chunk)
-        if not sent:
-            logger.warning("%s HTML 전송 실패 — 일반 텍스트로 재전송", label)
-            sent = await _run_sync(send_message_ok, _plain_text_from_html(chunk))
-        ok = ok and bool(sent)
-    return ok
+    sent = await _run_sync(send_message_ok, str(text or ""))
+    if sent:
+        return True
+    logger.warning("%s HTML 전송 실패 — 일반 텍스트로 재전송", label)
+    return bool(await _run_sync(send_message_ok, _plain_text_from_html(text)))
 
 
 def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
@@ -315,11 +312,12 @@ async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
             if texts:
                 summary = await _run_sync(summarize_catchup, texts)
                 if summary:
-                    chunks = _split_message(f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}")
-                    for chunk in chunks:
-                        if not await _run_sync(send_message_ok, chunk):
-                            logger.error("아침 뉴스 본문 미전달 — job_state 미기록")
-                            return
+                    if not await _send_with_plain_fallback(
+                        f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}",
+                        label="07:00 morning news",
+                    ):
+                        logger.error("아침 뉴스 본문 미전달 — job_state 미기록")
+                        return
                 else:
                     from telegram_bot.sender import send_error_alert
                     await _run_sync(send_error_alert, "아침 뉴스 AI 요약 실패",
@@ -386,14 +384,18 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
     logger.info("[로컬] job_noon_feedback 시작")
     try:
         from stock.backtest import (
-            evaluate_yesterday,
-            generate_learning_report,
+            build_feedback_stock_detail_reports,
+            build_feedback_summary_report,
             diagnose_noon_feedback_empty,
+            evaluate_pending_for_rec_date,
+            get_evaluated_feedback_results_for_rec_date,
+            previous_recommendation_market_day,
         )
+        from stock.toss_order_tracker import mark_auto_trace_failures_for_rec_date
 
         now = datetime.now(tz=_KST)
-        is_monday = now.weekday() == 0
-        day_label = "금요일" if is_monday else "어제"
+        rec_date = previous_recommendation_market_day(now.date()).isoformat()
+        day_label = f"직전 추천 거래일 {rec_date}"
 
         if not await _send_with_plain_fallback(
             f"📋 <b>[12:00 피드백]</b> {day_label} 추천 종목 결과 분석 중..."
@@ -401,10 +403,12 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
             logger.error("12:00 시작 DM 전송 실패 — job_state 미기록")
             return
 
-        days_back = 3 if is_monday else 1
-        results = await _run_sync(evaluate_yesterday, days_back)
+        await _run_sync(mark_auto_trace_failures_for_rec_date, rec_date)
+        results = await _run_sync(evaluate_pending_for_rec_date, rec_date)
         if not results:
-            detail = await _run_sync(diagnose_noon_feedback_empty, days_back)
+            results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date)
+        if not results:
+            detail = await _run_sync(diagnose_noon_feedback_empty, None, rec_date)
             if not await _send_with_plain_fallback(detail, label="12:00 empty feedback"):
                 logger.error("12:00 빈 결과 안내 DM 전송 실패 — job_state 미기록")
                 return
@@ -413,94 +417,26 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
 
         # 종목별 상세 피드백 (복사/재학습용)
         try:
-            from stock.backtest import build_feedback_detail_report
-            detail_report = await _run_sync(build_feedback_detail_report, results)
-            if detail_report:
-                if not await _send_with_plain_fallback(detail_report, label="12:00 detail feedback"):
+            detail_reports = await _run_sync(build_feedback_stock_detail_reports, results)
+            if detail_reports:
+                for detail_report in detail_reports:
+                    if not await _send_with_plain_fallback(detail_report, label="12:00 stock detail feedback"):
+                        logger.error("12:00 종목별 상세 피드백 DM 전송 실패 — job_state 미기록")
+                        return
+            else:
+                logger.error("12:00 종목별 상세 피드백이 비어 있음 — job_state 미기록")
+                return
+            summary_report = await _run_sync(build_feedback_summary_report, results)
+            if summary_report:
+                if not await _send_with_plain_fallback(summary_report, label="12:00 summary feedback"):
                     logger.error("12:00 종목별 상세 피드백 DM 전송 실패 — job_state 미기록")
                     return
             else:
-                logger.error("12:00 종목별 상세 피드백이 비어 있음 — job_state 미기록")
+                logger.error("12:00 요약 피드백이 비어 있음 — job_state 미기록")
                 return
         except Exception as _de:
             logger.error("정오 상세 피드백 생성 실패 — job_state 미기록: %s", _de)
             return
-
-        # 학습 보고서
-        learning = await _run_sync(generate_learning_report, results)
-        if learning:
-            header = f"🎓 <b>[학습 보고서]</b> {day_label} 추천 분석\n\n"
-            full = header + learning
-            await _send_with_plain_fallback(full, label="12:00 learning report")
-
-        # 적응형 가중치 리포트 (공통 점수엔진 학습 상태)
-        try:
-            from stock.backtest import (
-                get_adaptive_weight_adjustments,
-                get_adaptive_weight_adjustments_by_days,
-            )
-            from stock.strategy_score import normalize_weights
-            w = await _run_sync(get_adaptive_weight_adjustments)
-            w7 = await _run_sync(get_adaptive_weight_adjustments_by_days, 7)
-
-            def _fmt_factor(v: float) -> str:
-                pct = (float(v) - 1.0) * 100.0
-                return f"{float(v):.3f} ({pct:+.1f}%)"
-
-            def _fmt_delta(now_v: float, past_v: float) -> str:
-                return f"{(float(now_v) - float(past_v)) * 100:+.1f}%p"
-
-            if _is_adaptive_weight_meaningful(w, w7):
-                nw = normalize_weights(w)
-                await _run_sync(
-                    send_message,
-                    "🧠 <b>[점수표 적응 가중치]</b>\n"
-                    f"- 뉴스: {_fmt_factor(w.get('news', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('news', 1.0), w7.get('news', 1.0))}\n"
-                    f"- 수급: {_fmt_factor(w.get('flow', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('flow', 1.0), w7.get('flow', 1.0))}\n"
-                    f"- 퀀트: {_fmt_factor(w.get('quant', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('quant', 1.0), w7.get('quant', 1.0))}\n"
-                    f"- 테마: {_fmt_factor(w.get('theme', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('theme', 1.0), w7.get('theme', 1.0))}\n"
-                    f"- 학습 표본: 전체 {int(w.get('sample', 0))}건 / 최근7일 {int(w7.get('sample', 0))}건\n\n"
-                    "<b>[오늘 반영 정규화 가중치]</b>\n"
-                    f"- 뉴스 {nw.get('news', 0):.1f} / 수급 {nw.get('flow', 0):.1f} / "
-                    f"퀀트 {nw.get('quant', 0):.1f} / 테마 {nw.get('theme', 0):.1f}\n\n"
-                    "※ 1.000이 기준값, +는 비중 강화 / -는 비중 축소",
-                )
-            else:
-                logger.info("적응 가중치 변화 없음/표본 부족 — 전송 생략")
-        except Exception as _we:
-            logger.warning("적응 가중치 리포트 전송 실패 (계속 진행): %s", _we)
-
-        # 오늘 상승 테마 + 캐치업 후보 (top 3 테마, 각 top 3 종목)
-        try:
-            from stock.theme_mapper import get_rising_themes, find_catch_up_stocks
-            rising = await _run_sync(get_rising_themes, 3.0, 3)
-            if rising:
-                lines = ["\n🔥 <b>[오늘 상승 테마 & 캐치업 후보]</b>"]
-                for theme in rising:
-                    theme_name = html.escape(str(theme.get("keyword", "")), quote=False)
-                    theme_diff = theme.get("diff", 0)
-                    theme_code = theme.get("keyword_idx", "")
-                    lines.append(f"\n#{theme['rank']} {theme_name} <b>{theme_diff:+.1f}%</b>")
-
-                    if theme_code:
-                        catch = await _run_sync(find_catch_up_stocks, theme_code, 10.0)
-                        catch_up = catch.get("catch_up", [])[:3]
-                        if catch_up:
-                            for s in catch_up:
-                                tag = _market_tag(s.get("name", ""), s.get("code", ""), s)
-                                lines.append(
-                                    f"  ↳ {html.escape(str(tag), quote=False)} "
-                                    f"{html.escape(str(s['name']), quote=False)}({html.escape(str(s['code']), quote=False)}) | "
-                                    f"캐치업갭 {s['catch_up_gap']}% | 현재 {s['change_pct']:+.1f}%"
-                                )
-                        else:
-                            lines.append("  ↳ 캐치업 후보 없음")
-                    else:
-                        lines.append("  ↳ 테마 코드 없음")
-
-                await _send_with_plain_fallback("\n".join(lines), label="12:00 theme catchup")
-        except Exception as _te:
-            logger.warning("정오 테마 캐치업 분석 실패 (계속 진행): %s", _te)
 
         _record_job_run("job_noon_feedback")
 
@@ -1092,10 +1028,9 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     f"<b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b>"
                     f" {warning_tag}{price_lock_line}{compact}"
                 )
-                for chunk in _split_message(full):
-                    if not await dispatch(chunk):
-                        logger.error("15:00 승인 추천 전송 실패: %s", tagged_stock_name)
-                        return False
+                if not await dispatch(full):
+                    logger.error("15:00 승인 추천 전송 실패: %s", tagged_stock_name)
+                    return False
                 return True
 
             except Exception as e:
@@ -1600,8 +1535,7 @@ async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> b
             title=f"백테스트 성적표 ({month_key} 월간)",
         ),
     )
-    for chunk in _split_message(report):
-        await _run_sync(send_message, chunk)
+    await _send_with_plain_fallback(report, label="month-end report")
 
     stats = await loop.run_in_executor(
         None,
@@ -1651,8 +1585,7 @@ async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> b
             f"🧠 <b>[월말 AI 상세 보고]</b> {month_key}\n"
             "요청사항: 쉬운 단어로, 끊기지 않게 분할 전송\n\n"
         )
-        for chunk in _split_message(header + ai_report):
-            await _run_sync(send_message, chunk)
+        await _send_with_plain_fallback(header + ai_report, label="month-end AI report")
 
     state["last_sent_month"] = month_key
     state["last_sent_at"] = now_kst.strftime("%Y-%m-%dT%H:%M:%S")
@@ -1712,10 +1645,29 @@ async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
         state = _load_state()
 
 
+async def job_trace_recommended_sells(context: ContextTypes.DEFAULT_TYPE):
+    """장전~정오 전: 직전 추천 종목 SELL orderId 조회 전용 추적."""
+    now = datetime.now(tz=_KST)
+    if not is_market_day(now):
+        return
+    cur = now.time()
+    if cur < time(7, 55) or cur >= time(12, 0):
+        return
+    try:
+        from stock.toss_order_tracker import poll_recommended_sell_orders
+
+        result = await _run_sync(poll_recommended_sell_orders, now)
+        if result.get("captured") or result.get("updated"):
+            logger.info("추천 매도 주문 추적: %s", result)
+    except Exception as e:
+        logger.error("추천 매도 주문 추적 실패: %s", e, exc_info=True)
+
+
 def setup_jobs(application):
     job_queue = application.job_queue
     job_names = [
         "실시간알림",
+        "추천매도추적",
         "놓친스케줄복구",
         "아침뉴스요약",
         "정오피드백",
@@ -1739,6 +1691,13 @@ def setup_jobs(application):
         first=10,
         name="실시간알림",
         job_kwargs={"max_instances": 2, "coalesce": True, "misfire_grace_time": 60},
+    )
+    job_queue.run_repeating(
+        job_trace_recommended_sells,
+        interval=20,
+        first=15,
+        name="추천매도추적",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30},
     )
     job_queue.run_repeating(
         job_missed_schedule_catchup,
@@ -1771,6 +1730,7 @@ def setup_jobs(application):
     logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
     logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
     logger.info(" - 08:00~20:00 실시간 알림 (쇼트스퀴즈만 유지, 2분간격)")
+    logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")
     logger.info(" - 10분마다 누락 스케줄 점검(절전/슬립 복구, boot_catchup와 동일 판정)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")
     logger.info(" - 매일 20:00 휴장일 안내")

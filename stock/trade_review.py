@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Column, Float, Integer, Text, create_engine
+from sqlalchemy import Column, Float, Integer, Text, create_engine, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from stock.data import _norm_stk_cd
@@ -33,6 +33,9 @@ class TradeExecution(Base):
     __table_args__ = {"extend_existing": True}
 
     id = Column(Integer, primary_key=True)
+    rec_date = Column(Text, default="")
+    order_id = Column(Text, default="")
+    trace_status = Column(Text, default="")
     source = Column(Text, default="manual")
     account = Column(Text, default="")
     trade_date = Column(Text, nullable=False)
@@ -50,7 +53,14 @@ class TradeExecution(Base):
 
 
 def _ensure_tables() -> None:
-    Base.metadata.create_all(_get_engine())
+    engine = _get_engine()
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        cols = conn.execute(text("PRAGMA table_info(trade_executions)")).fetchall()
+        names = {str(c[1]) for c in cols}
+        for col in ("rec_date", "order_id", "trace_status"):
+            if col not in names:
+                conn.execute(text(f"ALTER TABLE trade_executions ADD COLUMN {col} TEXT DEFAULT ''"))
 
 
 def normalize_side(side: str) -> str:
@@ -99,6 +109,9 @@ def normalize_execution(payload: dict) -> dict:
         raise ValueError("체결수량이 없습니다.")
 
     return {
+        "rec_date": str(payload.get("rec_date") or "")[:10],
+        "order_id": str(payload.get("order_id") or payload.get("orderId") or ""),
+        "trace_status": str(payload.get("trace_status") or ""),
         "source": str(payload.get("source") or "manual"),
         "account": str(payload.get("account") or ""),
         "trade_date": str(payload.get("trade_date") or executed_at.date().isoformat()),
@@ -121,6 +134,22 @@ def record_execution(payload: dict) -> int:
     row = normalize_execution(payload)
     session = SessionLocal()
     try:
+        if row.get("order_id"):
+            existing = (
+                session.query(TradeExecution)
+                .filter(
+                    TradeExecution.order_id == row["order_id"],
+                    TradeExecution.stock_code == row["stock_code"],
+                    TradeExecution.side == row["side"],
+                )
+                .first()
+            )
+            if existing:
+                for key, value in row.items():
+                    setattr(existing, key, value)
+                existing.created_at = datetime.now().isoformat(timespec="seconds")
+                session.commit()
+                return int(existing.id)
         rec = TradeExecution(
             **row,
             created_at=datetime.now().isoformat(timespec="seconds"),
@@ -133,6 +162,103 @@ def record_execution(payload: dict) -> int:
         raise
     finally:
         session.close()
+
+
+def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dict | None:
+    """추천일+종목의 매도 체결을 공식 Toss 기록 우선으로 반환한다."""
+    _ensure_tables()
+    code = _norm_stk_cd(str(stock_code or ""))
+    rdate = str(rec_date or "")[:10]
+    if not code or not rdate:
+        return None
+    session = SessionLocal()
+    try:
+        rows = (
+            session.query(TradeExecution)
+            .filter(
+                TradeExecution.rec_date == rdate,
+                TradeExecution.stock_code == code,
+                TradeExecution.side == "SELL",
+            )
+            .all()
+        )
+        if not rows:
+            return None
+        priority = {
+            "toss_order_detail": 0,
+            "manual_user_confirmed": 1,
+        }
+        rows.sort(key=lambda r: (priority.get(str(r.source or ""), 9), r.id or 0))
+        r = rows[0]
+        return {
+            "id": r.id,
+            "rec_date": r.rec_date,
+            "order_id": r.order_id or "",
+            "trace_status": r.trace_status or "",
+            "source": r.source or "",
+            "account": r.account or "",
+            "trade_date": r.trade_date,
+            "executed_at": r.executed_at,
+            "stock_code": r.stock_code,
+            "stock_name": r.stock_name or "",
+            "side": r.side,
+            "qty": int(r.qty or 0),
+            "price": float(r.price or 0),
+            "fee": float(r.fee or 0),
+            "tax": float(r.tax or 0),
+            "memo": r.memo or "",
+            "raw_json": r.raw_json or "{}",
+        }
+    finally:
+        session.close()
+
+
+def has_official_sell_execution(rec_date: str, stock_code: str) -> bool:
+    _ensure_tables()
+    code = _norm_stk_cd(str(stock_code or ""))
+    rdate = str(rec_date or "")[:10]
+    if not code or not rdate:
+        return False
+    session = SessionLocal()
+    try:
+        return bool(
+            session.query(TradeExecution)
+            .filter(
+                TradeExecution.rec_date == rdate,
+                TradeExecution.stock_code == code,
+                TradeExecution.side == "SELL",
+                TradeExecution.source == "toss_order_detail",
+            )
+            .first()
+        )
+    finally:
+        session.close()
+
+
+def record_manual_sell_for_recommendation(
+    *,
+    rec_date: str,
+    stock_code: str,
+    executed_at: str,
+    price: float,
+    qty: int,
+    stock_name: str = "",
+) -> int:
+    """자동 추적 실패 시에만 쓰는 사용자 확인 매도 기록."""
+    return record_execution(
+        {
+            "rec_date": rec_date,
+            "source": "manual_user_confirmed",
+            "trace_status": "MANUAL_AFTER_AUTO_TRACE_FAILED",
+            "code": stock_code,
+            "name": stock_name,
+            "side": "SELL",
+            "qty": qty,
+            "price": price,
+            "executed_at": executed_at,
+            "memo": "자동 매도 추적 실패: 사용자가 직접 입력함",
+        }
+    )
 
 
 def calculate_sell_quality(

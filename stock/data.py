@@ -1,7 +1,7 @@
 # stock/data.py
-# 국내 주식 데이터 수집 — 키움 REST API 기반
+# 국내 주식 데이터 수집 — 토스 Open API 우선 + 기존 소스 fallback
 #
-# 키움 API 우선, 실패 시 기존 소스(pykrx/FDR/네이버) fallback
+# 토스 API 우선, 실패 시 키움/기존 소스(pykrx/FDR/네이버) fallback
 # 외부 인터페이스(함수명/반환값) 유지 → analyzer.py, backtest.py, screener.py 호환
 
 import logging
@@ -19,6 +19,17 @@ _TTL_SHORT = 60.0
 _ohlcv_cache: dict[tuple[str, int], tuple[float, pd.DataFrame]] = {}
 _fund_cache: dict[str, tuple[float, dict]] = {}
 _investor_cache: dict[tuple[str, int], tuple[float, dict]] = {}
+
+try:
+    from stock import toss_api as toss
+    _TOSS = toss.is_configured()
+    _TOSS_FIRST = _TOSS and os.environ.get("SORI_BROKER", "toss").strip().lower() != "kiwoom"
+    if _TOSS_FIRST:
+        logger.info("토스증권 Open API 우선 사용")
+except ImportError:
+    toss = None
+    _TOSS = False
+    _TOSS_FIRST = False
 
 
 def _ttl_short() -> float:
@@ -107,12 +118,56 @@ def _load_ticker_map() -> dict:
 def get_market_type(code: str) -> str:
     """종목코드 → 'KOSPI' / 'KOSDAQ' / 'UNKNOWN' 반환."""
     code6 = _norm_stk_cd(code)
+    if _TOSS_FIRST and code6:
+        try:
+            info = toss.get_stock_info(code6)
+            raw = str(
+                info.get("market")
+                or info.get("exchange")
+                or info.get("marketType")
+                or info.get("stockMarket")
+                or ""
+            ).upper()
+            if "KOSPI" in raw or "KSE" in raw:
+                return "KOSPI"
+            if "KOSDAQ" in raw or "KQ" in raw:
+                return "KOSDAQ"
+            if raw:
+                return raw
+        except Exception as e:
+            logger.debug("토스 종목 시장 조회 실패 (%s): %s", code6, e)
     return _load_stock_master()[1].get(code6, "UNKNOWN")
 
 
 def is_nxt_eligible(code: str) -> bool:
     """NXT(넥스트레이드) 거래 가능 종목인지."""
     code6 = _norm_stk_cd(code)
+    if _TOSS_FIRST and code6:
+        try:
+            info = toss.get_stock_info(code6)
+            for key in (
+                "nxt",
+                "isNxt",
+                "nxtSupported",
+                "isNxtSupported",
+                "nxtEnabled",
+                "nxtTradable",
+            ):
+                if key in info:
+                    return bool(info.get(key))
+            markets = (
+                info.get("markets")
+                or info.get("availableMarkets")
+                or info.get("tradingMarkets")
+                or info.get("sessions")
+                or []
+            )
+            if isinstance(markets, str):
+                return "NXT" in markets.upper()
+            if isinstance(markets, list):
+                return any("NXT" in str(x).upper() for x in markets)
+        except Exception as e:
+            logger.debug("토스 NXT 여부 조회 실패 (%s): %s", code6, e)
     return code6 in _load_stock_master()[2]
 
 
@@ -144,6 +199,13 @@ def resolve_code(query: str) -> tuple[str, str]:
     query = query.strip()
     if query.isdigit() and len(query) == 6:
         code = query
+        if _TOSS_FIRST:
+            try:
+                name = toss.code_to_name(code)
+                if name and name != code:
+                    return code, name
+            except Exception as e:
+                logger.debug("토스 종목명 조회 실패 (%s): %s", code, e)
         if _KIWOOM:
             name = kw.code_to_name(code)
             if name != code:
@@ -176,7 +238,17 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
     if cached and now - cached[0] < _ttl_short():
         return cached[1].copy()
 
-    # 키움 API 우선 (워크포워드 대량 일봉: SORI_WALKFORWARD_OHLCV=pykrx 로 키움 스킵 가능)
+    # 토스 API 우선 (워크포워드 대량 일봉: SORI_WALKFORWARD_OHLCV=pykrx 로 외부 API 스킵 가능)
+    if _TOSS_FIRST and os.environ.get("SORI_WALKFORWARD_OHLCV") != "pykrx":
+        try:
+            df = toss.get_ohlcv_df(code6, days)
+            if df is not None and not df.empty:
+                _ohlcv_cache[ck] = (now, df.copy())
+                return df
+        except Exception as e:
+            logger.warning("토스 OHLCV 실패 (%s): %s — fallback", code6, e)
+
+    # 키움 API fallback
     if _KIWOOM and os.environ.get("SORI_WALKFORWARD_OHLCV") != "pykrx":
         try:
             df = kw.get_ohlcv_df(code6, days)
@@ -518,6 +590,12 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
 
 def _extract_ymd_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
     s = str(time_str or "").strip()
+    if "T" in s:
+        try:
+            ts = pd.Timestamp(s)
+            return ts.strftime("%Y%m%d"), ts.hour * 100 + ts.minute
+        except Exception:
+            pass
     if len(s) >= 12 and s.isdigit():
         try:
             return s[:8], int(s[8:10]) * 100 + int(s[10:12])
@@ -534,7 +612,29 @@ def _extract_ymd_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
 def get_price_at_kst_hhmm(code: str, target_dt: datetime) -> int | None:
     """지정 KST 시각의 직전 1분봉 종가(예: 15:00) 조회."""
     code6 = _norm_stk_cd(code)
-    if not code6 or not _KIWOOM:
+    if not code6:
+        return None
+    if _TOSS_FIRST:
+        try:
+            rows = toss.get_minute_chart_for_date(code6, target_dt.date())
+            target_hhmm = target_dt.hour * 100 + target_dt.minute
+            best_hhmm = -1
+            best_price = None
+            for item in rows or []:
+                ymd, hhmm = _extract_ymd_hhmm(item.get("time"))
+                if hhmm is None or hhmm > target_hhmm:
+                    continue
+                close = int(float(item.get("close") or 0))
+                if close <= 0:
+                    continue
+                if hhmm >= best_hhmm:
+                    best_hhmm = hhmm
+                    best_price = close
+            if best_price:
+                return best_price
+        except Exception as e:
+            logger.warning("토스 HHMM 가격 조회 실패 (%s): %s — fallback", code6, e)
+    if not _KIWOOM:
         return None
     try:
         base_dt = target_dt.strftime("%Y%m%d")
@@ -627,6 +727,15 @@ def get_realtime_price(code: str) -> dict:
         logger.debug("get_realtime_price: %s → %s (KRX 6자리)", code, code6)
 
     # 키움 API 우선 (본장 6자리 — 네이버/사용자 HTS 가격과 일치)
+    if _TOSS_FIRST:
+        try:
+            result = toss.get_current_price(code6)
+            if result.get("price"):
+                return result
+        except Exception as e:
+            logger.warning("토스 현재가 실패 (%s): %s — fallback", code6, e)
+
+    # 키움 API fallback (본장 6자리 — 네이버/사용자 HTS 가격과 일치)
     if _KIWOOM:
         try:
             result = kw.get_current_price(code6)

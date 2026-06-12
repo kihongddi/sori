@@ -91,6 +91,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/runtestsquick — 빠른 테스트\n"
         "/runtestsfull — 전체 테스트\n"
         "/report — 백테스트 성적표(최근 7일)\n"
+        "/sell — 자동 추적 실패 매도 보정 입력\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
         "/token — AI 토큰 사용량\n"
         "/help — 전체 명령어 안내\n\n"
@@ -519,6 +520,100 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 성적표 조회 오류: {e}")
 
 
+async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /sell 005930 2026-06-12 08:07 72100 3
+    자동 orderId 추적 실패 때만 쓰는 수동 매도 보정 입력.
+    """
+    if not await _check_command_cooldown(update, "/sell", _DEFAULT_COMMAND_COOLDOWN_SEC):
+        return
+    args = list(context.args or [])
+    if len(args) != 5:
+        await update.message.reply_text(
+            "형식: /sell 005930 2026-06-12 08:07 72100 3\n"
+            "자동 매도 추적 실패 종목에만 입력할 수 있어요."
+        )
+        return
+
+    code_raw, date_s, time_s, price_s, qty_s = args
+    code = _base_stock_code(code_raw)
+    if not _is_korean_stock_code(code):
+        await update.message.reply_text("종목코드는 6자리 숫자로 입력해 주세요.")
+        return
+
+    try:
+        sell_dt = datetime.fromisoformat(f"{date_s}T{time_s}:00+09:00")
+        price = float(price_s.replace(",", ""))
+        qty = int(float(qty_s.replace(",", "")))
+    except Exception:
+        await update.message.reply_text("날짜/시간/가격/수량 형식을 확인해 주세요.")
+        return
+    if price <= 0 or qty <= 0:
+        await update.message.reply_text("매도가와 수량은 0보다 커야 합니다.")
+        return
+
+    try:
+        from stock.backtest import get_recommendations_by_date, previous_market_day
+        from stock.toss_order_tracker import get_trace_state_for_symbol
+        from stock.trade_review import (
+            get_sell_execution_for_recommendation,
+            has_official_sell_execution,
+            record_manual_sell_for_recommendation,
+        )
+
+        rec_date = previous_market_day(sell_dt.date()).isoformat()
+        recs = get_recommendations_by_date(datetime.fromisoformat(rec_date).date())
+        rec_map = {
+            _base_stock_code(str(r.get("code") or r.get("stock_code") or "")): r
+            for r in recs
+        }
+        if code not in rec_map:
+            await update.message.reply_text(
+                f"거부: {code}는 직전 추천 거래일 {rec_date} 추천 종목이 아닙니다."
+            )
+            return
+        trace_state = get_trace_state_for_symbol(rec_date, code)
+        if trace_state.get("status") != "AUTO_TRACE_FAILED":
+            await update.message.reply_text(
+                f"거부: {code}는 아직 AUTO_TRACE_FAILED 상태가 아닙니다. "
+                "수동 입력은 자동 추적 실패 종목에만 허용합니다."
+            )
+            return
+        if has_official_sell_execution(rec_date, code):
+            await update.message.reply_text(
+                f"거부: {code}는 이미 토스 공식 체결 기록이 있어 수동 입력하지 않습니다."
+            )
+            return
+        existing = get_sell_execution_for_recommendation(rec_date, code)
+        if existing:
+            await update.message.reply_text(
+                f"거부: {code}는 이미 매도 기록이 있습니다. 중복 저장하지 않습니다."
+            )
+            return
+
+        row_id = record_manual_sell_for_recommendation(
+            rec_date=rec_date,
+            stock_code=code,
+            stock_name=str(rec_map[code].get("name") or ""),
+            executed_at=sell_dt.isoformat(timespec="seconds"),
+            price=price,
+            qty=qty,
+        )
+        warning = (
+            "⚠️ <b>자동 매도 추적 실패: 사용자가 직접 입력함</b>\n"
+            f"- 추천일: {rec_date}\n"
+            f"- 종목: {html.escape(str(rec_map[code].get('name') or code), quote=False)} ({code})\n"
+            f"- 입력 매도: {sell_dt.strftime('%Y-%m-%d %H:%M')} / {price:,.0f}원 / {qty}주\n"
+            "- 점검 후보: 추적 주기, 토스 OPEN 주문 응답, 시장가 즉시체결 여부"
+        )
+        send_message(warning)
+        await update.message.reply_text(
+            f"저장 완료(row {row_id}). 이 입력은 정상 흐름이 아니라 자동 추적 실패 보정으로 기록됐습니다."
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ /sell 저장 실패: {e}")
+
+
 # ─────────────────────────────────────────
 # 일반 메시지 핸들러
 # ─────────────────────────────────────────
@@ -600,6 +695,7 @@ def run_bot(token=None):
         app.add_handler(CommandHandler("runtestsquick", runtests_quick_command))
         app.add_handler(CommandHandler("runtestsfull", runtests_full_command))
         app.add_handler(CommandHandler("report", report_command))
+        app.add_handler(CommandHandler("sell", sell_command))
         app.add_handler(CommandHandler("theme", theme_command))
         app.add_handler(CommandHandler("token", token_command))
         app.add_handler(CommandHandler("help", help_command))
@@ -625,6 +721,7 @@ def run_bot(token=None):
                 BotCommand("runtestsfull", "전체 테스트"),
                 BotCommand("restart", "봇 재시작"),
                 BotCommand("report", "백테스트 성적표(최근 7일)"),
+                BotCommand("sell", "자동 추적 실패 매도 보정 입력"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
                 BotCommand("token", "AI 토큰 사용량"),
                 BotCommand("help", "전체 명령어 안내"),

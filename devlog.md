@@ -2,6 +2,58 @@
 
 ---
 
+## 2026-06-12
+
+### 토스 API 우선 전환 및 추천 매도 추적 재설계
+
+**변경 파일**
+- `config.py` — 토스 API 환경변수(`TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`, `TOSS_ACCOUNT_SEQ`, `TOSS_API_BASE_URL`, `SORI_BROKER`)를 추가.
+- `main.py` — 토스 계정/토큰 관련 설정명이 로그에 노출되지 않도록 마스킹 목록에 추가.
+- `stock/toss_api.py` — 토스 REST 클라이언트 신규 추가. 토큰 발급/갱신, 계좌 헤더, 429 재시도, 오류 파싱, 로그 마스킹, 시세/캔들/계좌/주문 조회를 담당.
+- `stock/data.py` — 현재가, 종목 정보, NXT 여부, 일봉/분봉 조회를 토스 우선으로 전환하고 기존 키움/공개 데이터는 fallback으로 유지.
+- `stock/toss_order_tracker.py` — 직전 추천 거래일의 추천 종목 SELL 주문만 `orderId` 기준으로 추적하는 읽기 전용 추적기 추가.
+- `stock/trade_review.py` — 공식 토스 체결과 사용자 확인 수동 입력을 구분해 저장하도록 실행 기록 스키마 확장.
+- `stock/backtest.py` — 직전/다음 실제 거래일 계산, NXT 08:00~08:10 / KRX 09:00~09:10 평가, 실제 매도 체결 기반 12시 피드백, 종목별 상세 메시지와 짧은 요약 메시지 생성 추가.
+- `news/scheduler.py` — 12시 피드백을 직전 추천 거래일 기준으로 재구성하고, 추천 매도 주문 추적 잡을 장전~정오 전 주기로 등록.
+- `telegram_bot/bot.py` — 자동 추적 실패(`AUTO_TRACE_FAILED`) 종목에 한해서만 `/sell 종목코드 날짜 시간 가격 수량` 수동 보정 입력을 허용.
+- `telegram_bot/sender.py` — 모든 전송 경로가 같은 안전 splitter를 쓰도록 교체하고, 긴 한글/HTML/특수문자 메시지 분할 안정성을 보강.
+- `tests/test_sender.py`, `tests/test_trade_review.py`, `tests/test_toss_api.py`, `tests/test_toss_order_tracker.py`, `tests/test_backtest_trading_days.py` — 토스 클라이언트, 주문 추적, 거래일 계산, 텔레그램 분할, 수동 입력 저장 검증 추가/보강.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자는 토스증권으로 실제 매매하므로, 가능한 조회 기능은 토스 API를 먼저 쓰는 편이 실제 매도 시간/가격/수량 확인에 가장 가깝다.
+- 추천 종목 외 매매까지 억지로 추적하면 `orderId`를 놓쳤을 때 근거 없는 추정 기록이 생길 수 있어, 추적 범위를 전날 15:00 추천 종목으로 제한했다.
+- 보유 수량 변화만 보고 매수/매도를 만든 기록은 신뢰하기 어렵다. 이번 패치에서는 공식 `orderId` 체결 정보가 없으면 채점을 보류하고, 장애 상황에만 사용자가 직접 입력하도록 했다.
+- 월요일/공휴일 다음날 12시 피드백 누락은 단순 `days_back` 방식이 실제 거래일을 모르는 데서 생긴 문제라, 직전 추천 거래일 탐색 방식으로 바꿨다.
+- 긴 텔레그램 문장이 잘리는 문제는 메시지를 보내는 곳마다 분할 방식이 달랐던 것이 원인이 될 수 있어, 전송 분할 경로를 하나로 통일했다.
+
+**리스크/롤백 포인트**
+- 작업 전 백업 완료: 브랜치 `codex/toss-api-migration`, 태그 `backup/pre-toss-migration-2026-06-12`, 번들 `../sori-backups/sori-pre-toss-20260612.bundle`, 전체 폴더 `../sori-backups/sori-pre-toss-20260612/`.
+- 코드만 되돌릴 때는 봇 종료 후 `git reset --hard backup/pre-toss-migration-2026-06-12`를 사용한다.
+- 완전히 되돌릴 때는 봇 종료 후 `../sori-backups/sori-pre-toss-20260612/` 폴더를 현재 프로젝트 폴더로 복원한다.
+- 토스 API 키는 코드에 쓰지 않았다. 대화에 노출된 기존 키는 재발급 후 `.env`에만 넣어야 한다.
+- 자동 주문 실행은 연결하지 않았다. 이번 변경은 주문/체결 조회와 수동 보정 입력까지만 담당한다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile config.py main.py telegram_bot\sender.py telegram_bot\bot.py news\scheduler.py stock\toss_api.py stock\toss_order_tracker.py stock\trade_review.py stock\backtest.py stock\data.py
+# OK
+py -m pytest -q
+# 114 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- config.py main.py news/scheduler.py stock/backtest.py stock/data.py stock/trade_review.py telegram_bot/bot.py telegram_bot/sender.py tests/test_sender.py tests/test_trade_review.py stock/toss_api.py stock/toss_order_tracker.py tests/test_backtest_trading_days.py tests/test_toss_api.py tests/test_toss_order_tracker.py
+# OK
+```
+
+**Handoff**
+- **Done**: 토스 API 읽기 전용 클라이언트, 추천 종목 전용 `orderId` 추적, 자동 추적 실패 수동 `/sell` 보정, 실제 거래일 기준 12시 피드백, 텔레그램 공통 splitter를 구현했다.
+- **Not done**: 토스 실계좌 키로 실제 API 응답을 호출하는 운영 검증은 하지 않았다. 대화에 노출된 키 재발급 후 `.env` 설정이 필요하다.
+- **Next top 3**: 토스 키 재발급 및 `.env` 반영 / 장전~정오 실제 `orderId` 추적 로그 확인 / 다음 12시 피드백에서 종목별 상세 메시지와 최종 요약 수신 확인.
+
+---
+
 ## 2026-06-09
 
 ### 저우선순위 텔레그램 기능 3종 아카이브 비활성화

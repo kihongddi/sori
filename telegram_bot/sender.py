@@ -18,7 +18,7 @@ logger = logging.getLogger("sori.sender")
 
 MAX_LEN = 4096
 # HTML 태그 균형(close/reopen)으로 길이가 늘어나는 것을 고려한 안전 분할 길이
-SAFE_CHUNK_LEN = 3500
+SAFE_CHUNK_LEN = 3200
 
 # 텔레그램 HTML 태그 중 chunk 경계에서 균형을 맞춰야 하는 태그
 _BALANCE_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "tg-spoiler", "code", "pre"}
@@ -67,26 +67,77 @@ def _get_open_tags(text: str) -> list[str]:
     return open_tags
 
 
+def _safe_cut_index(text: str, limit: int) -> int:
+    """HTML tag/entity 중간을 피한 hard-cut 위치."""
+    if len(text) <= limit:
+        return len(text)
+    cut = max(1, min(limit, len(text)))
+    last_lt = text.rfind("<", 0, cut)
+    last_gt = text.rfind(">", 0, cut)
+    if last_lt > last_gt and last_lt > 0:
+        cut = last_lt
+    last_amp = text.rfind("&", 0, cut)
+    last_semi = text.rfind(";", 0, cut)
+    if last_amp > last_semi and last_amp > 0:
+        cut = last_amp
+    return max(1, cut)
+
+
+def _split_long_piece(piece: str, limit: int = SAFE_CHUNK_LEN) -> list[str]:
+    """긴 한 줄을 문장/공백 경계 우선으로 자른다."""
+    out: list[str] = []
+    rest = str(piece or "")
+    boundaries = (
+        "\n\n",
+        "\n",
+        ". ",
+        "! ",
+        "? ",
+        "。 ",
+        "！ ",
+        "？ ",
+        "다. ",
+        "요. ",
+        "죠. ",
+        "니다. ",
+        " ",
+        ",",
+        "，",
+    )
+    while len(rest) > limit:
+        split_at = -1
+        for marker in boundaries:
+            idx = rest.rfind(marker, 0, limit + 1)
+            if idx >= int(limit * 0.45):
+                split_at = idx + len(marker)
+                break
+        if split_at <= 0:
+            split_at = _safe_cut_index(rest, limit)
+        out.append(rest[:split_at])
+        rest = rest[split_at:]
+    if rest:
+        out.append(rest)
+    return out
+
+
 def _split_message(text: str) -> list[str]:
-    """안전 길이 기준으로 줄 단위 분할 (원문 무손실)."""
+    """한 splitter: 줄/문단/문장 경계를 우선하는 Telegram 안전 분할."""
+    text = str(text or "")
     if len(text) <= SAFE_CHUNK_LEN:
-        return [text]
-    chunks = []
+        return [text] if text else []
+    chunks: list[str] = []
     current = ""
-    for line in text.splitlines(keepends=True):
-        # 줄 하나가 안전 길이보다 긴 경우 강제 분할 (문자 유실 없이)
-        while len(line) > SAFE_CHUNK_LEN:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.append(line[:SAFE_CHUNK_LEN])
-            line = line[SAFE_CHUNK_LEN:]
-        if len(current) + len(line) > SAFE_CHUNK_LEN:
-            if current:
-                chunks.append(current)
-            current = line
-        else:
-            current += line
+    for piece in text.splitlines(keepends=True):
+        parts = _split_long_piece(piece) if len(piece) > SAFE_CHUNK_LEN else [piece]
+        for part in parts:
+            if len(current) + len(part) > SAFE_CHUNK_LEN:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                if len(part) > SAFE_CHUNK_LEN:
+                    chunks.extend(_split_long_piece(part))
+                    continue
+            current += part
     if current:
         chunks.append(current)
     return chunks
@@ -111,12 +162,9 @@ def split_and_balance_html(text: str) -> list[str]:
         if open_at_end:
             chunk = chunk + "".join(f"</{t}>" for t in reversed(open_at_end))
 
-        # 태그 균형으로 길이가 4096을 넘는 경우를 대비한 최종 안전 분할
+        # 태그 균형으로 길이가 제한을 넘는 경우에도 같은 splitter만 사용한다.
         if len(chunk) > MAX_LEN:
-            start = 0
-            while start < len(chunk):
-                balanced.append(chunk[start:start + MAX_LEN])
-                start += MAX_LEN
+            balanced.extend(_split_message(chunk))
             carry_over = []
             continue
 

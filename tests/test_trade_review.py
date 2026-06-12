@@ -52,6 +52,27 @@ def test_normalize_execution_accepts_korean_sell_side():
     assert row["price"] == 70100.0
 
 
+def test_normalize_execution_preserves_toss_trace_fields():
+    row = normalize_execution(
+        {
+            "rec_date": "2026-06-11",
+            "orderId": "ord_123",
+            "trace_status": "FILLED",
+            "source": "toss_order_detail",
+            "code": "005930",
+            "side": "SELL",
+            "qty": "2",
+            "price": "72100",
+            "executed_at": "2026-06-12T08:07:00+09:00",
+        }
+    )
+
+    assert row["rec_date"] == "2026-06-11"
+    assert row["order_id"] == "ord_123"
+    assert row["trace_status"] == "FILLED"
+    assert row["source"] == "toss_order_detail"
+
+
 def test_review_sell_execution_adds_plan_discipline_summary():
     out = review_sell_execution(
         {

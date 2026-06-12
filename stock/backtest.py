@@ -27,6 +27,7 @@ from sqlalchemy.orm import declarative_base
 from pathlib import Path
 
 from stock.data import _norm_stk_cd
+from utils.market_calendar import is_market_day
 
 Base = declarative_base()
 
@@ -66,11 +67,37 @@ def _kst_today() -> date:
 
 
 def _next_weekday(d: date) -> date:
-    """주말을 건너뛴 다음 평일 날짜를 반환한다."""
+    """호환용 이름. 실제 다음 거래일(주말+공휴일 제외)을 반환한다."""
+    return next_market_day(d)
+
+
+def _market_day_dt(d: date) -> datetime:
+    return _KST.localize(datetime.combine(d, datetime.min.time()).replace(hour=12))
+
+
+def next_market_day(d: date) -> date:
+    """다음 실제 거래일을 반환한다."""
     cur = d + timedelta(days=1)
-    while cur.weekday() >= 5:  # 5=토, 6=일
+    for _ in range(20):
+        if is_market_day(_market_day_dt(cur)):
+            return cur
         cur += timedelta(days=1)
-    return cur
+    raise RuntimeError(f"next market day not found after {d.isoformat()}")
+
+
+def previous_market_day(d: date) -> date:
+    """직전 실제 거래일을 반환한다."""
+    cur = d - timedelta(days=1)
+    for _ in range(20):
+        if is_market_day(_market_day_dt(cur)):
+            return cur
+        cur -= timedelta(days=1)
+    raise RuntimeError(f"previous market day not found before {d.isoformat()}")
+
+
+def previous_recommendation_market_day(base_date: date | None = None) -> date:
+    """정오 피드백에서 평가할 직전 추천 거래일."""
+    return previous_market_day(base_date or _kst_today())
 
 
 def _ensure_tables():
@@ -449,11 +476,13 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
     """evaluate_yesterday() 결과 list[dict] 와 동일 키 — DB에 저장된 T+1 값 사용."""
     e = float(rec.entry_price or 0)
     min_pct = (
-        round(((rec.t1_low or 0) - e) / e * 100, 2) if e > 0 else 0.0
+        round((float(rec.t1_low) - e) / e * 100, 2)
+        if e > 0 and rec.t1_low is not None
+        else None
     )
     t1m = f"참고: {rec.t1_marks_method}" if rec.t1_marks_method else "T+1 (DB)"
     code_disp = _norm_stk_cd(str(rec.stock_code or "")) or str(rec.stock_code or "")
-    return {
+    result = {
         "code": code_disp,
         "name": rec.stock_name,
         "bucket": rec.bucket,
@@ -490,6 +519,60 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
             rec.trading_hours_json, rec.stock_code
         ),
     }
+    return _attach_sell_execution_to_feedback(result)
+
+
+def _attach_sell_execution_to_feedback(result: dict) -> dict:
+    """공식/수동 매도 체결을 피드백 결과에 붙인다."""
+    out = dict(result)
+    entry = _optional_float(out.get("entry")) or 0.0
+    mark_price = _optional_float(out.get("t1_marks"))
+    potential = _optional_float(out.get("return_pct"))
+    out["potential_return_pct"] = potential
+    out["sell_execution"] = None
+    out["sell_source_label"] = ""
+    out["actual_sell_price"] = None
+    out["actual_sell_qty"] = None
+    out["actual_sell_at"] = ""
+    out["actual_return_pct"] = None
+    out["high_miss_pct"] = None
+    out["high_miss_amount"] = None
+
+    try:
+        from stock.trade_review import get_sell_execution_for_recommendation
+
+        execution = get_sell_execution_for_recommendation(
+            str(out.get("rec_date") or "")[:10],
+            str(out.get("code") or ""),
+        )
+    except Exception as e:
+        logger.warning("매도 체결 연결 실패 (%s): %s", out.get("code"), e)
+        execution = None
+
+    if not execution:
+        out["return_pct"] = None
+        out["outcome"] = "보류"
+        out["sell_status"] = "매도 미확인 / 채점 보류"
+        return out
+
+    sell_price = _optional_float(execution.get("price")) or 0.0
+    actual_return = round((sell_price - entry) / entry * 100, 2) if entry > 0 and sell_price > 0 else None
+    if mark_price and sell_price > 0:
+        out["high_miss_pct"] = round((float(mark_price) - sell_price) / float(mark_price) * 100, 2)
+        out["high_miss_amount"] = round(float(mark_price) - sell_price, 2)
+
+    source = str(execution.get("source") or "")
+    source_label = "토스 공식 체결" if source == "toss_order_detail" else "사용자 직접 입력"
+    out["sell_execution"] = execution
+    out["sell_source_label"] = source_label
+    out["actual_sell_price"] = sell_price
+    out["actual_sell_qty"] = int(execution.get("qty") or 0)
+    out["actual_sell_at"] = str(execution.get("executed_at") or "")
+    out["actual_return_pct"] = actual_return
+    out["return_pct"] = actual_return
+    out["outcome"] = _result_outcome(actual_return, out.get("hit_stop"))
+    out["sell_status"] = source_label
+    return out
 
 
 def get_evaluated_feedback_results_for_rec_date(rec_date_iso: str) -> list[dict]:
@@ -516,13 +599,19 @@ def get_evaluated_feedback_results_for_rec_date(rec_date_iso: str) -> list[dict]
         session.close()
 
 
-def diagnose_noon_feedback_empty(days_back: int) -> str:
+def diagnose_noon_feedback_empty(days_back: int | None = 1, rec_date_iso: str | None = None) -> str:
     """
     evaluate_yesterday() 결과가 비었을 때 사용자용 안내 문구 (원인 구분).
     """
-    kst = _kst_today()
-    target_date = kst - timedelta(days=days_back)
-    target = target_date.isoformat()
+    if rec_date_iso:
+        target = str(rec_date_iso)[:10]
+    else:
+        kst = _kst_today()
+        if days_back is None:
+            target = previous_recommendation_market_day(kst).isoformat()
+        else:
+            target_date = kst - timedelta(days=days_back)
+            target = target_date.isoformat()
     sync_recommendations_from_json_for_date(target)
     _ensure_tables()
     session = SessionLocal()
@@ -597,7 +686,7 @@ def diagnose_noon_feedback_empty(days_back: int) -> str:
             except Exception:
                 pass
         return (
-            f"📋 <b>[피드백]</b> 추천일 <b>{target}</b> (전 거래일 15:00쯤 확정된 건)이 DB·JSON에 없습니다.\n"
+            f"📋 <b>[피드백]</b> 직전 추천 거래일 <b>{target}</b> 추천 없음/DB 없음.\n"
             "그날에 AI 승인으로 추천이 나갔는지, DB 기록이 실패하지 않았는지 sori.log 를 봐 주세요."
             f"{audit_line}{jline}{explain_dates}"
         )
@@ -619,75 +708,115 @@ def _eval_t1_prices_for_rec(
     ohlcv_as_of: date | None = None,
 ) -> dict | None:
     """
-    T+1 09:00~10:00 구간 기준으로 수익·장중 max/min 계산. 실패 시 None.
-    - 1분봉 우선, 실패 시 60분봉(09시 봉) fallback
+    T+1 장초반 구간 기준으로 수익·장중 max/min 계산.
+    - NXT: 08:00~08:10 고가
+    - KRX: 09:00~09:10 고가
+    - 분봉이 없으면 일봉 fallback으로 점수를 만들지 않고 보류한다.
     - 시작가는 진입가로 고정 (요청 반영: 진입가=시작가)
-    - ohlcv_as_of: 과거 시뮬(워크포워드)일 때만 지정. 그날까지 잘린 일봉으로 eval_date 봉을 찾는다.
-      T+1 고·저·종은 가능하면 **분봉(09:00~10:00)** 을 쓰고, 없을 때만 일봉으로 둔다.
     """
-    from stock.data import get_ohlcv, get_ohlcv_as_of
-
-    if ohlcv_as_of is not None:
-        df = get_ohlcv_as_of(rec.stock_code, ohlcv_as_of, lookback=120)
-    else:
-        df = get_ohlcv(rec.stock_code, days=5)
-    if df.empty or len(df) < 1:
-        return None
-
-    eval_row = None
-    for idx, row in df.iterrows():
-        try:
-            row_date = idx.date()
-        except Exception:
-            continue
-        if row_date == eval_date:
-            eval_row = row
-            break
-    if eval_row is None:
-        logger.info(
-            "T+1 일봉 없음 (%s) %s",
-            rec.stock_code,
-            eval_date.isoformat(),
-        )
-        return None
-
-    day_open = float(eval_row["Open"])
-    t1_high = float(eval_row["High"])
-    t1_low = float(eval_row["Low"])
-    t1_close = float(eval_row["Close"])
-
     entry = rec.entry_price
     if entry <= 0:
         return None
-    # 사용자 정의: 피드백의 '시작가'는 추천 시점 진입가와 동일하게 본다.
+
+    market_tag = _market_tag_from_trading_hours_json(
+        getattr(rec, "trading_hours_json", None),
+        rec.stock_code,
+    )
+    intraday = _get_t1_intraday_window(rec.stock_code, eval_date, market_tag=market_tag)
     day_open = float(entry)
 
-    intraday = _get_t1_intraday_window(rec.stock_code, eval_date)
-    if intraday:
-        t1_high = intraday["window_high"]
-        t1_low = intraday["window_low"]
-        t1_close = intraday["window_close"]
-        mnote = f"T+1 09:00~10:00 {intraday['source_note']}"
-    else:
-        mnote = "T+1 일봉 fallback"
+    if not intraday:
+        start_s, end_s = ("08:00", "08:10") if market_tag == "[NXT]" else ("09:00", "09:10")
+        if ohlcv_as_of is not None:
+            try:
+                from stock.data import get_ohlcv_as_of
 
-    # 승/패 수익률 기준은 "전날 추천 진입가(entry)"로 고정한다.
-    t1_max = round((t1_high - entry) / entry * 100, 2)
-    t1_min = round((t1_low - entry) / entry * 100, 2)
-    hit_t1 = 1 if t1_max >= 3.0 else 0
-    hit_t2 = 1 if t1_max >= 5.0 else 0
-    hit_stop = 1 if t1_min <= -5.0 else 0
+                df = get_ohlcv_as_of(rec.stock_code, ohlcv_as_of, lookback=120)
+                eval_row = None
+                for idx, row in df.iterrows():
+                    try:
+                        row_date = idx.date()
+                    except Exception:
+                        continue
+                    if row_date == eval_date:
+                        eval_row = row
+                        break
+                if eval_row is not None:
+                    t1_high = float(eval_row["High"])
+                    t1_low = float(eval_row["Low"])
+                    t1_close = float(eval_row["Close"])
+                    t1_return = round((t1_high - entry) / entry * 100, 2)
+                    t1_max = round((t1_high - entry) / entry * 100, 2)
+                    t1_min = round((t1_low - entry) / entry * 100, 2)
+                    hit_t1 = 1 if t1_max >= 3.0 else 0
+                    hit_t2 = 1 if t1_max >= 5.0 else 0
+                    hit_stop = 1 if t1_min <= -5.0 else 0
+                    return {
+                        "day_open": day_open,
+                        "t1_high": t1_high,
+                        "t1_low": t1_low,
+                        "t1_close": t1_close,
+                        "mark_price": t1_high,
+                        "mark_method": "daily_high_fallback_walkforward",
+                        "mh": 9,
+                        "mmc": 0,
+                        "mnote": "T+1 일봉 fallback (walkforward only)",
+                        "t1_return": t1_return,
+                        "t1_max": t1_max,
+                        "t1_min": t1_min,
+                        "hit_t1": hit_t1,
+                        "hit_t2": hit_t2,
+                        "hit_stop": hit_stop,
+                        "outcome": _result_outcome(t1_return, hit_stop),
+                        "entry": entry,
+                        "rec_date": target,
+                        "market_tag": market_tag,
+                        "window_missing": False,
+                        "eval_date": eval_date.isoformat(),
+                        "eval_window": "일봉",
+                    }
+            except Exception as e:
+                logger.info("walkforward 일봉 fallback 실패 (%s): %s", rec.stock_code, e)
+        return {
+            "day_open": day_open,
+            "t1_high": None,
+            "t1_low": None,
+            "t1_close": None,
+            "mark_price": None,
+            "mark_method": "no_intraday_window",
+            "mh": int(start_s[:2]),
+            "mmc": int(start_s[-2:]),
+            "mnote": f"T+1 {start_s}~{end_s} 구간 데이터 없음",
+            "t1_return": None,
+            "t1_max": None,
+            "t1_min": None,
+            "hit_t1": 0,
+            "hit_t2": 0,
+            "hit_stop": 0,
+            "outcome": "보류",
+            "entry": entry,
+            "rec_date": target,
+            "market_tag": market_tag,
+            "window_missing": True,
+            "eval_date": eval_date.isoformat(),
+            "eval_window": f"{start_s}~{end_s}",
+        }
 
-    # 사용자는 보통 장 시작 직후 정리하므로 09:00~09:10 최고가를 매도 기준가로 본다.
-    if intraday:
-        mark_price = float(intraday.get("sell_window_high") or t1_high)
-        mh, mmc = intraday.get("sell_high_hh", 9), intraday.get("sell_high_mm", 0)
-        mark_method = "early_window_high_09_10"
-    else:
-        mark_price = t1_high
-        mh, mmc = 9, 0
-        mark_method = "daily_high_fallback_legacy"
-    t1_return = round((mark_price - entry) / entry * 100, 2)
+    t1_high = intraday["window_high"]
+    t1_low = intraday["window_low"]
+    t1_close = intraday["window_close"]
+    mnote = f"T+1 {intraday['eval_window']} {intraday['source_note']}"
+
+    t1_max = round((t1_high - entry) / entry * 100, 2) if t1_high else None
+    t1_min = round((t1_low - entry) / entry * 100, 2) if t1_low else None
+    hit_t1 = 1 if t1_max is not None and t1_max >= 3.0 else 0
+    hit_t2 = 1 if t1_max is not None and t1_max >= 5.0 else 0
+    hit_stop = 1 if t1_min is not None and t1_min <= -5.0 else 0
+
+    mark_price = float(intraday.get("sell_window_high") or 0)
+    mh, mmc = intraday.get("sell_high_hh", 9), intraday.get("sell_high_mm", 0)
+    mark_method = "nxt_early_window_high_08_10" if market_tag == "[NXT]" else "krx_early_window_high_09_10"
+    t1_return = round((mark_price - entry) / entry * 100, 2) if mark_price > 0 else None
     outcome = _result_outcome(t1_return, hit_stop)
 
     return {
@@ -709,35 +838,91 @@ def _eval_t1_prices_for_rec(
         "outcome": outcome,
         "entry": entry,
         "rec_date": target,
+        "market_tag": market_tag,
+        "window_missing": False,
+        "eval_date": eval_date.isoformat(),
+        "eval_window": intraday.get("eval_window"),
+        "window_volume": intraday.get("window_volume"),
+        "sell_window_volume": intraday.get("sell_window_volume"),
+        "high_hh": intraday.get("high_hh"),
+        "high_mm": intraday.get("high_mm"),
+        "low_hh": intraday.get("low_hh"),
+        "low_mm": intraday.get("low_mm"),
     }
 
 
-def _get_t1_intraday_window(stock_code: str, eval_date: date) -> dict | None:
-    """T+1 09:00~10:00 구간 가격(시작가/고점/저점/종가) 조회."""
+def _get_t1_intraday_window(stock_code: str, eval_date: date, *, market_tag: str = "[KRX]") -> dict | None:
+    """T+1 장초반 구간 가격(시작가/고점/저점/종가) 조회."""
     if os.environ.get("SORI_SKIP_T1_INTRADAY") == "1":
         return None
+
+    base_dt = eval_date.strftime("%Y%m%d")
+    if market_tag == "[NXT]":
+        window_start, window_end = 800, 1000
+        sell_start, sell_end = 800, 810
+        eval_window = "08:00~08:10"
+    else:
+        window_start, window_end = 900, 1000
+        sell_start, sell_end = 900, 910
+        eval_window = "09:00~09:10"
+
+    try:
+        from stock import toss_api as toss
+        if toss.is_configured():
+            rows = toss.get_minute_chart_for_date(stock_code, eval_date)
+            parsed = _parse_intraday_window_rows(
+                rows,
+                base_dt=base_dt,
+                window_start=window_start,
+                window_end=window_end,
+                sell_start=sell_start,
+                sell_end=sell_end,
+            )
+            if parsed:
+                parsed["source_note"] = "토스 1분봉 기준"
+                parsed["eval_window"] = eval_window
+                return parsed
+            logger.info("토스 분봉 평가구간 없음 (%s %s %s)", stock_code, eval_date.isoformat(), eval_window)
+    except Exception as e:
+        logger.info("토스 분봉 조회 실패 (%s): %s", stock_code, e)
+
     try:
         from stock import kiwoom_api as kw
     except Exception:
         return None
 
-    base_dt = eval_date.strftime("%Y%m%d")
     for unit in ("1", "60"):
         try:
             rows = kw.get_minute_chart(stock_code, min_unit=unit, base_dt=base_dt)
         except Exception as e:
             logger.info("분봉 조회 실패 (%s, unit=%s): %s", stock_code, unit, e)
             continue
-        parsed = _parse_intraday_window_rows(rows, base_dt=base_dt)
+        parsed = _parse_intraday_window_rows(
+            rows,
+            base_dt=base_dt,
+            window_start=window_start,
+            window_end=window_end,
+            sell_start=sell_start,
+            sell_end=sell_end,
+        )
         if not parsed:
             continue
-        parsed["source_note"] = "1분봉 기준" if unit == "1" else "60분봉 fallback"
+        parsed["source_note"] = "키움 1분봉 fallback" if unit == "1" else "키움 60분봉 fallback"
+        parsed["eval_window"] = eval_window
         return parsed
     return None
 
 
-def _parse_intraday_window_rows(rows: list[dict], base_dt: str) -> dict | None:
-    """09:00~10:00 구간으로 필터링해 시작가/고저종 값을 만든다."""
+def _parse_intraday_window_rows(
+    rows: list[dict],
+    base_dt: str,
+    *,
+    window_start: int = 900,
+    window_end: int = 1000,
+    sell_start: int = 900,
+    sell_end: int = 910,
+) -> dict | None:
+    """평가 구간으로 필터링해 시작가/고저종 값을 만든다."""
     candles = []
     for item in rows or []:
         d_yyyymmdd, hhmm = _extract_date_hhmm(item.get("time"))
@@ -746,25 +931,28 @@ def _parse_intraday_window_rows(rows: list[dict], base_dt: str) -> dict | None:
         # 분봉 응답에 여러 날짜가 섞일 수 있어 평가일(base_dt)만 사용한다.
         if d_yyyymmdd and d_yyyymmdd != base_dt:
             continue
-        if hhmm < 900 or hhmm > 1000:
+        if hhmm < window_start or hhmm > window_end:
             continue
         o = float(item.get("open") or 0)
         h = float(item.get("high") or 0)
         l = float(item.get("low") or 0)
         c = float(item.get("close") or 0)
+        v = float(item.get("volume") or 0)
         if o <= 0 or h <= 0 or l <= 0 or c <= 0:
             continue
-        candles.append((hhmm, o, h, l, c))
+        candles.append((hhmm, o, h, l, c, v))
 
     if not candles:
         return None
 
     candles.sort(key=lambda x: x[0])
-    start_candle = next((x for x in candles if x[0] >= 900), candles[0])
+    start_candle = next((x for x in candles if x[0] >= window_start), candles[0])
     high_candle = max(candles, key=lambda x: x[2])
     low_candle = min(candles, key=lambda x: x[3])
     close_candle = candles[-1]
-    sell_window_candles = [x for x in candles if 900 <= x[0] <= 910] or candles
+    sell_window_candles = [x for x in candles if sell_start <= x[0] <= sell_end]
+    if not sell_window_candles:
+        return None
     sell_high_candle = max(sell_window_candles, key=lambda x: x[2])
 
     high_hh, high_mm = divmod(high_candle[0], 100)
@@ -776,6 +964,8 @@ def _parse_intraday_window_rows(rows: list[dict], base_dt: str) -> dict | None:
         "window_low": low_candle[3],
         "window_close": close_candle[4],
         "sell_window_high": sell_high_candle[2],
+        "window_volume": sum(x[5] for x in candles),
+        "sell_window_volume": sum(x[5] for x in sell_window_candles),
         "sell_high_hh": sell_high_hh,
         "sell_high_mm": sell_high_mm,
         "high_hh": high_hh,
@@ -787,6 +977,14 @@ def _parse_intraday_window_rows(rows: list[dict], base_dt: str) -> dict | None:
 
 def _extract_date_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
     s = str(time_str or "").strip()
+    if "T" in s:
+        try:
+            import pandas as pd
+
+            ts = pd.Timestamp(s)
+            return ts.strftime("%Y%m%d"), ts.hour * 100 + ts.minute
+        except Exception:
+            pass
     if len(s) >= 12 and s.isdigit():
         try:
             return s[:8], int(s[8:10]) * 100 + int(s[10:12])
@@ -801,6 +999,8 @@ def _extract_date_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
 
 
 def _result_outcome(return_pct: float | None, hit_stop: int | None) -> str:
+    if return_pct is None:
+        return "보류"
     if (return_pct or 0) > 0:
         return "승"
     return "패"
@@ -852,7 +1052,7 @@ def reprice_evaluated_recommendations(
             rec.t1_marks_price = out["mark_price"]
             rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
             rec.t1_marks_method = out.get("mark_method")
-            rec.t1_return_pct = out["t1_return"]
+            rec.t1_return_pct = None
             rec.t1_max_pct = out["t1_max"]
             rec.t1_hit_target1 = out["hit_t1"]
             rec.t1_hit_target2 = out["hit_t2"]
@@ -917,7 +1117,7 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                 rec.t1_marks_price = out["mark_price"]
                 rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
                 rec.t1_marks_method = out.get("mark_method")
-                rec.t1_return_pct = out["t1_return"]
+                rec.t1_return_pct = None
                 rec.t1_max_pct = out["t1_max"]
                 rec.t1_hit_target1 = out["hit_t1"]
                 rec.t1_hit_target2 = out["hit_t2"]
@@ -925,49 +1125,59 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                 rec.evaluated = 1
                 rec.evaluated_at = datetime.now(timezone.utc).isoformat()
 
-                results.append(
-                    {
-                        "code": rec.stock_code,
-                        "name": rec.stock_name,
-                        "bucket": rec.bucket,
-                        "theme": rec.theme,
-                        "entry": out["entry"],
-                        "t1_open": out["day_open"],
-                        "t1_marks": out["mark_price"],
-                        "t1_marks_hhmm": f"{out['mh']:02d}:{out['mmc']:02d}",
-                        "t1_marks_note": out["mnote"],
-                        "outcome": out.get("outcome", _result_outcome(out.get("t1_return"), out.get("hit_stop"))),
-                        "t1_high": out["t1_high"],
-                        "t1_low": out["t1_low"],
-                        "t1_close": out["t1_close"],
-                        "return_pct": out["t1_return"],
-                        "max_pct": out["t1_max"],
-                        "min_pct": out["t1_min"],
-                        "hit_target1": out["hit_t1"],
-                        "hit_target2": out["hit_t2"],
-                        "hit_stop": out["hit_stop"],
-                        "screen_score": rec.screen_score,
-                        "catchup_gap": rec.catchup_gap,
-                        "rsi": rec.rsi,
-                        "volume_ratio": rec.volume_ratio,
-                        "inv_foreign": rec.inv_foreign,
-                        "inv_inst": rec.inv_inst,
-                        "inv_indiv": rec.inv_indiv,
-                        "news_issues": json.loads(rec.news_issues)
-                        if rec.news_issues
-                        else [],
-                        "risk_warnings": json.loads(rec.risk_warnings)
-                        if rec.risk_warnings
-                        else [],
-                        "discipline_summary": rec.discipline_summary or "",
-                        "discipline_json": json.loads(rec.discipline_json)
-                        if rec.discipline_json
-                        else {},
-                        "stock_diff": rec.stock_diff,
-                        "rec_date": out["rec_date"],
-                        "market_tag": _market_tag_from_trading_hours_json(rec.trading_hours_json, rec.stock_code),
-                    }
-                )
+                result = {
+                    "code": rec.stock_code,
+                    "name": rec.stock_name,
+                    "bucket": rec.bucket,
+                    "theme": rec.theme,
+                    "entry": out["entry"],
+                    "t1_open": out["day_open"],
+                    "t1_marks": out["mark_price"],
+                    "t1_marks_hhmm": f"{out['mh']:02d}:{out['mmc']:02d}",
+                    "t1_marks_note": out["mnote"],
+                    "outcome": out.get("outcome", _result_outcome(out.get("t1_return"), out.get("hit_stop"))),
+                    "t1_high": out["t1_high"],
+                    "t1_low": out["t1_low"],
+                    "t1_close": out["t1_close"],
+                    "return_pct": out["t1_return"],
+                    "max_pct": out["t1_max"],
+                    "min_pct": out["t1_min"],
+                    "hit_target1": out["hit_t1"],
+                    "hit_target2": out["hit_t2"],
+                    "hit_stop": out["hit_stop"],
+                    "screen_score": rec.screen_score,
+                    "catchup_gap": rec.catchup_gap,
+                    "rsi": rec.rsi,
+                    "volume_ratio": rec.volume_ratio,
+                    "inv_foreign": rec.inv_foreign,
+                    "inv_inst": rec.inv_inst,
+                    "inv_indiv": rec.inv_indiv,
+                    "news_issues": json.loads(rec.news_issues)
+                    if rec.news_issues
+                    else [],
+                    "risk_warnings": json.loads(rec.risk_warnings)
+                    if rec.risk_warnings
+                    else [],
+                    "discipline_summary": rec.discipline_summary or "",
+                    "discipline_json": json.loads(rec.discipline_json)
+                    if rec.discipline_json
+                    else {},
+                    "stock_diff": rec.stock_diff,
+                    "rec_date": out["rec_date"],
+                    "market_tag": out.get("market_tag") or _market_tag_from_trading_hours_json(rec.trading_hours_json, rec.stock_code),
+                    "window_missing": out.get("window_missing", False),
+                    "eval_date": out.get("eval_date"),
+                    "eval_window": out.get("eval_window"),
+                    "window_volume": out.get("window_volume"),
+                    "sell_window_volume": out.get("sell_window_volume"),
+                    "high_hh": out.get("high_hh"),
+                    "high_mm": out.get("high_mm"),
+                    "low_hh": out.get("low_hh"),
+                    "low_mm": out.get("low_mm"),
+                }
+                attached = _attach_sell_execution_to_feedback(result)
+                rec.t1_return_pct = attached.get("actual_return_pct")
+                results.append(attached)
 
             except Exception as e:
                 logger.warning("T+1 평가 실패 (%s): %s", rec.stock_code, e)
@@ -990,6 +1200,12 @@ def evaluate_yesterday(days_back: int = 1) -> list[dict]:
     """
     target_date = _kst_today() - timedelta(days=days_back)
     target = target_date.isoformat()
+    return evaluate_pending_for_rec_date(target)
+
+
+def evaluate_previous_market_day(base_date: date | None = None) -> list[dict]:
+    """정오 피드백용: 직전 실제 추천 거래일을 평가한다."""
+    target = previous_recommendation_market_day(base_date).isoformat()
     return evaluate_pending_for_rec_date(target)
 
 
@@ -1384,7 +1600,8 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         lines.append("버킷별 성과:")
         lines.extend(bucket_lines)
     for i, r in enumerate(results, 1):
-        pnl = r.get("return_pct", 0.0)
+        pnl = r.get("return_pct")
+        pnl = float(pnl) if pnl is not None else 0.0
         bucket = r.get("bucket", "main")
         bucket_label = _html(_bucket_label(bucket))
         theme = _html(r.get("theme", ""))
@@ -1403,11 +1620,11 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         lines.append(
-            f"- 가격: 진입가(=시작가) {r.get('entry',0):,.0f} | 기준({hh or '—'}) {mk:,.0f} | 09~10 고가 {r.get('t1_high',0):,.0f} / "
-            f"저가 {r.get('t1_low',0):,.0f} / 종가 {r.get('t1_close',0):,.0f}"
+            f"- 가격: 진입가(=시작가) {r.get('entry',0):,.0f} | 기준({hh or '—'}) {mk:,.0f} | 09~10 고가 {_optional_float(r.get('t1_high')) or 0:,.0f} / "
+            f"저가 {_optional_float(r.get('t1_low')) or 0:,.0f} / 종가 {_optional_float(r.get('t1_close')) or 0:,.0f}"
         )
         lines.append(
-            f"- 성과: 기준가 수익률 {pnl:+.2f}% | 판정 {outcome} | 장중최대 {r.get('max_pct',0):+.2f}% | 장중최저 {r.get('min_pct',0):+.2f}%"
+            f"- 성과: 기준가 수익률 {pnl:+.2f}% | 판정 {outcome} | 장중최대 {_optional_float(r.get('max_pct')) or 0:+.2f}% | 장중최저 {_optional_float(r.get('min_pct')) or 0:+.2f}%"
         )
         lines.append(
             f"- 조건체크: +3% {'도달' if r.get('hit_target1') else '미달'} / "
@@ -1426,6 +1643,136 @@ def build_feedback_detail_report(results: list[dict]) -> str:
             lines.append(f"- 한 줄 판단: {discipline_summary}")
         lines.append(f"- 확인할 점: {warnings_str}")
 
+    return "\n".join(lines)
+
+
+def _fmt_money(value) -> str:
+    v = _optional_float(value)
+    if v is None:
+        return "데이터 없음"
+    return f"{v:,.0f}원"
+
+
+def _fmt_pct(value) -> str:
+    v = _optional_float(value)
+    if v is None:
+        return "보류"
+    return f"{v:+.2f}%"
+
+
+def _fmt_dt_hm(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "-"
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return text[:16]
+
+
+def _chart_review_lines(r: dict) -> list[str]:
+    mark = _optional_float(r.get("t1_marks"))
+    sell = _optional_float(r.get("actual_sell_price"))
+    close = _optional_float(r.get("t1_close"))
+    high_hm = (r.get("t1_marks_hhmm") or "").strip() or "-"
+    eval_window = r.get("eval_window") or ("08:00~08:10" if r.get("market_tag") == "[NXT]" else "09:00~09:10")
+    vol = _optional_float(r.get("sell_window_volume"))
+    all_vol = _optional_float(r.get("window_volume"))
+
+    lines: list[str] = []
+    if mark is None:
+        return [
+            f"1) {eval_window} 1분봉이 비어 있어 고가 비교는 보류합니다.",
+            "2) 분봉 데이터가 없으므로 일봉 고가로 대신 채점하지 않았습니다.",
+            "3) 자동 매도 추적과 토스 분봉 응답 상태를 먼저 확인해야 합니다.",
+            "4) 다음에는 같은 상황이면 점수보다 데이터 확보 여부를 우선 점검합니다.",
+        ]
+
+    lines.append(f"1) 초반 고가는 {high_hm}에 {_fmt_money(mark)}로 잡혔습니다.")
+    if close is not None:
+        drift = "밀렸습니다" if close < mark else "버텼습니다"
+        lines.append(f"2) 이후 10시 부근 종가는 {_fmt_money(close)}로, 초반 고가 대비 {drift}.")
+    else:
+        lines.append("2) 이후 흐름은 종가 봉이 없어 추가 확인이 필요합니다.")
+    if vol is not None or all_vol is not None:
+        lines.append(
+            f"3) 평가구간 거래량은 {int(vol or 0):,}주, 10시까지 합계는 {int(all_vol or 0):,}주입니다."
+        )
+    else:
+        lines.append("3) 거래량/체결 흐름은 토스 분봉 거래량이 없어 정량 복기를 보류합니다.")
+    if sell is not None:
+        miss_pct = _optional_float(r.get("high_miss_pct"))
+        timing = "좋았습니다" if miss_pct is not None and miss_pct <= 1.0 else "늦었습니다" if miss_pct is not None and miss_pct >= 3.0 else "무난했습니다"
+        lines.append(
+            f"4) 실제 매도는 {_fmt_money(sell)}로 고가 대비 {_fmt_pct(-(miss_pct or 0))} 수준이라 타이밍은 {timing}."
+        )
+    else:
+        lines.append("4) 실제 매도 기록이 없어 타이밍 품질은 채점 보류입니다.")
+    lines.append("5) 다음 대응은 초반 고가 형성 뒤 첫 밀림이 나오면 분할 정리 기준을 더 엄격히 둡니다.")
+    return lines[:6]
+
+
+def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
+    """12:00 피드백: 종목 1개당 메시지 1개."""
+    reports: list[str] = []
+    for idx, r in enumerate(sorted([dict(x) for x in results], key=_bucket_sort_key), 1):
+        code = _html(r.get("code", ""))
+        name = _html(r.get("name", "?"))
+        tag = _html(r.get("market_tag", "[KRX]"))
+        eval_window = _html(r.get("eval_window") or ("08:00~08:10" if r.get("market_tag") == "[NXT]" else "09:00~09:10"))
+        outcome = r.get("outcome") or "보류"
+        icon = {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
+        source_label = _html(r.get("sell_source_label") or "매도 미확인")
+        source_note = "사용자 직접 입력" if r.get("sell_source_label") == "사용자 직접 입력" else source_label
+        sell_line = (
+            f"- 실제 매도: {_fmt_money(r.get('actual_sell_price'))} / {r.get('actual_sell_qty') or '-'}주 "
+            f"/ {_html(_fmt_dt_hm(r.get('actual_sell_at')))} ({_html(source_note)})"
+            if r.get("actual_sell_price")
+            else "- 실제 매도: 매도 미확인 / 채점 보류"
+        )
+        diff_line = (
+            f"- 고가 대비 차이: {float(r.get('high_miss_amount') or 0):+,.0f}원 / {-float(r.get('high_miss_pct') or 0):+.2f}%"
+            if r.get("high_miss_pct") is not None
+            else "- 고가 대비 차이: 보류"
+        )
+        lines = [
+            f"{icon} <b>[12:00 종목 복기 {idx}] {tag} {name} ({code})</b>",
+            f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
+            f"- 추천 기준가: {_fmt_money(r.get('entry'))} | 구간 고가: {_fmt_money(r.get('t1_marks'))} ({_html(r.get('t1_marks_hhmm') or '-')})",
+            sell_line,
+            f"- 실제 수익률: {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
+            diff_line,
+            "",
+            "<b>차트 복기</b>",
+        ]
+        lines.extend(_html(x) for x in _chart_review_lines(r))
+        reports.append("\n".join(lines))
+    return reports
+
+
+def build_feedback_summary_report(results: list[dict]) -> str:
+    """12:00 피드백 마지막 짧은 요약."""
+    rows = sorted([dict(x) for x in results], key=_bucket_sort_key)
+    if not rows:
+        return ""
+    wins = sum(1 for r in rows if r.get("outcome") == "승")
+    losses = sum(1 for r in rows if r.get("outcome") == "패")
+    holds = sum(1 for r in rows if r.get("outcome") == "보류")
+    lines = [
+        "📌 <b>[12:00 피드백 요약]</b>",
+        f"승 {wins} / 패 {losses} / 보류 {holds}",
+        "",
+    ]
+    for r in rows:
+        outcome = r.get("outcome") or "보류"
+        name = _html(r.get("name", "?"))
+        actual = _fmt_pct(r.get("actual_return_pct"))
+        high_gap = (
+            f"{float(r.get('high_miss_amount') or 0):+,.0f}원 ({-float(r.get('high_miss_pct') or 0):+.2f}%)"
+            if r.get("high_miss_pct") is not None
+            else "보류"
+        )
+        lines.append(f"- {name}: {outcome} | 실제 {actual} | 고가 대비 {high_gap}")
     return "\n".join(lines)
 
 
@@ -1826,8 +2173,12 @@ def get_recommendations_by_date(dt: date) -> list[dict]:
         )
         return [
             {
+                "code": _norm_stk_cd(str(r.stock_code or "")),
+                "stock_code": _norm_stk_cd(str(r.stock_code or "")),
                 "name": r.stock_name,
                 "theme": r.theme or "",
+                "entry": float(r.entry_price or 0),
+                "bucket": r.bucket or "",
                 "market_tag": _market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code),
             }
             for r in rows
