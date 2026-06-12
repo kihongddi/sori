@@ -2,6 +2,54 @@
 
 ---
 
+## 2026-06-13
+
+### AI 보류 후보도 실제 매매 시 12시 복기 포함
+
+**변경 파일**
+- `stock/backtest.py` — 추천 DB에 `ai_verdict`, `ai_hold_reason` 컬럼을 추가하고, AI 보류 후보를 `held`로 저장/평가/복기할 수 있게 확장. 단, 성적표·월간 리포트·학습 가중치에는 승인 추천만 집계되도록 분리.
+- `stock/toss_order_tracker.py` — 토스 주문 추적 watchlist가 승인 추천뿐 아니라 AI 보류 후보도 포함하도록 변경.
+- `telegram_bot/bot.py` — 자동 추적 실패 시 `/sell` 수동 보정도 AI 보류 후보를 허용하도록 변경.
+- `news/scheduler.py` — 15시 AI 판정 보류 종목을 메시지만 보내고 버리지 않고, 실제 매매 복기용 후보로 DB에 저장.
+- `tests/test_backtest_rec_date_stats.py` — 보류 후보 저장, 기본 추천 목록 제외, 보류 매매 별도 복기/요약 문구 검증 추가.
+- `tests/test_toss_order_tracker.py` — 토스 추적 watchlist에 AI 보류 후보가 포함되는지 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-11 동우팜투테이블은 AI 보류였지만 실제 매매가 발생했다.
+- 기존 설계는 최종 승인 추천만 저장/추적해서, 보류 종목을 매매하면 12시 피드백에 빠졌다.
+- 사용자가 실제로 매매한 종목은 “추천 성공”으로 섞지는 않더라도, 원칙 준수와 매도 품질 복기 대상에는 반드시 포함되어야 한다.
+
+**리스크/롤백 포인트**
+- 보류 매매는 `AI 보류 매매 복기`로 별도 표시하고, 마지막 요약에서도 `승패 집계 제외`로 분리한다.
+- `recommendations` 테이블에 `ai_verdict`, `ai_hold_reason` 컬럼이 자동 추가된다.
+- 기존 승인 추천의 `ai_verdict`가 비어 있어도 승인으로 취급한다.
+- 2026-06-11 동우팜투테이블은 로그 기준으로 보류 후보를 복구했고, 토스 공식 매도 체결 400주/2,355원을 백필했다. 이 런타임 DB 변경은 커밋 대상이 아니다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py stock\toss_order_tracker.py telegram_bot\bot.py news\scheduler.py tests\test_backtest_rec_date_stats.py tests\test_toss_order_tracker.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py tests/test_toss_order_tracker.py -q
+# 18 passed
+py -m pytest -q
+# 124 passed
+py main.py --test
+# 테스트 완료
+backfill_closed_recommended_sell_orders("2026-06-11", trade_date=2026-06-12)
+# watching=3, captured=1, updated=4
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: AI 보류 후보도 실제 매매가 있으면 토스 orderId 기반으로 추적/채점/복기에 포함되도록 수정했고, 2026-06-11 동우팜투테이블을 복구해 12시 피드백을 다시 전송했다.
+- **Not done**: 자동매매 연결은 하지 않았다. 보류 매매를 추천 승률에 합산하지도 않았다.
+- **Next top 3**: 2026-06-15 12시 피드백에서 6월 12일 추천 3개 모두 평가되는지 확인 / 보류 매매가 발생하면 원칙 위반 경고 문구 강도 조정 / 노출된 토스 live 키 재발급.
+
+---
+
 ## 2026-06-12
 
 ### 토스 분봉 거래량 복구 및 후보/채점 수 표시

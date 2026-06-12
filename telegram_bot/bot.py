@@ -609,7 +609,7 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         rec_date = previous_market_day(sell_dt.date()).isoformat()
-        recs = get_recommendations_by_date(datetime.fromisoformat(rec_date).date())
+        recs = get_recommendations_by_date(datetime.fromisoformat(rec_date).date(), include_held=True)
         rec_map = {
             _base_stock_code(str(r.get("code") or r.get("stock_code") or "")): r
             for r in recs

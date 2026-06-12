@@ -783,7 +783,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # 5. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
         from stock.analyzer import analyze_swing
         from news.news_db import search_news
-        from stock.backtest import record_recommendation
+        from stock.backtest import record_held_candidate, record_recommendation
         _analysis_cache: dict[str, str] = {}
         held_reports: list[dict] = []
 
@@ -914,6 +914,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     # 보류 이유를 정확하고 구체적으로 추출해서 전송
                     reason = _extract_reject_reason(report_for_ai or report)
                     compact_reason = _compact_reject_reason(reason)
+                    locked_price = int(stock.get("current_price") or 0)
+                    if locked_price > 0:
+                        stock["entry_price_locked"] = locked_price
+                        stock["current_price"] = locked_price
+                    held_ok = await _run_sync(record_held_candidate, stock, compact_reason)
+                    if not held_ok:
+                        logger.warning("AI 보류 후보 DB 기록 실패: %s", tagged_stock_name)
                     held_reports.append(
                         {
                             "name": tagged_stock_name,

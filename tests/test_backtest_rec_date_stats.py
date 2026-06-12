@@ -1,6 +1,7 @@
 """추천일(rec_date) 구간 집계 get_outcome_stats_by_rec_date_range."""
 
 import json
+from datetime import date
 
 from sqlalchemy.orm import sessionmaker
 
@@ -337,9 +338,77 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
         [
             {"rec_date": "2026-06-11", "name": "하림", "outcome": "승", "actual_return_pct": 2.96},
             {"rec_date": "2026-06-11", "name": "원익홀딩스", "outcome": "승", "actual_return_pct": 2.74},
+            {
+                "rec_date": "2026-06-11",
+                "name": "동우팜투테이블",
+                "outcome": "승",
+                "actual_return_pct": 1.2,
+                "ai_verdict": "held",
+            },
         ]
     )
 
     assert "후보 3개" in text
     assert "AI 보류 1개(동우팜투테이블)" in text
     assert "채점 2개" in text
+    assert "AI 보류 매매 1건 별도 복기" in text
+    assert "승 2 / 패 0 / 보류 0" in text
+    assert "보류매매 동우팜투테이블" in text
+
+
+def test_record_held_candidate_is_excluded_by_default_but_available_for_tracking(monkeypatch):
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    ok = bt.record_held_candidate(
+        {
+            "stock_code": "088910_AL",
+            "name": "동우팜투테이블",
+            "current_price": 2345,
+            "bucket": "main",
+        },
+        reason="오버나이트 진입 판단: 보류",
+        rec_date="2026-06-11",
+    )
+
+    assert ok is True
+    assert bt.get_recommendations_by_date(date(2026, 6, 11)) == []
+    rows = bt.get_recommendations_by_date(date(2026, 6, 11), include_held=True)
+    assert rows[0]["code"] == "088910"
+    assert rows[0]["ai_verdict"] == "held"
+    assert "보류" in rows[0]["ai_hold_reason"]
+
+
+def test_feedback_detail_marks_held_trade_as_separate_review():
+    text = bt.build_feedback_stock_detail_reports(
+        [
+            {
+                "code": "088910",
+                "name": "동우팜투테이블",
+                "market_tag": "[KRX]",
+                "bucket": "main",
+                "rec_date": "2026-06-11",
+                "entry": 2345,
+                "t1_marks": 2410,
+                "t1_marks_hhmm": "09:03",
+                "t1_close": 2380,
+                "actual_sell_price": 2400,
+                "actual_sell_qty": 10,
+                "actual_sell_at": "2026-06-12T09:05:00+09:00",
+                "actual_return_pct": 2.35,
+                "high_miss_pct": 0.41,
+                "high_miss_amount": 10,
+                "outcome": "승",
+                "sell_source_label": "토스 공식 체결",
+                "ai_verdict": "held",
+                "ai_hold_reason": "오버나이트 진입 판단: 보류",
+            }
+        ]
+    )[0]
+
+    assert "[12:00 AI 보류 매매 복기 1]" in text
+    assert "AI 판정: 보류 (승패 추천 집계 제외)" in text
+    assert "보류 근거" in text

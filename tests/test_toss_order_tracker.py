@@ -3,6 +3,24 @@ from datetime import date, datetime
 from stock import toss_order_tracker as tracker
 
 
+def test_watchlist_includes_ai_held_candidates(monkeypatch):
+    seen = {}
+
+    def fake_get_recommendations_by_date(day, *, include_held=False):
+        seen["include_held"] = include_held
+        return [
+            {"code": "088910", "name": "동우팜투테이블", "ai_verdict": "held"},
+            {"code": "136480", "name": "하림", "ai_verdict": "approved"},
+        ]
+
+    monkeypatch.setattr("stock.backtest.get_recommendations_by_date", fake_get_recommendations_by_date)
+
+    out = tracker.build_recommended_sell_watchlist("2026-06-11")
+
+    assert seen["include_held"] is True
+    assert set(out) == {"088910", "136480"}
+
+
 def test_poll_tracks_only_recommended_sell_orders(monkeypatch, tmp_path):
     monkeypatch.setattr(tracker, "_STATE_PATH", tmp_path / "state.json")
     monkeypatch.setattr(tracker, "is_market_day", lambda dt: True)

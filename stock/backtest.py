@@ -101,6 +101,18 @@ def previous_recommendation_market_day(base_date: date | None = None) -> date:
     return previous_market_day(base_date or _kst_today())
 
 
+def _is_held_candidate_row(rec: "Recommendation") -> bool:
+    return str(getattr(rec, "ai_verdict", "") or "").strip().lower() == "held"
+
+
+def _is_approved_row(rec: "Recommendation") -> bool:
+    return not _is_held_candidate_row(rec)
+
+
+def _approved_sql_filter():
+    return or_(Recommendation.ai_verdict.is_(None), Recommendation.ai_verdict != "held")
+
+
 def _ensure_tables():
     """SQLAlchemy 메타데이터로 테이블을 생성/동기화한다."""
     engine = _get_engine()
@@ -120,6 +132,8 @@ def _ensure_tables():
             ("t1_eval_window", "TEXT"),
             ("t1_window_volume", "REAL"),
             ("t1_sell_window_volume", "REAL"),
+            ("ai_verdict", "TEXT"),
+            ("ai_hold_reason", "TEXT"),
         ):
             if _col not in col_names:
                 conn.execute(text(f"ALTER TABLE recommendations ADD COLUMN {_col} {_ddl}"))
@@ -174,6 +188,8 @@ class Recommendation(Base):
     t1_hit_stop = Column(Integer)
     evaluated = Column(Integer, default=0)
     evaluated_at = Column(Text)
+    ai_verdict = Column(Text)
+    ai_hold_reason = Column(Text)
     created_at = Column(Text)
 
 
@@ -245,7 +261,13 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
             .filter(Recommendation.rec_date == rec_date)
             .all()
         )
-        if any(_norm_stk_cd(r.stock_code) == code for r in existing_rows):
+        existing = next((r for r in existing_rows if _norm_stk_cd(r.stock_code) == code), None)
+        if existing is not None:
+            if _is_held_candidate_row(existing):
+                existing.ai_verdict = "approved"
+                existing.ai_hold_reason = ""
+                existing.bucket = stock.get("bucket", existing.bucket or "main")
+                session.commit()
             return True
 
         entry_price = (
@@ -289,6 +311,8 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
             ),
             discipline_json=json.dumps(discipline_payload or {}, ensure_ascii=False, default=str),
             discipline_summary=str(discipline_summary or ""),
+            ai_verdict="approved",
+            ai_hold_reason="",
             created_at=datetime.now().isoformat(),
         )
         session.add(rec)
@@ -296,6 +320,87 @@ def record_recommendation(stock: dict, rec_date: str = None) -> bool:
         return True
     except Exception as e:
         logger.error("추천 기록 실패 (%s): %s", code, e)
+        session.rollback()
+        return False
+    finally:
+        session.close()
+
+
+def record_held_candidate(stock: dict, reason: str = "", rec_date: str = None) -> bool:
+    """AI 보류로 전송된 후보도 실제 매매 복기용 watchlist에 남긴다."""
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        if not rec_date:
+            rec_date = _kst_today().isoformat()
+        code = _norm_stk_cd(str(stock.get("stock_code", "") or ""))
+        if not code:
+            logger.warning("AI 보류 후보 기록 스킵 (코드 없음): %s", stock.get("stock_code"))
+            return False
+
+        rows = (
+            session.query(Recommendation)
+            .filter(Recommendation.rec_date == rec_date)
+            .all()
+        )
+        existing = next((r for r in rows if _norm_stk_cd(r.stock_code) == code), None)
+        if existing:
+            if not _is_held_candidate_row(existing):
+                return True
+            existing.ai_hold_reason = str(reason or existing.ai_hold_reason or "")[:1000]
+            if stock.get("name"):
+                existing.stock_name = str(stock.get("name", ""))[:200]
+            session.commit()
+            return True
+
+        entry_price = (
+            stock.get("entry_price_locked")
+            or stock.get("current_price")
+            or stock.get("close_price", 0)
+        )
+        if not entry_price or float(entry_price) <= 0:
+            logger.warning("AI 보류 후보 기록 스킵 (진입가 없음): %s", code)
+            return False
+
+        discipline_payload = stock.get("discipline_json") or {
+            "summary": stock.get("entry_guidance", ""),
+            "notes": stock.get("discipline_notes", []),
+        }
+        discipline_summary = (
+            stock.get("entry_guidance")
+            or (discipline_payload.get("summary", "") if isinstance(discipline_payload, dict) else "")
+        )
+        rec = Recommendation(
+            rec_date=rec_date,
+            stock_code=code,
+            stock_name=stock.get("name", ""),
+            theme=stock.get("theme", ""),
+            bucket=stock.get("bucket", "main"),
+            entry_price=float(entry_price),
+            screen_score=_optional_float(stock.get("screen_score")),
+            catchup_gap=_optional_float(stock.get("catchup_gap")),
+            trading_value=stock.get("trading_value", 0),
+            rsi=_optional_float(stock.get("rsi")),
+            volume_ratio=_optional_float(stock.get("volume_ratio20")),
+            inv_foreign=stock.get("inv_foreign", 0),
+            inv_inst=stock.get("inv_inst", 0),
+            inv_indiv=stock.get("inv_indiv", 0),
+            news_issues=json.dumps(stock.get("news_issues", []), ensure_ascii=False),
+            risk_warnings=json.dumps(stock.get("risk_warnings", []), ensure_ascii=False),
+            stock_diff=stock.get("stock_diff", 0),
+            trading_hours_json=json.dumps(stock.get("trading_hours") or {}, ensure_ascii=False),
+            discipline_json=json.dumps(discipline_payload or {}, ensure_ascii=False, default=str),
+            discipline_summary=str(discipline_summary or ""),
+            ai_verdict="held",
+            ai_hold_reason=str(reason or "")[:1000],
+            evaluated=0,
+            created_at=datetime.now().isoformat(),
+        )
+        session.add(rec)
+        session.commit()
+        return True
+    except Exception as e:
+        logger.error("AI 보류 후보 기록 실패 (%s): %s", stock.get("stock_code"), e)
         session.rollback()
         return False
     finally:
@@ -528,6 +633,8 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         "eval_window": rec.t1_eval_window,
         "window_volume": rec.t1_window_volume,
         "sell_window_volume": rec.t1_sell_window_volume,
+        "ai_verdict": rec.ai_verdict or "approved",
+        "ai_hold_reason": rec.ai_hold_reason or "",
     }
     return _attach_sell_execution_to_feedback(result)
 
@@ -585,6 +692,24 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     return out
 
 
+def _row_has_sell_execution(rec: Recommendation) -> bool:
+    try:
+        from stock.trade_review import get_sell_execution_for_recommendation
+
+        return bool(get_sell_execution_for_recommendation(rec.rec_date, rec.stock_code))
+    except Exception:
+        return False
+
+
+def _feedback_row_allowed(rec: Recommendation, approved_json_codes: set[str]) -> bool:
+    code = _norm_stk_cd(str(rec.stock_code or ""))
+    if _is_held_candidate_row(rec):
+        return _row_has_sell_execution(rec)
+    if approved_json_codes:
+        return code in approved_json_codes
+    return True
+
+
 def get_evaluated_feedback_results_for_rec_date(rec_date_iso: str) -> list[dict]:
     """12:00 정오와 동일한 dict 목록(이미 evaluate 된 행만)."""
     _ensure_tables()
@@ -599,8 +724,7 @@ def get_evaluated_feedback_results_for_rec_date(rec_date_iso: str) -> list[dict]
             .all()
         )
         json_codes = _json_code_set_for_rec_date(rec_date_iso)
-        if json_codes:
-            rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
+        rows = [r for r in rows if _feedback_row_allowed(r, json_codes)]
         return [_recommendation_to_feedback_result_dict(r) for r in rows]
     except Exception as e:
         logger.error("get_evaluated_feedback_results_for_rec_date 실패: %s", e)
@@ -628,12 +752,16 @@ def diagnose_noon_feedback_empty(days_back: int | None = 1, rec_date_iso: str | 
     try:
         n_all = (
             session.query(Recommendation)
-            .filter(Recommendation.rec_date == target)
+            .filter(Recommendation.rec_date == target, _approved_sql_filter())
             .count()
         )
         n_pending = (
             session.query(Recommendation)
-            .filter(Recommendation.rec_date == target, Recommendation.evaluated == 0)
+            .filter(
+                Recommendation.rec_date == target,
+                Recommendation.evaluated == 0,
+                _approved_sql_filter(),
+            )
             .count()
         )
     finally:
@@ -1043,8 +1171,10 @@ def reprice_evaluated_recommendations(
                 q = q.filter(Recommendation.rec_date <= until_rec_date_iso)
         rows = q.all()
         json_codes = _json_code_set_for_rec_date(rec_date_eq) if rec_date_eq else set()
-        if json_codes:
-            rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
+        if rec_date_eq:
+            rows = [r for r in rows if _feedback_row_allowed(r, json_codes)]
+        else:
+            rows = [r for r in rows if _is_approved_row(r) or _row_has_sell_execution(r)]
         for rec in rows:
             try:
                 td = date.fromisoformat(str(rec.rec_date)[:10])
@@ -1108,8 +1238,7 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
             .all()
         )
         json_codes = _json_code_set_for_rec_date(rec_date_iso)
-        if json_codes:
-            rows = [r for r in rows if _norm_stk_cd(str(r.stock_code or "")) in json_codes]
+        rows = [r for r in rows if _feedback_row_allowed(r, json_codes)]
 
         if not rows:
             return []
@@ -1180,6 +1309,8 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                     "stock_diff": rec.stock_diff,
                     "rec_date": out["rec_date"],
                     "market_tag": out.get("market_tag") or _market_tag_from_trading_hours_json(rec.trading_hours_json, rec.stock_code),
+                    "ai_verdict": rec.ai_verdict or "approved",
+                    "ai_hold_reason": rec.ai_hold_reason or "",
                     "window_missing": out.get("window_missing", False),
                     "eval_date": out.get("eval_date"),
                     "eval_window": out.get("eval_window"),
@@ -1516,6 +1647,8 @@ def _is_markdown_table_separator(line: str) -> bool:
 
 
 def _bucket_sort_key(item: dict) -> int:
+    if str(item.get("ai_verdict") or "").strip().lower() == "held":
+        return 8
     b = _canonical_bucket(item.get("bucket"))
     return {"main": 0, "risk": 1}.get(b, 9)
 
@@ -1751,7 +1884,9 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
         tag = _html(r.get("market_tag", "[KRX]"))
         eval_window = _html(r.get("eval_window") or ("08:00~08:10" if r.get("market_tag") == "[NXT]" else "09:00~09:10"))
         outcome = r.get("outcome") or "보류"
-        icon = {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
+        is_held_trade = str(r.get("ai_verdict") or "").strip().lower() == "held"
+        icon = "⚠️" if is_held_trade else {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
+        title = "12:00 AI 보류 매매 복기" if is_held_trade else "12:00 종목 복기"
         source_label = _html(r.get("sell_source_label") or "매도 미확인")
         source_note = "사용자 직접 입력" if r.get("sell_source_label") == "사용자 직접 입력" else source_label
         sell_line = (
@@ -1779,7 +1914,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             else "- 고가 대비 차이: 보류"
         )
         lines = [
-            f"{icon} <b>[12:00 종목 복기 {idx}] {tag} {name} ({code})</b>",
+            f"{icon} <b>[{title} {idx}] {tag} {name} ({code})</b>",
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
             f"- 추천 기준가: {_fmt_money(r.get('entry'))} | 구간 고가: {_fmt_money(r.get('t1_marks'))} ({_html(r.get('t1_marks_hhmm') or '-')})",
             sell_line,
@@ -1791,6 +1926,13 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             "<b>차트 복기</b>",
         ]
         lines = [line for line in lines if line]
+        if is_held_trade:
+            reason = str(r.get("ai_hold_reason") or "").strip()
+            if len(reason) > 110:
+                reason = reason[:107] + "..."
+            lines.insert(2, "- AI 판정: 보류 (승패 추천 집계 제외)")
+            if reason:
+                lines.insert(3, f"- 보류 근거: {_html(reason)}")
         lines.extend(_html(x) for x in _chart_review_lines(r))
         reports.append("\n".join(lines))
     return reports
@@ -1820,7 +1962,7 @@ def _feedback_candidate_flow_line(rows: list[dict]) -> str:
     delivery = audit.get("delivery") or {}
     selected = audit.get("selected_counts") or {}
     candidate = int(delivery.get("ai_candidate_count") or selected.get("total") or 0)
-    scored = len(rows)
+    scored = sum(1 for r in rows if str(r.get("ai_verdict") or "").strip().lower() != "held")
     approved = int(delivery.get("approved_total") or scored)
     held = int(delivery.get("held_count") or max(candidate - approved, 0))
     if candidate <= 0 or (candidate == scored and held <= 0):
@@ -1845,26 +1987,31 @@ def build_feedback_summary_report(results: list[dict]) -> str:
     rows = sorted([dict(x) for x in results], key=_bucket_sort_key)
     if not rows:
         return ""
-    wins = sum(1 for r in rows if r.get("outcome") == "승")
-    losses = sum(1 for r in rows if r.get("outcome") == "패")
-    holds = sum(1 for r in rows if r.get("outcome") == "보류")
+    approved_rows = [r for r in rows if str(r.get("ai_verdict") or "").strip().lower() != "held"]
+    held_rows = [r for r in rows if str(r.get("ai_verdict") or "").strip().lower() == "held"]
+    wins = sum(1 for r in approved_rows if r.get("outcome") == "승")
+    losses = sum(1 for r in approved_rows if r.get("outcome") == "패")
+    holds = sum(1 for r in approved_rows if r.get("outcome") == "보류")
     lines = [
         "📌 <b>[12:00 피드백 요약]</b>",
     ]
     flow_line = _feedback_candidate_flow_line(rows)
     if flow_line:
         lines.append(flow_line)
+    if held_rows:
+        lines.append(f"AI 보류 매매 {len(held_rows)}건 별도 복기 (승패 집계 제외)")
     lines.extend([f"승 {wins} / 패 {losses} / 보류 {holds}", ""])
     for r in rows:
         outcome = r.get("outcome") or "보류"
         name = _html(r.get("name", "?"))
+        prefix = "보류매매 " if str(r.get("ai_verdict") or "").strip().lower() == "held" else ""
         actual = _fmt_pct(r.get("actual_return_pct"))
         high_gap = (
             f"{float(r.get('high_miss_amount') or 0):+,.0f}원 ({-float(r.get('high_miss_pct') or 0):+.2f}%)"
             if r.get("high_miss_pct") is not None
             else "보류"
         )
-        lines.append(f"- {name}: {outcome} | 실제 {actual} | 고가 대비 {high_gap}")
+        lines.append(f"- {prefix}{name}: {outcome} | 실제 {actual} | 고가 대비 {high_gap}")
     return "\n".join(lines)
 
 
@@ -1936,6 +2083,7 @@ def _fetch_evaluated_rows_in_period(
     return (
         session.query(Recommendation)
         .filter(Recommendation.evaluated == 1)
+        .filter(_approved_sql_filter())
         .filter(
             or_(
                 and_(
@@ -2123,6 +2271,7 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
             session.query(Recommendation)
             .filter(
                 Recommendation.evaluated == 1,
+                _approved_sql_filter(),
                 dkey >= since_s,
                 dkey <= until_s,
             )
@@ -2253,8 +2402,8 @@ def generate_monthly_ai_report(
         session.close()
 
 
-def get_recommendations_by_date(dt: date) -> list[dict]:
-    """특정 날짜의 추천 종목 목록 조회."""
+def get_recommendations_by_date(dt: date, *, include_held: bool = False) -> list[dict]:
+    """특정 날짜의 추천 종목 목록 조회. 기본은 AI 승인 추천만 반환한다."""
     _ensure_tables()
     session = SessionLocal()
     try:
@@ -2263,6 +2412,8 @@ def get_recommendations_by_date(dt: date) -> list[dict]:
             .filter(Recommendation.rec_date == dt.isoformat())
             .all()
         )
+        if not include_held:
+            rows = [r for r in rows if _is_approved_row(r)]
         return [
             {
                 "code": _norm_stk_cd(str(r.stock_code or "")),
@@ -2272,6 +2423,8 @@ def get_recommendations_by_date(dt: date) -> list[dict]:
                 "entry": float(r.entry_price or 0),
                 "bucket": r.bucket or "",
                 "market_tag": _market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code),
+                "ai_verdict": r.ai_verdict or "approved",
+                "ai_hold_reason": r.ai_hold_reason or "",
             }
             for r in rows
         ]
@@ -2295,7 +2448,11 @@ def get_adaptive_weight_adjustments(lookback: int = 40) -> dict:
     try:
         rows = (
             session.query(Recommendation)
-            .filter(Recommendation.evaluated == 1, Recommendation.t1_return_pct.isnot(None))
+            .filter(
+                Recommendation.evaluated == 1,
+                Recommendation.t1_return_pct.isnot(None),
+                _approved_sql_filter(),
+            )
             .order_by(Recommendation.id.desc())
             .limit(max(10, lookback))
             .all()
@@ -2379,6 +2536,7 @@ def get_adaptive_weight_adjustments_by_days(days: int = 7) -> dict:
             .filter(
                 Recommendation.evaluated == 1,
                 Recommendation.t1_return_pct.isnot(None),
+                _approved_sql_filter(),
                 Recommendation.rec_date >= since,
             )
             .order_by(Recommendation.id.desc())
