@@ -473,6 +473,53 @@ def get_open_orders(symbol: str | None = None) -> list[dict]:
     return [x for x in rows if isinstance(x, dict)]
 
 
+def iter_orders(
+    *,
+    status: str = "OPEN",
+    symbol: str | None = None,
+    from_date: str | date | None = None,
+    to_date: str | date | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """Return all order rows, following CLOSED pagination when supported."""
+    rows: list[dict] = []
+    cursor: str | None = None
+    status_s = str(status or "OPEN").upper()
+    while True:
+        result = get_orders(
+            status=status_s,
+            symbol=symbol,
+            from_date=from_date,
+            to_date=to_date,
+            cursor=cursor,
+            limit=max(1, min(100, int(limit or 100))),
+        )
+        chunk = result.get("orders") if isinstance(result, dict) else []
+        rows.extend(x for x in (chunk or []) if isinstance(x, dict))
+        if status_s == "OPEN":
+            break
+        cursor = str(result.get("nextCursor") or "") if isinstance(result, dict) else ""
+        if not cursor or not bool(result.get("hasNext")):
+            break
+    return rows
+
+
+def get_closed_orders(
+    *,
+    symbol: str | None = None,
+    from_date: str | date | None = None,
+    to_date: str | date | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    return iter_orders(
+        status="CLOSED",
+        symbol=symbol,
+        from_date=from_date,
+        to_date=to_date,
+        limit=limit,
+    )
+
+
 def get_order(order_id: str) -> dict:
     if not order_id:
         return {}

@@ -4,6 +4,52 @@
 
 ## 2026-06-12
 
+### 토스 CLOSED 주문 백필 및 숫자형 `/sell` 입력 보강
+
+**변경 파일**
+- `stock/toss_api.py` — 토스 `/api/v1/orders?status=CLOSED` 페이지 조회용 `iter_orders()`, `get_closed_orders()` 추가.
+- `stock/toss_order_tracker.py` — 오전 `OPEN` 주문에서 놓친 추천 종목 SELL 주문을 `CLOSED` 주문 목록으로 다시 찾아 공식 체결 기록으로 저장하도록 보강.
+- `telegram_bot/bot.py` — `/sell 1 0907 2885 3`처럼 종목번호/시간/가격/수량만 입력하는 짧은 수동 보정 형식 추가. 기존 긴 형식도 유지.
+- `stock/backtest.py` — 12시 종목별 메시지에 자동추적 실패 시 짧은 보정 입력 힌트를 표시하고, `원로`처럼 어색한 조사 문구를 수정.
+- `news/scheduler.py` — 정오 피드백 재전송 함수가 예전 학습 리포트 묶음이 아니라 새 종목별 메시지 + 짧은 요약 형식을 쓰도록 변경.
+- `tests/test_toss_api.py`, `tests/test_toss_order_tracker.py` — CLOSED 주문 페이지 조회와 닫힌 SELL 주문 백필 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 실제로 오늘 매도했다면 주문은 체결 완료 상태로 남아야 하므로, 밤에 다시 확인할 때도 `OPEN`만 볼 게 아니라 `CLOSED` 주문 목록을 조회해야 한다.
+- 시장가/즉시체결 주문은 `OPEN` 상태로 머무는 시간이 짧아 오전 20초 주기 추적 사이에 지나가면 놓칠 수 있다.
+- 수동 보정은 정상 흐름이 아니지만, 정말 실패했을 때는 사용자가 긴 날짜/종목코드를 치지 않고 피드백에 나온 번호와 숫자만 넣도록 줄이는 편이 낫다.
+- 임시 PowerShell 인라인 전송에서 한글이 깨질 수 있으므로, 재전송은 UTF-8 코드 파일 안의 함수로 처리하게 바꿨다.
+
+**리스크/롤백 포인트**
+- 토스 명세에는 `CLOSED` 주문 파라미터가 있지만, 설명에 현재 `closed-not-supported`가 반환될 수 있다는 문구도 있어 실패 시 장애 원인으로 상태 파일에 남긴다.
+- `.env`에 `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`, 필요 시 `TOSS_ACCOUNT_SEQ`가 없으면 주문 백필은 실행되지 않는다.
+- 수동 `/sell`은 여전히 `AUTO_TRACE_FAILED` 종목에만 허용하며, 공식 토스 체결 기록이 있으면 중복 저장하지 않는다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile telegram_bot\bot.py stock\toss_api.py stock\toss_order_tracker.py stock\backtest.py news\scheduler.py
+# OK
+py -m pytest tests/test_toss_api.py tests/test_toss_order_tracker.py tests/test_sender.py -q
+# 13 passed
+py -m pytest -q
+# 116 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- stock/toss_api.py stock/toss_order_tracker.py telegram_bot/bot.py stock/backtest.py news/scheduler.py tests/test_toss_api.py tests/test_toss_order_tracker.py
+# OK
+```
+
+**Handoff**
+- **Done**: 닫힌 토스 주문 백필, 숫자형 `/sell` 입력, 새 정오 재전송 함수, 종목별 보정 힌트와 문장 조사를 보강했다.
+- **Not done**: 로컬 `.env`에 토스 키가 없어 실제 계좌의 오늘 주문 조회는 실행하지 못했다.
+- **Next top 3**: 토스 키 재발급 후 `.env` 반영 / `resend_noon_feedback_for_rec_date("2026-06-11")`로 공식 체결 백필 확인 / 다음 거래일 오전 `OPEN`+`CLOSED` 추적 로그 확인.
+
+---
+
+## 2026-06-12
+
 ### 토스 API 우선 전환 및 추천 매도 추적 재설계
 
 **변경 파일**

@@ -453,112 +453,52 @@ async def resend_noon_feedback_for_rec_date(
     intro_prefix: str = "🔄 <b>[12:00 피드백 재전송]</b>",
 ) -> bool:
     """
-    이미 평가된 추천일(rec_date)에 대해 상세·학습(및 선택적으로 가중치·테마)만 다시 보낸다.
-    DB의 entry·T+1 값은 사전에 merge_json / reprice 로 맞춰 둘 것.
+    이미 평가된 추천일(rec_date)을 새 12시 포맷으로 다시 보낸다.
+    순서: 시작 메시지 1개 → 종목별 메시지 → 마지막 요약.
     """
     from stock.backtest import (
-        build_feedback_detail_report,
-        generate_learning_report,
+        build_feedback_stock_detail_reports,
+        build_feedback_summary_report,
+        diagnose_noon_feedback_empty,
+        evaluate_pending_for_rec_date,
         get_evaluated_feedback_results_for_rec_date,
+        reprice_evaluated_recommendations,
     )
+    from stock.toss_order_tracker import mark_auto_trace_failures_for_rec_date
 
     label = f"추천일 {rec_date_iso}"
-    await _send_with_plain_fallback(
-        f"{intro_prefix} {label} 기준 종목별 상세·학습을 다시 보냅니다…",
+    ok_all = True
+    if not await _send_with_plain_fallback(
+        f"{intro_prefix} {label} 기준 새 피드백 형식으로 다시 보냅니다.",
         label="12:00 resend intro",
-    )
-    results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date_iso)
-    if not results:
-        await _send_with_plain_fallback(
-            f"⚠️ {label} 에 evaluated=1 인 추천이 없습니다. DB·날짜를 확인하세요.",
-            label="12:00 resend empty",
-        )
+    ):
         return False
 
-    try:
-        detail_report = await _run_sync(build_feedback_detail_report, results)
-        if detail_report:
-            await _send_with_plain_fallback(detail_report, label="12:00 resend detail")
-    except Exception as _de:
-        logger.warning("정오 상세 재전송 실패: %s", _de)
-
-    learning = await _run_sync(generate_learning_report, results)
-    if learning:
-        full = f"🎓 <b>[학습 보고서]</b> {label} 분석 (재전송)\n\n" + learning
-        await _send_with_plain_fallback(full, label="12:00 resend learning")
-
-    if not include_extras:
-        return True
-
-    try:
-        from stock.backtest import (
-            get_adaptive_weight_adjustments,
-            get_adaptive_weight_adjustments_by_days,
+    await _run_sync(mark_auto_trace_failures_for_rec_date, rec_date_iso)
+    await _run_sync(evaluate_pending_for_rec_date, rec_date_iso)
+    await _run_sync(reprice_evaluated_recommendations, None, rec_date_iso)
+    results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date_iso)
+    if not results:
+        detail = await _run_sync(diagnose_noon_feedback_empty, None, rec_date_iso)
+        return await _send_with_plain_fallback(
+            detail,
+            label="12:00 resend empty",
         )
-        from stock.strategy_score import normalize_weights
-
-        w = await _run_sync(get_adaptive_weight_adjustments)
-        w7 = await _run_sync(get_adaptive_weight_adjustments_by_days, 7)
-
-        def _fmt_factor(v: float) -> str:
-            pct = (float(v) - 1.0) * 100.0
-            return f"{float(v):.3f} ({pct:+.1f}%)"
-
-        def _fmt_delta(now_v: float, past_v: float) -> str:
-            return f"{(float(now_v) - float(past_v)) * 100:+.1f}%p"
-
-        if _is_adaptive_weight_meaningful(w, w7):
-            nw = normalize_weights(w)
-            await _run_sync(
-                send_message,
-                "🧠 <b>[점수표 적응 가중치]</b> (재전송)\n"
-                f"- 뉴스: {_fmt_factor(w.get('news', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('news', 1.0), w7.get('news', 1.0))}\n"
-                f"- 수급: {_fmt_factor(w.get('flow', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('flow', 1.0), w7.get('flow', 1.0))}\n"
-                f"- 퀀트: {_fmt_factor(w.get('quant', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('quant', 1.0), w7.get('quant', 1.0))}\n"
-                f"- 테마: {_fmt_factor(w.get('theme', 1.0))} | 최근7일 대비 {_fmt_delta(w.get('theme', 1.0), w7.get('theme', 1.0))}\n"
-                f"- 학습 표본: 전체 {int(w.get('sample', 0))}건 / 최근7일 {int(w7.get('sample', 0))}건\n\n"
-                "<b>[오늘 반영 정규화 가중치]</b>\n"
-                f"- 뉴스 {nw.get('news', 0):.1f} / 수급 {nw.get('flow', 0):.1f} / "
-                f"퀀트 {nw.get('quant', 0):.1f} / 테마 {nw.get('theme', 0):.1f}\n\n"
-                "※ 1.000이 기준값, +는 비중 강화 / -는 비중 축소",
-            )
-        else:
-            logger.info("적응 가중치 변화 없음/표본 부족(재전송) — 전송 생략")
-    except Exception as _we:
-        logger.warning("적응 가중치 재전송 실패: %s", _we)
 
     try:
-        from stock.theme_mapper import get_rising_themes, find_catch_up_stocks
+        detail_reports = await _run_sync(build_feedback_stock_detail_reports, results)
+        for detail_report in detail_reports:
+            ok_all = bool(await _send_with_plain_fallback(detail_report, label="12:00 resend stock detail")) and ok_all
+        summary_report = await _run_sync(build_feedback_summary_report, results)
+        if summary_report:
+            ok_all = bool(await _send_with_plain_fallback(summary_report, label="12:00 resend summary")) and ok_all
+        else:
+            ok_all = False
+    except Exception as _de:
+        logger.warning("정오 새 포맷 재전송 실패: %s", _de)
+        ok_all = False
 
-        rising = await _run_sync(get_rising_themes, 3.0, 3)
-        if rising:
-            lines = ["\n🔥 <b>[오늘 상승 테마 & 캐치업 후보]</b> (재전송)"]
-            for theme in rising:
-                theme_name = theme.get("keyword", "")
-                theme_diff = theme.get("diff", 0)
-                theme_code = theme.get("keyword_idx", "")
-                lines.append(f"\n#{theme['rank']} {theme_name} <b>{theme_diff:+.1f}%</b>")
-
-                if theme_code:
-                    catch = await _run_sync(find_catch_up_stocks, theme_code, 10.0)
-                    catch_up = catch.get("catch_up", [])[:3]
-                    if catch_up:
-                        for s in catch_up:
-                            tag = _market_tag(s.get("name", ""), s.get("code", ""), s)
-                            lines.append(
-                                f"  ↳ {tag} {s['name']}({s['code']}) | "
-                                f"캐치업갭 {s['catch_up_gap']}% | 현재 {s['change_pct']:+.1f}%"
-                            )
-                    else:
-                        lines.append("  ↳ 캐치업 후보 없음")
-                else:
-                    lines.append("  ↳ 테마 코드 없음")
-
-            await _run_sync(send_message, "\n".join(lines))
-    except Exception as _te:
-        logger.warning("정오 테마·캐치업 재전송 실패: %s", _te)
-
-    return True
+    return ok_all
 
 
 async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):

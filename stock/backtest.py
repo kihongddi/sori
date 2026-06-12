@@ -1688,10 +1688,10 @@ def _chart_review_lines(r: dict) -> list[str]:
             "4) 다음에는 같은 상황이면 점수보다 데이터 확보 여부를 우선 점검합니다.",
         ]
 
-    lines.append(f"1) 초반 고가는 {high_hm}에 {_fmt_money(mark)}로 잡혔습니다.")
+    lines.append(f"1) 초반 고가는 {high_hm}에 {_fmt_money(mark)}으로 잡혔습니다.")
     if close is not None:
         drift = "밀렸습니다" if close < mark else "버텼습니다"
-        lines.append(f"2) 이후 10시 부근 종가는 {_fmt_money(close)}로, 초반 고가 대비 {drift}.")
+        lines.append(f"2) 이후 10시 부근 종가는 {_fmt_money(close)}으로, 초반 고가 대비 {drift}.")
     else:
         lines.append("2) 이후 흐름은 종가 봉이 없어 추가 확인이 필요합니다.")
     if vol is not None or all_vol is not None:
@@ -1730,6 +1730,16 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             if r.get("actual_sell_price")
             else "- 실제 매도: 매도 미확인 / 채점 보류"
         )
+        manual_hint = ""
+        if not r.get("actual_sell_price"):
+            try:
+                from stock.toss_order_tracker import get_trace_state_for_symbol
+
+                trace_state = get_trace_state_for_symbol(str(r.get("rec_date") or "")[:10], str(r.get("code") or ""))
+                if trace_state.get("status") == "AUTO_TRACE_FAILED":
+                    manual_hint = f"- 보정 입력: /sell {idx} HHMM 가격 수량"
+            except Exception:
+                manual_hint = ""
         diff_line = (
             f"- 고가 대비 차이: {float(r.get('high_miss_amount') or 0):+,.0f}원 / {-float(r.get('high_miss_pct') or 0):+.2f}%"
             if r.get("high_miss_pct") is not None
@@ -1740,11 +1750,13 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
             f"- 추천 기준가: {_fmt_money(r.get('entry'))} | 구간 고가: {_fmt_money(r.get('t1_marks'))} ({_html(r.get('t1_marks_hhmm') or '-')})",
             sell_line,
+            manual_hint,
             f"- 실제 수익률: {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
             diff_line,
             "",
             "<b>차트 복기</b>",
         ]
+        lines = [line for line in lines if line]
         lines.extend(_html(x) for x in _chart_review_lines(r))
         reports.append("\n".join(lines))
     return reports

@@ -77,6 +77,34 @@ def test_account_header_is_sent_for_order_history(monkeypatch):
     assert seen["X-Tossinvest-Account"] == "1"
 
 
+def test_closed_orders_follow_cursor(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(toss_api, "_ACCESS_TOKEN", "tok")
+    monkeypatch.setattr(toss_api, "_TOKEN_EXPIRES_AT", 9999999999.0)
+    seen_params = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        seen_params.append(dict(params or {}))
+        if params.get("cursor"):
+            return _Resp(
+                200,
+                {"result": {"orders": [{"orderId": "b"}], "nextCursor": None, "hasNext": False}},
+            )
+        return _Resp(
+            200,
+            {"result": {"orders": [{"orderId": "a"}], "nextCursor": "n2", "hasNext": True}},
+        )
+
+    monkeypatch.setattr(toss_api.requests, "request", fake_request)
+
+    rows = toss_api.get_closed_orders(symbol="005930", from_date="2026-06-12", to_date="2026-06-12")
+
+    assert [r["orderId"] for r in rows] == ["a", "b"]
+    assert seen_params[0]["status"] == "CLOSED"
+    assert seen_params[0]["symbol"] == "005930"
+    assert seen_params[1]["cursor"] == "n2"
+
+
 def test_current_price_normalizes_result(monkeypatch):
     _configure(monkeypatch)
     monkeypatch.setattr(

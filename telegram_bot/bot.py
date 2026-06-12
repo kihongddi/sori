@@ -10,6 +10,7 @@ import sys
 import subprocess
 from pathlib import Path
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
 from config import TELEGRAM_BOT_TOKEN
@@ -23,6 +24,7 @@ _COMMAND_LAST_RUN: dict[str, float] = {}
 _DEFAULT_COMMAND_COOLDOWN_SEC = 5.0
 _EXPENSIVE_COMMAND_COOLDOWN_SEC = 30.0
 _ROOT = Path(__file__).resolve().parents[1]
+_KST = ZoneInfo("Asia/Seoul")
 
 
 def _escape_telegram_html(text: str) -> str:
@@ -91,7 +93,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/runtestsquick — 빠른 테스트\n"
         "/runtestsfull — 전체 테스트\n"
         "/report — 백테스트 성적표(최근 7일)\n"
-        "/sell — 자동 추적 실패 매도 보정 입력\n"
+        "/sell 1 0907 2885 3 — 자동 추적 실패 매도 보정 입력\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
         "/token — AI 토큰 사용량\n"
         "/help — 전체 명령어 안내\n\n"
@@ -520,33 +522,78 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 성적표 조회 오류: {e}")
 
 
+def _sell_usage_text(candidates: list[dict] | None = None) -> str:
+    lines = [
+        "형식: /sell 1 0907 2885 3",
+        "뜻: 종목번호 시간 가격 수량",
+        "예: /sell 2 0905 29900 3",
+        "",
+        "또는: /sell 136480 0907 2885 3",
+    ]
+    if candidates:
+        lines.append("")
+        lines.append("입력 가능:")
+        for i, row in enumerate(candidates, 1):
+            lines.append(f"{i}. {row.get('name') or row.get('code')} ({row.get('code')})")
+    return "\n".join(lines)
+
+
+def _sell_trade_day_from_update(update: Update) -> datetime:
+    if update and update.message and update.message.date:
+        return update.message.date.astimezone(_KST)
+    return datetime.now(tz=_KST)
+
+
+def _parse_sell_hhmm(raw: str) -> tuple[int, int]:
+    text = str(raw or "").strip()
+    if ":" in text:
+        hh_s, mm_s = text.split(":", 1)
+        hh, mm = int(hh_s), int(mm_s)
+    else:
+        digits = re.sub(r"\D", "", text)
+        if len(digits) == 3:
+            hh, mm = int(digits[0]), int(digits[1:])
+        elif len(digits) == 4:
+            hh, mm = int(digits[:2]), int(digits[2:])
+        else:
+            raise ValueError("time must be HHMM")
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError("time out of range")
+    return hh, mm
+
+
 async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
+    /sell 1 0907 72100 3
     /sell 005930 2026-06-12 08:07 72100 3
     자동 orderId 추적 실패 때만 쓰는 수동 매도 보정 입력.
     """
     if not await _check_command_cooldown(update, "/sell", _DEFAULT_COMMAND_COOLDOWN_SEC):
         return
     args = list(context.args or [])
-    if len(args) != 5:
-        await update.message.reply_text(
-            "형식: /sell 005930 2026-06-12 08:07 72100 3\n"
-            "자동 매도 추적 실패 종목에만 입력할 수 있어요."
-        )
-        return
+    if len(args) not in (4, 5):
+        try:
+            from stock.toss_order_tracker import get_manual_sell_candidates
 
-    code_raw, date_s, time_s, price_s, qty_s = args
-    code = _base_stock_code(code_raw)
-    if not _is_korean_stock_code(code):
-        await update.message.reply_text("종목코드는 6자리 숫자로 입력해 주세요.")
+            candidates = get_manual_sell_candidates(_sell_trade_day_from_update(update).date())
+        except Exception:
+            candidates = []
+        await update.message.reply_text(_sell_usage_text(candidates))
         return
 
     try:
-        sell_dt = datetime.fromisoformat(f"{date_s}T{time_s}:00+09:00")
+        if len(args) == 5:
+            code_token, date_s, time_s, price_s, qty_s = args
+            sell_day = datetime.fromisoformat(f"{date_s}T00:00:00+09:00").date()
+        else:
+            code_token, time_s, price_s, qty_s = args
+            sell_day = _sell_trade_day_from_update(update).date()
+        hh, mm = _parse_sell_hhmm(time_s)
+        sell_dt = datetime(sell_day.year, sell_day.month, sell_day.day, hh, mm, tzinfo=_KST)
         price = float(price_s.replace(",", ""))
         qty = int(float(qty_s.replace(",", "")))
     except Exception:
-        await update.message.reply_text("날짜/시간/가격/수량 형식을 확인해 주세요.")
+        await update.message.reply_text("입력값을 확인해 주세요.\n" + _sell_usage_text())
         return
     if price <= 0 or qty <= 0:
         await update.message.reply_text("매도가와 수량은 0보다 커야 합니다.")
@@ -554,7 +601,7 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         from stock.backtest import get_recommendations_by_date, previous_market_day
-        from stock.toss_order_tracker import get_trace_state_for_symbol
+        from stock.toss_order_tracker import get_manual_sell_candidates, get_trace_state_for_symbol
         from stock.trade_review import (
             get_sell_execution_for_recommendation,
             has_official_sell_execution,
@@ -567,6 +614,21 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _base_stock_code(str(r.get("code") or r.get("stock_code") or "")): r
             for r in recs
         }
+        candidates = get_manual_sell_candidates(sell_dt.date())
+        if _is_korean_stock_code(code_token):
+            code = _base_stock_code(code_token)
+        else:
+            try:
+                idx = int(re.sub(r"\D", "", str(code_token)))
+            except Exception:
+                idx = 0
+            if idx < 1 or idx > len(candidates):
+                await update.message.reply_text(
+                    "종목번호를 찾지 못했습니다.\n" + _sell_usage_text(candidates)
+                )
+                return
+            code = _base_stock_code(str(candidates[idx - 1].get("code") or ""))
+
         if code not in rec_map:
             await update.message.reply_text(
                 f"거부: {code}는 직전 추천 거래일 {rec_date} 추천 종목이 아닙니다."
@@ -576,7 +638,8 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if trace_state.get("status") != "AUTO_TRACE_FAILED":
             await update.message.reply_text(
                 f"거부: {code}는 아직 AUTO_TRACE_FAILED 상태가 아닙니다. "
-                "수동 입력은 자동 추적 실패 종목에만 허용합니다."
+                "수동 입력은 자동 추적 실패 종목에만 허용합니다.\n"
+                + _sell_usage_text(candidates)
             )
             return
         if has_official_sell_execution(rec_date, code):
@@ -721,7 +784,7 @@ def run_bot(token=None):
                 BotCommand("runtestsfull", "전체 테스트"),
                 BotCommand("restart", "봇 재시작"),
                 BotCommand("report", "백테스트 성적표(최근 7일)"),
-                BotCommand("sell", "자동 추적 실패 매도 보정 입력"),
+                BotCommand("sell", "예: /sell 1 0907 2885 3"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
                 BotCommand("token", "AI 토큰 사용량"),
                 BotCommand("help", "전체 명령어 안내"),
