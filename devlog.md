@@ -4,6 +4,42 @@
 
 ## 2026-06-12
 
+### 매도 미확인 원인 표시 보강
+
+**변경 파일**
+- `stock/toss_order_tracker.py` — 이미 `AUTO_TRACE_FAILED` 상태인 종목도 재조회 때마다 실패 원인을 최신 상태로 갱신하도록 수정.
+- `stock/backtest.py` — 12시 종목별 복기 메시지에 `매도 조회 상태` 한 줄을 추가해 토스 키 미설정/닫힌 주문 조회 실패/orderId 미포착 원인을 표시.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 매도했는데 메시지가 `매도 미확인`만 표시되면 사용자가 매도하지 않은 것처럼 오해할 수 있다.
+- 이번 로컬 환경은 `.env`에 토스 키가 없어 주문 조회 자체가 실행되지 않았는데, 그 원인이 텔레그램에 드러나지 않았다.
+- 이전 상태 파일에 남은 오래된 실패 문구가 계속 재사용되어 원인 추적이 흐려졌다.
+
+**리스크/롤백 포인트**
+- 12시 피드백 문구가 한 줄 늘어난다. 원치 않으면 `stock/backtest.py`의 `trace_line` 표시만 제거하면 된다.
+- 런타임 상태 파일 `data/toss_order_traces.json`은 실행 중 갱신됐지만 커밋 대상이 아니다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\toss_order_tracker.py stock\backtest.py news\scheduler.py
+# OK
+py -m pytest tests/test_toss_order_tracker.py tests/test_toss_api.py -q
+# 8 passed
+resend_noon_feedback_for_rec_date("2026-06-11")
+# sent_ok=True
+```
+
+**Handoff**
+- **Done**: `매도 미확인`의 실제 원인을 12시 피드백에 표시하도록 수정하고 재전송했다.
+- **Not done**: `.env`에 토스 키가 없어 실제 계좌 주문 조회는 아직 실행하지 못했다.
+- **Next top 3**: 재발급 토스 키 `.env` 반영 / 2026-06-11 주문 백필 재실행 / 2026-06-12 추천 3개는 2026-06-15 12시 평가 확인.
+
+---
+
+## 2026-06-12
+
 ### 토스 CLOSED 주문 백필 및 숫자형 `/sell` 입력 보강
 
 **변경 파일**

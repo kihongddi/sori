@@ -1712,6 +1712,21 @@ def _chart_review_lines(r: dict) -> list[str]:
     return lines[:6]
 
 
+def _trace_failure_label(reason: str) -> str:
+    text = str(reason or "")
+    if "not configured" in text:
+        return "토스 API 키 미설정으로 주문 조회 불가"
+    if "closed-not-supported" in text or "unsupported" in text:
+        return "토스 닫힌 주문 조회 미지원/실패로 확인 불가"
+    if "query had errors" in text or "query failed" in text:
+        return "토스 주문 조회 오류로 확인 불가"
+    if "OPEN or CLOSED" in text:
+        return "토스 OPEN/CLOSED 주문에서 orderId 미포착"
+    if text:
+        return text[:80]
+    return "자동 매도 추적 실패"
+
+
 def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
     """12:00 피드백: 종목 1개당 메시지 1개."""
     reports: list[str] = []
@@ -1731,15 +1746,18 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             else "- 실제 매도: 매도 미확인 / 채점 보류"
         )
         manual_hint = ""
+        trace_line = ""
         if not r.get("actual_sell_price"):
             try:
                 from stock.toss_order_tracker import get_trace_state_for_symbol
 
                 trace_state = get_trace_state_for_symbol(str(r.get("rec_date") or "")[:10], str(r.get("code") or ""))
                 if trace_state.get("status") == "AUTO_TRACE_FAILED":
+                    trace_line = f"- 매도 조회 상태: {_html(_trace_failure_label(trace_state.get('reason', '')))}"
                     manual_hint = f"- 보정 입력: /sell {idx} HHMM 가격 수량"
             except Exception:
                 manual_hint = ""
+                trace_line = ""
         diff_line = (
             f"- 고가 대비 차이: {float(r.get('high_miss_amount') or 0):+,.0f}원 / {-float(r.get('high_miss_pct') or 0):+.2f}%"
             if r.get("high_miss_pct") is not None
@@ -1750,6 +1768,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
             f"- 추천 기준가: {_fmt_money(r.get('entry'))} | 구간 고가: {_fmt_money(r.get('t1_marks'))} ({_html(r.get('t1_marks_hhmm') or '-')})",
             sell_line,
+            trace_line,
             manual_hint,
             f"- 실제 수익률: {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
             diff_line,

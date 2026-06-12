@@ -366,22 +366,24 @@ def mark_auto_trace_failures_for_rec_date(rec_date: str) -> list[dict]:
     state = _load_state()
     failures: list[dict] = []
     now_s = _now_kst().isoformat(timespec="seconds")
+    if backfill_result.get("skipped") == "toss_not_configured":
+        fail_reason = "Toss API is not configured; orderId lookup could not run."
+    elif backfill_result.get("closed_query_unsupported"):
+        fail_reason = "No OPEN orderId captured and Toss CLOSED order query is unsupported."
+    elif backfill_result.get("errors"):
+        fail_reason = "No orderId captured; Toss CLOSED order query had errors."
+    else:
+        fail_reason = "No Toss SELL orderId captured in OPEN or CLOSED orders before noon feedback."
     for code, row in watchlist.items():
         existing = get_sell_execution_for_recommendation(rec_date, code)
         if existing:
             continue
         sym = _symbol_block(state, rec_date, code)
-        if sym.get("status") != "AUTO_TRACE_FAILED":
-            sym["status"] = "AUTO_TRACE_FAILED"
+        sym["status"] = "AUTO_TRACE_FAILED"
+        sym["lastFailedAt"] = now_s
+        if not sym.get("failedAt"):
             sym["failedAt"] = now_s
-            if backfill_result.get("skipped") == "toss_not_configured":
-                sym["reason"] = "Toss API is not configured; orderId lookup could not run."
-            elif backfill_result.get("closed_query_unsupported"):
-                sym["reason"] = "No OPEN orderId captured and Toss CLOSED order query is unsupported."
-            elif backfill_result.get("errors"):
-                sym["reason"] = "No orderId captured; Toss CLOSED order query had errors."
-            else:
-                sym["reason"] = "No Toss SELL orderId captured in OPEN or CLOSED orders before noon feedback."
+        sym["reason"] = fail_reason
         failures.append(
             {
                 "rec_date": rec_date,
