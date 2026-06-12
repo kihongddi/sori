@@ -336,11 +336,30 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
 
     text = bt.build_feedback_summary_report(
         [
-            {"rec_date": "2026-06-11", "name": "하림", "outcome": "승", "actual_return_pct": 2.96},
-            {"rec_date": "2026-06-11", "name": "원익홀딩스", "outcome": "승", "actual_return_pct": 2.74},
+            {
+                "rec_date": "2026-06-11",
+                "name": "하림",
+                "bucket": "risk",
+                "entry": 2870,
+                "actual_sell_qty": 500,
+                "outcome": "승",
+                "actual_return_pct": 2.96,
+            },
+            {
+                "rec_date": "2026-06-11",
+                "name": "원익홀딩스",
+                "bucket": "risk",
+                "entry": 29000,
+                "actual_sell_qty": 20,
+                "outcome": "승",
+                "actual_return_pct": 2.74,
+            },
             {
                 "rec_date": "2026-06-11",
                 "name": "동우팜투테이블",
+                "bucket": "main",
+                "entry": 2345,
+                "actual_sell_qty": 400,
                 "outcome": "승",
                 "actual_return_pct": 1.2,
                 "ai_verdict": "held",
@@ -353,6 +372,10 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
     assert "채점 3개" in text
     assert "AI 보류 매매 1건 포함 채점" in text
     assert "승 3 / 패 0 / 보류 0" in text
+    assert "시드 분배(추천가×매도수량)" in text
+    assert "위험 2,015,000원 (68.2%)" in text
+    assert "보류 938,000원 (31.8%)" in text
+    assert "보류 비중 31.8%는 큽니다" in text
     assert "보류매매 동우팜투테이블" in text
 
 
@@ -409,6 +432,7 @@ def test_feedback_detail_marks_held_trade_as_separate_review():
         ]
     )[0]
 
+    assert text.startswith("✅")
     assert "[12:00 AI 보류 매매 복기 1]" in text
     assert "AI 판정: 보류 (실제 매매 승패 집계 포함)" in text
     assert "AI는 보류였지만 실제 매매 결과는 승으로 채점합니다." in text

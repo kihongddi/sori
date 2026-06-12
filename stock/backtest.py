@@ -1893,7 +1893,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
         eval_window = _html(r.get("eval_window") or ("08:00~08:10" if r.get("market_tag") == "[NXT]" else "09:00~09:10"))
         outcome = r.get("outcome") or "보류"
         is_held_trade = str(r.get("ai_verdict") or "").strip().lower() == "held"
-        icon = "⚠️" if is_held_trade else {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
+        icon = {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
         title = "12:00 AI 보류 매매 복기" if is_held_trade else "12:00 종목 복기"
         source_label = _html(r.get("sell_source_label") or "매도 미확인")
         source_note = "사용자 직접 입력" if r.get("sell_source_label") == "사용자 직접 입력" else source_label
@@ -1991,6 +1991,56 @@ def _feedback_candidate_flow_line(rows: list[dict]) -> str:
     return f"추천 흐름: 후보 {candidate}개 → AI 보류 {held_text} → 채점 {scored}개"
 
 
+def _seed_bucket_key(row: dict) -> str:
+    if str(row.get("ai_verdict") or "").strip().lower() == "held":
+        return "held"
+    return "risk" if _canonical_bucket(row.get("bucket")) == "risk" else "main"
+
+
+def _seed_allocation_lines(rows: list[dict]) -> list[str]:
+    amounts = {"main": 0.0, "risk": 0.0, "held": 0.0}
+    missing = 0
+    for r in rows:
+        entry = _optional_float(r.get("entry"))
+        qty = _optional_float(r.get("actual_sell_qty"))
+        if entry is None or qty is None or entry <= 0 or qty <= 0:
+            missing += 1
+            continue
+        amounts[_seed_bucket_key(r)] += float(entry) * float(qty)
+
+    total = sum(amounts.values())
+    if total <= 0:
+        return []
+
+    def pct(key: str) -> float:
+        return round(amounts[key] / total * 100, 1)
+
+    main_pct = pct("main")
+    risk_pct = pct("risk")
+    held_pct = pct("held")
+    lines = [
+        (
+            "시드 분배(추천가×매도수량): "
+            f"메인 {amounts['main']:,.0f}원 ({main_pct:.1f}%) / "
+            f"위험 {amounts['risk']:,.0f}원 ({risk_pct:.1f}%) / "
+            f"보류 {amounts['held']:,.0f}원 ({held_pct:.1f}%)"
+        )
+    ]
+    if held_pct >= 30:
+        lines.append(f"시드 피드백: 보류 비중 {held_pct:.1f}%는 큽니다. 다음에는 보류 종목은 소액 확인매매로 낮추는 쪽이 좋습니다.")
+    elif held_pct > 0:
+        lines.append(f"시드 피드백: 보류 비중 {held_pct:.1f}%는 승패와 별개로 계속 제한 관리 대상입니다.")
+    elif risk_pct >= 70:
+        lines.append(f"시드 피드백: 위험 비중 {risk_pct:.1f}%가 높습니다. 메인 후보가 없을 때는 총투입 시드를 줄이는 편이 좋습니다.")
+    else:
+        lines.append("시드 피드백: 보류 비중은 0%이며, 메인/위험 비중만 관리하면 됩니다.")
+    if main_pct == 0 and (risk_pct + held_pct) > 0:
+        lines.append("시드 피드백: 메인 비중이 0%라 하루 전체가 위험/보류 쪽으로 쏠렸습니다.")
+    if missing:
+        lines.append(f"참고: 수량/기준가 부족 {missing}건은 시드 분배 계산에서 제외했습니다.")
+    return lines
+
+
 def build_feedback_summary_report(results: list[dict]) -> str:
     """12:00 피드백 마지막 짧은 요약."""
     rows = sorted([dict(x) for x in results], key=_bucket_sort_key)
@@ -2008,7 +2058,11 @@ def build_feedback_summary_report(results: list[dict]) -> str:
         lines.append(flow_line)
     if held_rows:
         lines.append(f"AI 보류 매매 {len(held_rows)}건 포함 채점")
-    lines.extend([f"승 {wins} / 패 {losses} / 보류 {holds}", ""])
+    lines.append(f"승 {wins} / 패 {losses} / 보류 {holds}")
+    seed_lines = _seed_allocation_lines(rows)
+    if seed_lines:
+        lines.extend(seed_lines)
+    lines.append("")
     for r in rows:
         outcome = r.get("outcome") or "보류"
         name = _html(r.get("name", "?"))
