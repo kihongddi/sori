@@ -4,6 +4,47 @@
 
 ## 2026-06-13
 
+### AI 보류 매매도 승패 채점에 포함
+
+**변경 파일**
+- `stock/backtest.py` — 12시 피드백 요약에서 AI 보류 매매도 승/패/보류 합계에 포함하도록 변경. 보류 매매 상세에는 실제 결과 해석 문구를 추가.
+- `tests/test_backtest_rec_date_stats.py` — 보류 매매가 승패 합계에 포함되고, 상세 메시지에 “보류였지만 실제 결과는 승/패” 해석이 표시되는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제로 매매한 종목이면 AI가 보류 판정했더라도 결과 채점에서 빼면 안 된다.
+- 보류 판정은 “집계 제외” 사유가 아니라, 피드백에서 결과를 해석하는 단서여야 한다.
+- 동우팜투테이블처럼 AI 보류였지만 실제 매매가 발생한 경우에도 전체 승패 수에 포함해 하루 결과를 봐야 한다.
+
+**리스크/롤백 포인트**
+- 보류 매매가 실제 승패 집계와 `/report` 계열 평가 표본에도 포함된다.
+- 메시지에는 `보류매매` 꼬리표를 유지해, 일반 승인 추천과 구분 가능하게 했다.
+- 문제가 있으면 `stock/backtest.py`의 `build_feedback_summary_report()`와 `_fetch_evaluated_rows_in_period()` 변경만 되돌리면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 14 passed
+py -m pytest -q
+# 124 passed
+py main.py --test
+# 테스트 완료
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: AI 보류 매매를 승패 합계에 포함하도록 바꾸고, 2026-06-11 피드백을 다시 전송했다. 현재 요약은 `채점 3개`, `승 3 / 패 0 / 보류 0`으로 표시된다.
+- **Not done**: 보류 판정 기준 자체나 매매 금지 로직은 건드리지 않았다.
+- **Next top 3**: 2026-06-15 12시 피드백에서 보류/승인 혼합 케이스 문구 확인 / 보류 매매가 패일 때 해석 문구 확인 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-13
+
 ### AI 보류 후보도 실제 매매 시 12시 복기 포함
 
 **변경 파일**

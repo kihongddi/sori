@@ -350,9 +350,9 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
 
     assert "후보 3개" in text
     assert "AI 보류 1개(동우팜투테이블)" in text
-    assert "채점 2개" in text
-    assert "AI 보류 매매 1건 별도 복기" in text
-    assert "승 2 / 패 0 / 보류 0" in text
+    assert "채점 3개" in text
+    assert "AI 보류 매매 1건 포함 채점" in text
+    assert "승 3 / 패 0 / 보류 0" in text
     assert "보류매매 동우팜투테이블" in text
 
 
@@ -410,5 +410,6 @@ def test_feedback_detail_marks_held_trade_as_separate_review():
     )[0]
 
     assert "[12:00 AI 보류 매매 복기 1]" in text
-    assert "AI 판정: 보류 (승패 추천 집계 제외)" in text
+    assert "AI 판정: 보류 (실제 매매 승패 집계 포함)" in text
+    assert "AI는 보류였지만 실제 매매 결과는 승으로 채점합니다." in text
     assert "보류 근거" in text

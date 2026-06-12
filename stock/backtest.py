@@ -1875,6 +1875,14 @@ def _trace_failure_label(reason: str) -> str:
     return "자동 매도 추적 실패"
 
 
+def _held_trade_interpretation(outcome: str) -> str:
+    if outcome == "승":
+        return "AI는 보류였지만 실제 매매 결과는 승으로 채점합니다."
+    if outcome == "패":
+        return "AI 보류 경고가 맞았던 거래로, 실제 매매 결과는 패입니다."
+    return "AI 보류였고 실제 매도 확인이 부족해 채점 보류입니다."
+
+
 def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
     """12:00 피드백: 종목 1개당 메시지 1개."""
     reports: list[str] = []
@@ -1930,9 +1938,10 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             reason = str(r.get("ai_hold_reason") or "").strip()
             if len(reason) > 110:
                 reason = reason[:107] + "..."
-            lines.insert(2, "- AI 판정: 보류 (승패 추천 집계 제외)")
+            lines.insert(2, "- AI 판정: 보류 (실제 매매 승패 집계 포함)")
+            lines.insert(3, f"- 해석: {_html(_held_trade_interpretation(outcome))}")
             if reason:
-                lines.insert(3, f"- 보류 근거: {_html(reason)}")
+                lines.insert(4, f"- 보류 근거: {_html(reason)}")
         lines.extend(_html(x) for x in _chart_review_lines(r))
         reports.append("\n".join(lines))
     return reports
@@ -1962,7 +1971,7 @@ def _feedback_candidate_flow_line(rows: list[dict]) -> str:
     delivery = audit.get("delivery") or {}
     selected = audit.get("selected_counts") or {}
     candidate = int(delivery.get("ai_candidate_count") or selected.get("total") or 0)
-    scored = sum(1 for r in rows if str(r.get("ai_verdict") or "").strip().lower() != "held")
+    scored = len(rows)
     approved = int(delivery.get("approved_total") or scored)
     held = int(delivery.get("held_count") or max(candidate - approved, 0))
     if candidate <= 0 or (candidate == scored and held <= 0):
@@ -1987,11 +1996,10 @@ def build_feedback_summary_report(results: list[dict]) -> str:
     rows = sorted([dict(x) for x in results], key=_bucket_sort_key)
     if not rows:
         return ""
-    approved_rows = [r for r in rows if str(r.get("ai_verdict") or "").strip().lower() != "held"]
     held_rows = [r for r in rows if str(r.get("ai_verdict") or "").strip().lower() == "held"]
-    wins = sum(1 for r in approved_rows if r.get("outcome") == "승")
-    losses = sum(1 for r in approved_rows if r.get("outcome") == "패")
-    holds = sum(1 for r in approved_rows if r.get("outcome") == "보류")
+    wins = sum(1 for r in rows if r.get("outcome") == "승")
+    losses = sum(1 for r in rows if r.get("outcome") == "패")
+    holds = sum(1 for r in rows if r.get("outcome") == "보류")
     lines = [
         "📌 <b>[12:00 피드백 요약]</b>",
     ]
@@ -1999,7 +2007,7 @@ def build_feedback_summary_report(results: list[dict]) -> str:
     if flow_line:
         lines.append(flow_line)
     if held_rows:
-        lines.append(f"AI 보류 매매 {len(held_rows)}건 별도 복기 (승패 집계 제외)")
+        lines.append(f"AI 보류 매매 {len(held_rows)}건 포함 채점")
     lines.extend([f"승 {wins} / 패 {losses} / 보류 {holds}", ""])
     for r in rows:
         outcome = r.get("outcome") or "보류"
@@ -2083,7 +2091,6 @@ def _fetch_evaluated_rows_in_period(
     return (
         session.query(Recommendation)
         .filter(Recommendation.evaluated == 1)
-        .filter(_approved_sql_filter())
         .filter(
             or_(
                 and_(
@@ -2271,7 +2278,6 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
             session.query(Recommendation)
             .filter(
                 Recommendation.evaluated == 1,
-                _approved_sql_filter(),
                 dkey >= since_s,
                 dkey <= until_s,
             )
@@ -2451,7 +2457,6 @@ def get_adaptive_weight_adjustments(lookback: int = 40) -> dict:
             .filter(
                 Recommendation.evaluated == 1,
                 Recommendation.t1_return_pct.isnot(None),
-                _approved_sql_filter(),
             )
             .order_by(Recommendation.id.desc())
             .limit(max(10, lookback))
@@ -2536,7 +2541,6 @@ def get_adaptive_weight_adjustments_by_days(days: int = 7) -> dict:
             .filter(
                 Recommendation.evaluated == 1,
                 Recommendation.t1_return_pct.isnot(None),
-                _approved_sql_filter(),
                 Recommendation.rec_date >= since,
             )
             .order_by(Recommendation.id.desc())
