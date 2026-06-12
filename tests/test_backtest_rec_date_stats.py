@@ -1,5 +1,7 @@
 """추천일(rec_date) 구간 집계 get_outcome_stats_by_rec_date_range."""
 
+import json
+
 from sqlalchemy.orm import sessionmaker
 
 from stock import backtest as bt
@@ -281,3 +283,63 @@ def test_feedback_detail_report_marks_all_zero_screener_metrics_as_missing():
     assert "원본 지표 미기록" in text
     assert "score=0.0" not in text
     assert "RSI=0.0" not in text
+
+
+def test_chart_review_uses_saved_volume_and_natural_particle():
+    lines = bt._chart_review_lines(
+        {
+            "market_tag": "[KRX]",
+            "eval_window": "09:00~09:10",
+            "t1_marks": 2975,
+            "t1_marks_hhmm": "09:01",
+            "t1_close": 2885,
+            "sell_window_volume": 406179,
+            "window_volume": 1234567,
+            "actual_sell_price": 2955,
+            "high_miss_pct": 0.67,
+        }
+    )
+
+    assert "평가구간 거래량은 406,179주" in lines[2]
+    assert "토스 분봉 거래량이 없어" not in "\n".join(lines)
+    assert "2,955원으로 고가 대비" in lines[3]
+
+
+def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch, tmp_path):
+    audit_path = tmp_path / "filter_audit.json"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "2026-06-11": {
+                    "audit": {
+                        "selected_counts": {"main": 1, "risk": 2, "total": 3},
+                        "samples": {
+                            "selected_main": ["동우팜투테이블"],
+                            "selected_risk": ["하림", "원익홀딩스"],
+                        },
+                        "delivery": {
+                            "ai_candidate_count": 3,
+                            "approved_main": 0,
+                            "approved_risk": 2,
+                            "approved_total": 2,
+                            "held_count": 1,
+                        },
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bt, "_FILTER_AUDIT_PATH", audit_path)
+
+    text = bt.build_feedback_summary_report(
+        [
+            {"rec_date": "2026-06-11", "name": "하림", "outcome": "승", "actual_return_pct": 2.96},
+            {"rec_date": "2026-06-11", "name": "원익홀딩스", "outcome": "승", "actual_return_pct": 2.74},
+        ]
+    )
+
+    assert "후보 3개" in text
+    assert "AI 보류 1개(동우팜투테이블)" in text
+    assert "채점 2개" in text

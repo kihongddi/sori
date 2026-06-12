@@ -1,3 +1,5 @@
+from datetime import date, datetime
+
 from stock import toss_api
 
 
@@ -122,3 +124,58 @@ def test_current_price_normalizes_result(monkeypatch):
 
     assert out["price"] == 72000
     assert out["change_pct"] == 2.86
+
+
+def test_minute_chart_for_date_follows_toss_pages(monkeypatch):
+    calls = []
+
+    def fake_get_candles(symbol, *, interval, count, before, adjusted):
+        calls.append(before)
+        if len(calls) == 1:
+            return {
+                "candles": [
+                    {
+                        "timestamp": "2026-06-12T15:30:00.000+09:00",
+                        "openPrice": "100",
+                        "highPrice": "101",
+                        "lowPrice": "99",
+                        "closePrice": "100",
+                        "volume": "7",
+                    }
+                ],
+                "nextBefore": "2026-06-12T12:11:00.000+09:00",
+            }
+        return {
+            "candles": [
+                {
+                    "timestamp": "2026-06-12T09:01:00.000+09:00",
+                    "openPrice": "100",
+                    "highPrice": "110",
+                    "lowPrice": "98",
+                    "closePrice": "105",
+                    "volume": "12345",
+                },
+                {
+                    "timestamp": "2026-06-11T15:30:00.000+09:00",
+                    "openPrice": "1",
+                    "highPrice": "1",
+                    "lowPrice": "1",
+                    "closePrice": "1",
+                    "volume": "1",
+                },
+            ],
+            "nextBefore": None,
+        }
+
+    monkeypatch.setattr(toss_api, "get_candles", fake_get_candles)
+
+    rows = toss_api.get_minute_chart_for_date("005930", date(2026, 6, 12))
+
+    assert isinstance(calls[0], datetime)
+    assert calls[0].isoformat() == "2026-06-13T00:00:00+09:00"
+    assert calls[1] == "2026-06-12T12:11:00.000+09:00"
+    assert [r["time"] for r in rows] == [
+        "2026-06-12T09:01:00.000+09:00",
+        "2026-06-12T15:30:00.000+09:00",
+    ]
+    assert rows[0]["volume"] == 12345

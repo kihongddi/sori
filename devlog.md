@@ -4,6 +4,51 @@
 
 ## 2026-06-12
 
+### 토스 분봉 거래량 복구 및 후보/채점 수 표시
+
+**변경 파일**
+- `stock/toss_api.py` — 토스 1분봉 조회가 KST 기준 날짜 끝에서 시작해 `nextBefore` 페이지를 따라가며 하루 전체 분봉을 가져오도록 수정.
+- `stock/backtest.py` — 12시 평가구간 거래량을 DB에 저장하고, 재전송 때도 거래량 복기 문장이 유지되도록 보강. 12시 요약에 후보/AI 보류/채점 수 흐름을 표시.
+- `tests/test_toss_api.py` — 토스 분봉 페이지 조회와 KST `before` 파라미터 검증 추가.
+- `tests/test_backtest_rec_date_stats.py` — 거래량 복기 문장, 자연스러운 조사, 후보 3개 중 1개 보류 표시 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-11 15시 스크리너 후보는 3개였지만, 동우팜투테이블 1개가 AI 판정 보류되어 최종 저장/채점 대상은 하림·원익홀딩스 2개였다.
+- 12시 요약이 이 차이를 설명하지 않아 “추천 3개인데 왜 2개만 채점하나”로 보였다.
+- 토스 1분봉은 실제로 거래량을 제공했지만, 기존 조회가 200개 첫 페이지만 보고 장 초반 09시 구간을 놓칠 수 있었고, 재전송용 DB에도 거래량 저장 칸이 없었다.
+
+**리스크/롤백 포인트**
+- `recommendations` 테이블에 `t1_eval_window`, `t1_window_volume`, `t1_sell_window_volume` 컬럼이 자동 추가된다.
+- 토스 분봉 timestamp는 토스 응답 기준으로 표시한다. 6월 12일 첫 장초반 고가는 토스 캔들 기준 `09:01`로 저장됐다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+- 문제가 있으면 이번 커밋만 되돌리거나 백업 태그 `backup/pre-toss-migration-2026-06-12`로 코드 롤백한다.
+
+**검증**
+```powershell
+py -m py_compile stock\toss_api.py stock\backtest.py news\scheduler.py tests\test_toss_api.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_toss_api.py tests/test_backtest_rec_date_stats.py -q
+# 19 passed
+py -m pytest -q
+# 121 passed
+py main.py --test
+# 테스트 완료
+reprice_evaluated_recommendations(None, "2026-06-11")
+# 2
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: 6월 11일 추천분을 토스 전체 분봉 기준으로 재가격 갱신했고, 12시 피드백을 다시 전송했다. 이제 거래량이 숫자로 표시되고 요약에 `후보 3개 → AI 보류 1개(동우팜투테이블) → 채점 2개`가 나온다.
+- **Not done**: 6월 12일 15시 추천 3개는 아직 다음 거래일 평가 전이라 채점하지 않았다.
+- **Next top 3**: 2026-06-15 12시 피드백에서 오늘 추천 3개가 모두 평가되는지 확인 / 토스 분봉의 `09:01` 표기가 사용자에게 헷갈리면 "토스 캔들 기준" 문구 추가 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-12
+
 ### 토스 공식 체결 백필 성공 및 다중 매도 집계 수정
 
 **변경 파일**

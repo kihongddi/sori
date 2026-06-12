@@ -42,6 +42,7 @@ logger = logging.getLogger("sori.stock.backtest")
 
 _KST = pytz.timezone("Asia/Seoul")
 _DAILY_RECOMM_PATH = Path(__file__).parent.parent / "data" / "daily_recommendations.json"
+_FILTER_AUDIT_PATH = Path(__file__).parent.parent / "data" / "filter_audit.json"
 
 SessionLocal = sessionmaker(bind=_get_engine())
 
@@ -116,6 +117,9 @@ def _ensure_tables():
             ("t1_marks_price", "REAL"),
             ("t1_marks_hhmm", "TEXT"),
             ("t1_marks_method", "TEXT"),
+            ("t1_eval_window", "TEXT"),
+            ("t1_window_volume", "REAL"),
+            ("t1_sell_window_volume", "REAL"),
         ):
             if _col not in col_names:
                 conn.execute(text(f"ALTER TABLE recommendations ADD COLUMN {_col} {_ddl}"))
@@ -160,6 +164,9 @@ class Recommendation(Base):
     t1_marks_price = Column(Float)
     t1_marks_hhmm = Column(Text)
     t1_marks_method = Column(Text)
+    t1_eval_window = Column(Text)
+    t1_window_volume = Column(Float)
+    t1_sell_window_volume = Column(Float)
     t1_return_pct = Column(Float)
     t1_max_pct = Column(Float)
     t1_hit_target1 = Column(Integer)
@@ -518,6 +525,9 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         "market_tag": _market_tag_from_trading_hours_json(
             rec.trading_hours_json, rec.stock_code
         ),
+        "eval_window": rec.t1_eval_window,
+        "window_volume": rec.t1_window_volume,
+        "sell_window_volume": rec.t1_sell_window_volume,
     }
     return _attach_sell_execution_to_feedback(result)
 
@@ -632,10 +642,9 @@ def diagnose_noon_feedback_empty(days_back: int | None = 1, rec_date_iso: str | 
         jline = ""
         explain_dates = ""
         audit_line = ""
-        audit_path = Path(__file__).parent.parent / "data" / "filter_audit.json"
-        if audit_path.exists():
+        if _FILTER_AUDIT_PATH.exists():
             try:
-                audit_store = json.loads(audit_path.read_text(encoding="utf-8"))
+                audit_store = json.loads(_FILTER_AUDIT_PATH.read_text(encoding="utf-8"))
                 audit = ((audit_store.get(target) or {}).get("audit") or {})
                 delivery = audit.get("delivery") or {}
                 approved_total = int(delivery.get("approved_total") or 0)
@@ -1052,6 +1061,9 @@ def reprice_evaluated_recommendations(
             rec.t1_marks_price = out["mark_price"]
             rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
             rec.t1_marks_method = out.get("mark_method")
+            rec.t1_eval_window = out.get("eval_window")
+            rec.t1_window_volume = out.get("window_volume")
+            rec.t1_sell_window_volume = out.get("sell_window_volume")
             rec.t1_return_pct = None
             rec.t1_max_pct = out["t1_max"]
             rec.t1_hit_target1 = out["hit_t1"]
@@ -1117,6 +1129,9 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                 rec.t1_marks_price = out["mark_price"]
                 rec.t1_marks_hhmm = f"{out['mh']:02d}:{out['mmc']:02d}"
                 rec.t1_marks_method = out.get("mark_method")
+                rec.t1_eval_window = out.get("eval_window")
+                rec.t1_window_volume = out.get("window_volume")
+                rec.t1_sell_window_volume = out.get("sell_window_volume")
                 rec.t1_return_pct = None
                 rec.t1_max_pct = out["t1_max"]
                 rec.t1_hit_target1 = out["hit_t1"]
@@ -1704,7 +1719,7 @@ def _chart_review_lines(r: dict) -> list[str]:
         miss_pct = _optional_float(r.get("high_miss_pct"))
         timing = "좋았습니다" if miss_pct is not None and miss_pct <= 1.0 else "늦었습니다" if miss_pct is not None and miss_pct >= 3.0 else "무난했습니다"
         lines.append(
-            f"4) 실제 매도는 {_fmt_money(sell)}로 고가 대비 {_fmt_pct(-(miss_pct or 0))} 수준이라 타이밍은 {timing}."
+            f"4) 실제 매도는 {_fmt_money(sell)}으로 고가 대비 {_fmt_pct(-(miss_pct or 0))} 수준이라 타이밍은 {timing}."
         )
     else:
         lines.append("4) 실제 매도 기록이 없어 타이밍 품질은 채점 보류입니다.")
@@ -1781,6 +1796,50 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
     return reports
 
 
+def _read_filter_audit_for_date(rec_date_iso: str) -> dict:
+    if not _FILTER_AUDIT_PATH.exists():
+        return {}
+    try:
+        store = json.loads(_FILTER_AUDIT_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    block = store.get(str(rec_date_iso)[:10]) or {}
+    audit = block.get("audit") if isinstance(block, dict) else None
+    return audit if isinstance(audit, dict) else {}
+
+
+def _feedback_candidate_flow_line(rows: list[dict]) -> str:
+    rec_dates = {str(r.get("rec_date") or "")[:10] for r in rows if r.get("rec_date")}
+    if len(rec_dates) != 1:
+        return ""
+    rec_date = next(iter(rec_dates))
+    audit = _read_filter_audit_for_date(rec_date)
+    if not audit:
+        return ""
+
+    delivery = audit.get("delivery") or {}
+    selected = audit.get("selected_counts") or {}
+    candidate = int(delivery.get("ai_candidate_count") or selected.get("total") or 0)
+    scored = len(rows)
+    approved = int(delivery.get("approved_total") or scored)
+    held = int(delivery.get("held_count") or max(candidate - approved, 0))
+    if candidate <= 0 or (candidate == scored and held <= 0):
+        return ""
+
+    held_text = f"{held}개"
+    if held > 0:
+        samples = audit.get("samples") or {}
+        main_names = [str(x).strip() for x in (samples.get("selected_main") or []) if str(x).strip()]
+        risk_names = [str(x).strip() for x in (samples.get("selected_risk") or []) if str(x).strip()]
+        approved_main = int(delivery.get("approved_main") or 0)
+        approved_risk = int(delivery.get("approved_risk") or 0)
+        held_names = main_names[approved_main:] + risk_names[approved_risk:]
+        if held_names:
+            held_text = f"{held}개({_html(', '.join(held_names[:3]))})"
+
+    return f"추천 흐름: 후보 {candidate}개 → AI 보류 {held_text} → 채점 {scored}개"
+
+
 def build_feedback_summary_report(results: list[dict]) -> str:
     """12:00 피드백 마지막 짧은 요약."""
     rows = sorted([dict(x) for x in results], key=_bucket_sort_key)
@@ -1791,9 +1850,11 @@ def build_feedback_summary_report(results: list[dict]) -> str:
     holds = sum(1 for r in rows if r.get("outcome") == "보류")
     lines = [
         "📌 <b>[12:00 피드백 요약]</b>",
-        f"승 {wins} / 패 {losses} / 보류 {holds}",
-        "",
     ]
+    flow_line = _feedback_candidate_flow_line(rows)
+    if flow_line:
+        lines.append(flow_line)
+    lines.extend([f"승 {wins} / 패 {losses} / 보류 {holds}", ""])
     for r in rows:
         outcome = r.get("outcome") or "보류"
         name = _html(r.get("name", "?"))

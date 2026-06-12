@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -21,6 +22,7 @@ _TOKEN_LOCK = threading.Lock()
 _ACCESS_TOKEN: str | None = None
 _TOKEN_EXPIRES_AT = 0.0
 _ACCOUNT_SEQ_CACHE: str | None = None
+_KST = ZoneInfo("Asia/Seoul")
 
 
 class TossApiError(RuntimeError):
@@ -416,20 +418,63 @@ def get_minute_chart(
     before: str | datetime | None = None,
 ) -> list[dict]:
     if before is None and base_dt:
-        d = datetime.strptime(str(base_dt), "%Y%m%d")
+        d = datetime.strptime(str(base_dt), "%Y%m%d").replace(tzinfo=_KST)
         before = d.replace(hour=23, minute=59, second=59)
     return get_candle_rows(symbol, interval="1m", count=count, before=before, adjusted=True)
 
 
+def _parse_candle_dt(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_KST)
+    return dt.astimezone(_KST)
+
+
 def get_minute_chart_for_date(symbol: str, target_date: date) -> list[dict]:
-    before = datetime.combine(target_date + timedelta(days=1), datetime.min.time())
-    rows = get_minute_chart(symbol, base_dt=target_date.strftime("%Y%m%d"), before=before)
-    ymd = target_date.strftime("%Y-%m-%d")
-    out = []
-    for row in rows:
-        t = str(row.get("time") or "")
-        if t.startswith(ymd):
+    """Fetch all 1m candles for a KST date, following Toss 200-row pages."""
+    start = datetime.combine(target_date, datetime.min.time(), tzinfo=_KST)
+    end = start + timedelta(days=1)
+    before: str | datetime | None = end
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    for _ in range(10):
+        page = get_candles(symbol, interval="1m", count=200, before=before, adjusted=True)
+        raw_rows = page.get("candles") if isinstance(page, dict) else []
+        if not isinstance(raw_rows, list) or not raw_rows:
+            break
+
+        oldest: datetime | None = None
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                continue
+            row = _normalise_candle(raw)
+            dt = _parse_candle_dt(row.get("time"))
+            if dt is None:
+                continue
+            oldest = dt if oldest is None or dt < oldest else oldest
+            if dt.date() != target_date:
+                continue
+            key = str(row.get("time") or "")
+            if key in seen:
+                continue
+            seen.add(key)
             out.append(row)
+
+        if oldest is not None and oldest < start:
+            break
+        next_before = page.get("nextBefore") if isinstance(page, dict) else None
+        if not next_before:
+            break
+        before = str(next_before)
+
+    out.sort(key=lambda row: str(row.get("time") or ""))
     return out
 
 
