@@ -127,11 +127,13 @@ def _record_order_detail_if_filled(
     rec_date: str,
     order: dict,
     stock_name: str = "",
+    allowed_sides: set[str] | None = None,
 ) -> bool:
     order_id = str(order.get("orderId") or "")
     code = _norm_stk_cd(str(order.get("symbol") or ""))
     side = str(order.get("side") or "").upper()
-    if not order_id or not code or side != "SELL":
+    allowed = allowed_sides or {"SELL"}
+    if not order_id or not code or side not in allowed:
         return False
 
     execution = order.get("execution") or {}
@@ -154,13 +156,13 @@ def _record_order_detail_if_filled(
             "account": "",
             "code": code,
             "name": stock_name,
-            "side": "SELL",
+            "side": side,
             "qty": filled_qty,
             "price": avg_price,
             "fee": _decimal_to_float(execution.get("commission")),
             "tax": _decimal_to_float(execution.get("tax")),
             "executed_at": str(filled_at),
-            "memo": "Toss orderId official execution",
+            "memo": f"Toss orderId official {side} execution",
             "raw_json": order,
         }
     )
@@ -174,7 +176,7 @@ def backfill_closed_recommended_sell_orders(
     now: datetime | None = None,
 ) -> dict:
     """
-    Query Toss CLOSED orders for the recommendation symbols and record filled SELL executions.
+    Query Toss CLOSED orders for the recommendation symbols and record filled BUY/SELL executions.
     This repairs cases where a market order was filled before the OPEN poll saw its orderId.
     """
     from stock import toss_api as toss
@@ -211,11 +213,12 @@ def backfill_closed_recommended_sell_orders(
         try:
             orders = toss.get_closed_orders(
                 symbol=code,
-                from_date=trade_day,
+                from_date=rec_date,
                 to_date=trade_day,
                 limit=100,
             )
             sym["closedQueryAt"] = now.isoformat(timespec="seconds")
+            sym["closedQueryFromDate"] = rec_date
             sym["closedQueryDate"] = trade_day.isoformat()
         except Exception as e:
             code_s = str(getattr(e, "code", "") or "")
@@ -232,7 +235,11 @@ def backfill_closed_recommended_sell_orders(
 
         for order in orders:
             order_code = _norm_stk_cd(str(order.get("symbol") or ""))
-            if order_code != code or str(order.get("side") or "").upper() != "SELL":
+            side = str(order.get("side") or "").upper()
+            if order_code != code or side not in {"BUY", "SELL"}:
+                continue
+            execution = order.get("execution") or {}
+            if _decimal_to_int(execution.get("filledQuantity")) <= 0 or _decimal_to_float(execution.get("averageFilledPrice")) <= 0:
                 continue
             order_id = str(order.get("orderId") or "")
             if _remember_order_id(
@@ -240,7 +247,7 @@ def backfill_closed_recommended_sell_orders(
                 rec_date=rec_date,
                 code=code,
                 order_id=order_id,
-                status="ORDER_ID_CAPTURED_CLOSED",
+                status=f"{side}_ORDER_ID_CAPTURED_CLOSED",
                 seen_at=now,
                 source="closed_orders",
             ):
@@ -251,8 +258,13 @@ def backfill_closed_recommended_sell_orders(
                     detail = toss.get_order(order_id) or order
                 except Exception as e:
                     logger.warning("Toss closed order detail failed (%s %s): %s", code, order_id[:8], e)
-            if _record_order_detail_if_filled(rec_date=rec_date, order=detail, stock_name=row.get("name", "")):
-                _symbol_block(state, rec_date, code)["status"] = "OFFICIAL_EXECUTION_RECORDED"
+            if _record_order_detail_if_filled(
+                rec_date=rec_date,
+                order=detail,
+                stock_name=row.get("name", ""),
+                allowed_sides={"BUY", "SELL"},
+            ):
+                _symbol_block(state, rec_date, code)["status"] = f"OFFICIAL_{side}_EXECUTION_RECORDED"
                 _symbol_block(state, rec_date, code)["lastDetailAt"] = now.isoformat(timespec="seconds")
                 updated += 1
 

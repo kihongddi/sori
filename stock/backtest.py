@@ -640,12 +640,19 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
 
 
 def _attach_sell_execution_to_feedback(result: dict) -> dict:
-    """공식/수동 매도 체결을 피드백 결과에 붙인다."""
+    """공식/수동 매수·매도 체결을 피드백 결과에 붙인다."""
     out = dict(result)
-    entry = _optional_float(out.get("entry")) or 0.0
+    recommended_entry = _optional_float(out.get("entry")) or 0.0
     mark_price = _optional_float(out.get("t1_marks"))
     potential = _optional_float(out.get("return_pct"))
     out["potential_return_pct"] = potential
+    out["buy_execution"] = None
+    out["buy_source_label"] = ""
+    out["actual_buy_price"] = None
+    out["actual_buy_qty"] = None
+    out["actual_buy_at"] = ""
+    out["buy_vs_recommend_pct"] = None
+    out["buy_vs_recommend_amount"] = None
     out["sell_execution"] = None
     out["sell_source_label"] = ""
     out["actual_sell_price"] = None
@@ -656,15 +663,35 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["high_miss_amount"] = None
 
     try:
-        from stock.trade_review import get_sell_execution_for_recommendation
+        from stock.trade_review import (
+            get_buy_execution_for_recommendation,
+            get_sell_execution_for_recommendation,
+        )
 
+        buy_execution = get_buy_execution_for_recommendation(
+            str(out.get("rec_date") or "")[:10],
+            str(out.get("code") or ""),
+        )
         execution = get_sell_execution_for_recommendation(
             str(out.get("rec_date") or "")[:10],
             str(out.get("code") or ""),
         )
     except Exception as e:
-        logger.warning("매도 체결 연결 실패 (%s): %s", out.get("code"), e)
+        logger.warning("매수/매도 체결 연결 실패 (%s): %s", out.get("code"), e)
+        buy_execution = None
         execution = None
+
+    if buy_execution:
+        buy_price = _optional_float(buy_execution.get("price")) or 0.0
+        buy_source = str(buy_execution.get("source") or "")
+        out["buy_execution"] = buy_execution
+        out["buy_source_label"] = "토스 공식 체결" if buy_source == "toss_order_detail" else "사용자 직접 입력"
+        out["actual_buy_price"] = buy_price
+        out["actual_buy_qty"] = int(buy_execution.get("qty") or 0)
+        out["actual_buy_at"] = str(buy_execution.get("executed_at") or "")
+        if recommended_entry > 0 and buy_price > 0:
+            out["buy_vs_recommend_amount"] = round(buy_price - recommended_entry, 2)
+            out["buy_vs_recommend_pct"] = round((buy_price - recommended_entry) / recommended_entry * 100, 2)
 
     if not execution:
         out["return_pct"] = None
@@ -673,7 +700,8 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         return out
 
     sell_price = _optional_float(execution.get("price")) or 0.0
-    actual_return = round((sell_price - entry) / entry * 100, 2) if entry > 0 and sell_price > 0 else None
+    buy_price = _optional_float(out.get("actual_buy_price")) or 0.0
+    actual_return = round((sell_price - buy_price) / buy_price * 100, 2) if buy_price > 0 and sell_price > 0 else None
     if mark_price and sell_price > 0:
         out["high_miss_pct"] = round((float(mark_price) - sell_price) / float(mark_price) * 100, 2)
         out["high_miss_amount"] = round(float(mark_price) - sell_price, 2)
@@ -689,6 +717,10 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["return_pct"] = actual_return
     out["outcome"] = _result_outcome(actual_return, out.get("hit_stop"))
     out["sell_status"] = source_label
+    if not buy_execution:
+        out["return_pct"] = None
+        out["outcome"] = "보류"
+        out["sell_status"] = "매수 미확인 / 채점 보류"
     return out
 
 
@@ -1897,6 +1929,18 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
         title = "12:00 AI 보류 매매 복기" if is_held_trade else "12:00 종목 복기"
         source_label = _html(r.get("sell_source_label") or "매도 미확인")
         source_note = "사용자 직접 입력" if r.get("sell_source_label") == "사용자 직접 입력" else source_label
+        buy_label = _html(r.get("buy_source_label") or "매수 미확인")
+        buy_line = (
+            f"- 실제 매수: {_fmt_money(r.get('actual_buy_price'))} / {r.get('actual_buy_qty') or '-'}주 "
+            f"/ {_html(_fmt_dt_hm(r.get('actual_buy_at')))} ({buy_label})"
+            if r.get("actual_buy_price")
+            else "- 실제 매수: 매수 미확인 / 채점 보류"
+        )
+        buy_diff_line = (
+            f"- 매수 기준가 차이: {float(r.get('buy_vs_recommend_amount') or 0):+,.0f}원 / {float(r.get('buy_vs_recommend_pct') or 0):+.2f}%"
+            if r.get("buy_vs_recommend_pct") is not None
+            else ""
+        )
         sell_line = (
             f"- 실제 매도: {_fmt_money(r.get('actual_sell_price'))} / {r.get('actual_sell_qty') or '-'}주 "
             f"/ {_html(_fmt_dt_hm(r.get('actual_sell_at')))} ({_html(source_note)})"
@@ -1925,6 +1969,8 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             f"{icon} <b>[{title} {idx}] {tag} {name} ({code})</b>",
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
             f"- 추천 기준가: {_fmt_money(r.get('entry'))} | 구간 고가: {_fmt_money(r.get('t1_marks'))} ({_html(r.get('t1_marks_hhmm') or '-')})",
+            buy_line,
+            buy_diff_line,
             sell_line,
             trace_line,
             manual_hint,
@@ -2001,12 +2047,12 @@ def _seed_allocation_lines(rows: list[dict]) -> list[str]:
     amounts = {"main": 0.0, "risk": 0.0, "held": 0.0}
     missing = 0
     for r in rows:
-        entry = _optional_float(r.get("entry"))
-        qty = _optional_float(r.get("actual_sell_qty"))
-        if entry is None or qty is None or entry <= 0 or qty <= 0:
+        buy_price = _optional_float(r.get("actual_buy_price"))
+        qty = _optional_float(r.get("actual_buy_qty"))
+        if buy_price is None or qty is None or buy_price <= 0 or qty <= 0:
             missing += 1
             continue
-        amounts[_seed_bucket_key(r)] += float(entry) * float(qty)
+        amounts[_seed_bucket_key(r)] += float(buy_price) * float(qty)
 
     total = sum(amounts.values())
     if total <= 0:
@@ -2020,7 +2066,7 @@ def _seed_allocation_lines(rows: list[dict]) -> list[str]:
     held_pct = pct("held")
     lines = [
         (
-            "시드 분배(추천가×매도수량): "
+            "시드 분배(실제매수가×매수수량): "
             f"메인 {amounts['main']:,.0f}원 ({main_pct:.1f}%) / "
             f"위험 {amounts['risk']:,.0f}원 ({risk_pct:.1f}%) / "
             f"보류 {amounts['held']:,.0f}원 ({held_pct:.1f}%)"
@@ -2037,7 +2083,7 @@ def _seed_allocation_lines(rows: list[dict]) -> list[str]:
     if main_pct == 0 and (risk_pct + held_pct) > 0:
         lines.append("시드 피드백: 메인 비중이 0%라 하루 전체가 위험/보류 쪽으로 쏠렸습니다.")
     if missing:
-        lines.append(f"참고: 수량/기준가 부족 {missing}건은 시드 분배 계산에서 제외했습니다.")
+        lines.append(f"참고: 실제 매수 수량/단가 부족 {missing}건은 시드 분배 계산에서 제외했습니다.")
     return lines
 
 

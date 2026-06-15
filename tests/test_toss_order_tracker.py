@@ -186,5 +186,73 @@ def test_backfill_closed_orders_records_recommended_sell(monkeypatch, tmp_path):
     assert out["updated"] == 1
     assert [p["order_id"] for p in recorded] == ["closed-sell-1"]
     state = tracker.get_trace_state_for_symbol("2026-06-11", "005930")
-    assert state["status"] == "OFFICIAL_EXECUTION_RECORDED"
+    assert state["status"] == "OFFICIAL_SELL_EXECUTION_RECORDED"
     assert state["capturedSource"] == "closed_orders"
+
+
+def test_backfill_closed_orders_records_recommended_buy(monkeypatch, tmp_path):
+    monkeypatch.setattr(tracker, "_STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(
+        tracker,
+        "build_recommended_sell_watchlist",
+        lambda rec_date: {
+            "005290": {"code": "005290", "name": "동진쎄미켐"},
+        },
+    )
+    recorded = []
+    monkeypatch.setattr(tracker, "record_execution", lambda payload: recorded.append(payload) or 1)
+
+    class _Toss:
+        @staticmethod
+        def is_configured():
+            return True
+
+        @staticmethod
+        def get_closed_orders(symbol=None, from_date=None, to_date=None, limit=100):
+            assert str(from_date) == "2026-06-12"
+            assert str(to_date) == "2026-06-15"
+            return [
+                {
+                    "orderId": "closed-buy-1",
+                    "symbol": "005290",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "orderedAt": "2026-06-12T19:59:00+09:00",
+                    "execution": {
+                        "filledQuantity": "10",
+                        "averageFilledPrice": "59800",
+                        "commission": "0",
+                        "tax": "0",
+                        "filledAt": "2026-06-12T19:59:01+09:00",
+                    },
+                }
+            ]
+
+        @staticmethod
+        def get_order(order_id):
+            return {
+                "orderId": order_id,
+                "symbol": "005290",
+                "side": "BUY",
+                "status": "FILLED",
+                "orderedAt": "2026-06-12T19:59:00+09:00",
+                "execution": {
+                    "filledQuantity": "10",
+                    "averageFilledPrice": "59800",
+                    "commission": "0",
+                    "tax": "0",
+                    "filledAt": "2026-06-12T19:59:01+09:00",
+                },
+            }
+
+    monkeypatch.setattr("stock.toss_api.is_configured", _Toss.is_configured)
+    monkeypatch.setattr("stock.toss_api.get_closed_orders", _Toss.get_closed_orders)
+    monkeypatch.setattr("stock.toss_api.get_order", _Toss.get_order)
+
+    out = tracker.backfill_closed_recommended_sell_orders("2026-06-12", trade_date=date(2026, 6, 15))
+
+    assert out["captured"] == 1
+    assert out["updated"] == 1
+    assert recorded[0]["side"] == "BUY"
+    assert recorded[0]["qty"] == 10
+    assert recorded[0]["price"] == 59800

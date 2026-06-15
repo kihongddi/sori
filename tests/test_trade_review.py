@@ -6,6 +6,7 @@ from stock import trade_review
 from stock.trade_review import (
     Base,
     calculate_sell_quality,
+    get_buy_execution_for_recommendation,
     get_sell_execution_for_recommendation,
     normalize_execution,
     record_execution,
@@ -145,3 +146,48 @@ def test_official_sell_execution_aggregates_multiple_orders(monkeypatch, tmp_pat
     assert out["price"] == 29795.0
     assert out["fee"] == 12.0
     assert out["executed_at"] == "2026-06-12T09:01:11+09:00"
+
+
+def test_official_buy_execution_aggregates_multiple_orders(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'trade_review.db'}")
+    local_session = sessionmaker(bind=engine)
+    monkeypatch.setattr(trade_review, "_get_engine", lambda: engine)
+    monkeypatch.setattr(trade_review, "SessionLocal", local_session)
+    Base.metadata.create_all(engine)
+
+    record_execution(
+        {
+            "rec_date": "2026-06-12",
+            "order_id": "buy-a",
+            "source": "toss_order_detail",
+            "trace_status": "FILLED",
+            "code": "005290",
+            "name": "동진쎄미켐",
+            "side": "BUY",
+            "qty": 15,
+            "price": 59800,
+            "executed_at": "2026-06-12T19:59:25+09:00",
+        }
+    )
+    record_execution(
+        {
+            "rec_date": "2026-06-12",
+            "order_id": "buy-b",
+            "source": "toss_order_detail",
+            "trace_status": "FILLED",
+            "code": "005290",
+            "name": "동진쎄미켐",
+            "side": "BUY",
+            "qty": 20,
+            "price": 60000,
+            "executed_at": "2026-06-12T19:52:53+09:00",
+        }
+    )
+
+    out = get_buy_execution_for_recommendation("2026-06-12", "005290")
+
+    assert out["source"] == "toss_order_detail"
+    assert out["trace_status"] == "AGGREGATED"
+    assert out["qty"] == 35
+    assert out["price"] == pytest.approx(59914.2857)
+    assert out["side"] == "BUY"

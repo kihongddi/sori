@@ -340,8 +340,8 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
                 "rec_date": "2026-06-11",
                 "name": "하림",
                 "bucket": "risk",
-                "entry": 2870,
-                "actual_sell_qty": 500,
+                "actual_buy_price": 2870,
+                "actual_buy_qty": 500,
                 "outcome": "승",
                 "actual_return_pct": 2.96,
             },
@@ -349,8 +349,8 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
                 "rec_date": "2026-06-11",
                 "name": "원익홀딩스",
                 "bucket": "risk",
-                "entry": 29000,
-                "actual_sell_qty": 20,
+                "actual_buy_price": 29000,
+                "actual_buy_qty": 20,
                 "outcome": "승",
                 "actual_return_pct": 2.74,
             },
@@ -358,8 +358,8 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
                 "rec_date": "2026-06-11",
                 "name": "동우팜투테이블",
                 "bucket": "main",
-                "entry": 2345,
-                "actual_sell_qty": 400,
+                "actual_buy_price": 2345,
+                "actual_buy_qty": 400,
                 "outcome": "승",
                 "actual_return_pct": 1.2,
                 "ai_verdict": "held",
@@ -372,7 +372,7 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
     assert "채점 3개" in text
     assert "AI 보류 매매 1건 포함 채점" in text
     assert "승 3 / 패 0 / 보류 0" in text
-    assert "시드 분배(추천가×매도수량)" in text
+    assert "시드 분배(실제매수가×매수수량)" in text
     assert "위험 2,015,000원 (68.2%)" in text
     assert "보류 938,000원 (31.8%)" in text
     assert "보류 비중 31.8%는 큽니다" in text
@@ -418,6 +418,12 @@ def test_feedback_detail_marks_held_trade_as_separate_review():
                 "t1_marks": 2410,
                 "t1_marks_hhmm": "09:03",
                 "t1_close": 2380,
+                "actual_buy_price": 2380,
+                "actual_buy_qty": 10,
+                "actual_buy_at": "2026-06-11T19:55:00+09:00",
+                "buy_source_label": "토스 공식 체결",
+                "buy_vs_recommend_amount": 35,
+                "buy_vs_recommend_pct": 1.49,
                 "actual_sell_price": 2400,
                 "actual_sell_qty": 10,
                 "actual_sell_at": "2026-06-12T09:05:00+09:00",
@@ -437,3 +443,68 @@ def test_feedback_detail_marks_held_trade_as_separate_review():
     assert "AI 판정: 보류 (실제 매매 승패 집계 포함)" in text
     assert "AI는 보류였지만 실제 매매 결과는 승으로 채점합니다." in text
     assert "보류 근거" in text
+
+
+def test_feedback_actual_return_uses_official_buy_price(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 11000,
+            "executed_at": "2026-06-12T19:00:00+09:00",
+        },
+    )
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10500,
+            "executed_at": "2026-06-15T08:01:00+09:00",
+        },
+    )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {
+            "rec_date": "2026-06-12",
+            "code": "000001",
+            "entry": 10000,
+            "t1_marks": 10600,
+            "return_pct": 6.0,
+        }
+    )
+
+    assert out["actual_buy_price"] == 11000
+    assert out["actual_sell_price"] == 10500
+    assert out["actual_return_pct"] == -4.55
+    assert out["outcome"] == "패"
+    assert out["buy_vs_recommend_pct"] == 10.0
+
+
+def test_feedback_with_sell_but_missing_buy_is_held_for_manual_check(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(trade_review, "get_buy_execution_for_recommendation", lambda rec_date, code: None)
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10500,
+            "executed_at": "2026-06-15T08:01:00+09:00",
+        },
+    )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {"rec_date": "2026-06-12", "code": "000001", "entry": 10000, "t1_marks": 10600}
+    )
+
+    assert out["actual_return_pct"] is None
+    assert out["outcome"] == "보류"
+    assert out["sell_status"] == "매수 미확인 / 채점 보류"

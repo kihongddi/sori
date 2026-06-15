@@ -164,11 +164,12 @@ def record_execution(payload: dict) -> int:
         session.close()
 
 
-def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dict | None:
-    """추천일+종목의 매도 체결을 공식 Toss 기록 우선으로 반환한다."""
+def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str) -> dict | None:
+    """추천일+종목+매매구분의 체결을 공식 Toss 기록 우선으로 반환한다."""
     _ensure_tables()
     code = _norm_stk_cd(str(stock_code or ""))
     rdate = str(rec_date or "")[:10]
+    side_s = normalize_side(side)
     if not code or not rdate:
         return None
     session = SessionLocal()
@@ -178,7 +179,7 @@ def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dic
             .filter(
                 TradeExecution.rec_date == rdate,
                 TradeExecution.stock_code == code,
-                TradeExecution.side == "SELL",
+                TradeExecution.side == side_s,
             )
             .all()
         )
@@ -212,7 +213,7 @@ def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dic
                 "price": float(avg_price or 0),
                 "fee": sum(float(r.fee or 0) for r in selected),
                 "tax": sum(float(r.tax or 0) for r in selected),
-                "memo": f"Toss official aggregated sells ({len(selected)} orders)",
+                "memo": f"Toss official aggregated {side_s.lower()}s ({len(selected)} orders)",
                 "raw_json": "{}",
             }
 
@@ -238,6 +239,16 @@ def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dic
         }
     finally:
         session.close()
+
+
+def get_buy_execution_for_recommendation(rec_date: str, stock_code: str) -> dict | None:
+    """추천일+종목의 매수 체결을 공식 Toss 기록 우선으로 반환한다."""
+    return _get_execution_for_recommendation(rec_date, stock_code, "BUY")
+
+
+def get_sell_execution_for_recommendation(rec_date: str, stock_code: str) -> dict | None:
+    """추천일+종목의 매도 체결을 공식 Toss 기록 우선으로 반환한다."""
+    return _get_execution_for_recommendation(rec_date, stock_code, "SELL")
 
 
 def has_official_sell_execution(rec_date: str, stock_code: str) -> bool:

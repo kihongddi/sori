@@ -2,6 +2,52 @@
 
 ---
 
+## 2026-06-15
+
+### 12시 피드백 실제 매수 체결가 기준 승패 계산
+
+**변경 파일**
+- `stock/trade_review.py` — 추천일+종목 기준 체결 조회를 BUY/SELL 공통 함수로 확장하고, 토스 공식 매수 체결 여러 건을 수량 가중 평균 단가로 집계하도록 추가.
+- `stock/toss_order_tracker.py` — 추천 종목 닫힌 주문 보강 조회 범위를 추천일~평가일로 넓히고, SELL뿐 아니라 BUY 체결도 공식 체결 기록으로 저장하도록 변경.
+- `stock/backtest.py` — 12시 피드백 승패/수익률을 추천가가 아니라 실제 매수 체결가 기준으로 계산. 실제 매수 단가/수량/시간과 추천가 대비 차이를 상세 메시지에 표시하고, 시드 분배도 실제 매수가×매수수량 기준으로 교체.
+- `tests/test_trade_review.py` — 공식 매수 체결 여러 건의 평균 매수가 집계 테스트 추가.
+- `tests/test_toss_order_tracker.py` — 추천 종목 BUY 닫힌 주문 보강 저장 테스트 추가.
+- `tests/test_backtest_rec_date_stats.py` — 실제 매수가 기준 승패 계산, 매수 누락 시 보류 처리, 실제 매수가 기준 시드 분배 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 12시 피드백은 실제 매도가는 토스 체결로 잡았지만, 수익률 계산 기준은 추천 기준가였다.
+- 실제 매수가가 추천가보다 높거나 낮으면 승패가 틀어질 수 있으므로, 앞으로는 토스 BUY 공식 체결가가 없으면 승패 계산을 보류한다.
+- 하루 시드 분배도 실제 투입금 기준이어야 하므로 추천가가 아니라 실제 매수가와 매수 수량으로 계산한다.
+
+**리스크/롤백 포인트**
+- 토스 BUY 체결 조회가 누락되면 매도 체결이 있어도 수익률은 `매수 미확인 / 채점 보류`로 남긴다.
+- 기존 함수명 `backfill_closed_recommended_sell_orders`는 호출부 안정성을 위해 유지했지만, 내부 동작은 BUY/SELL 닫힌 주문 모두를 수집한다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\trade_review.py stock\toss_order_tracker.py stock\backtest.py tests\test_trade_review.py tests\test_toss_order_tracker.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_trade_review.py tests/test_toss_order_tracker.py tests/test_backtest_rec_date_stats.py -q
+# 28 passed
+py -m pytest -q
+# 128 passed
+py main.py --test
+# 테스트 완료
+backfill_closed_recommended_sell_orders("2026-06-12", trade_date="2026-06-15")
+# watching 3 / captured 6 / updated 9 / errors []
+resend_noon_feedback_for_rec_date("2026-06-12", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: 12시 피드백 수익률/승패/시드 분배를 실제 토스 BUY 체결가 기준으로 교체했고, 2026-06-12 추천 3종목 피드백을 다시 전송했다.
+- **Not done**: 자동 주문 실행 연결은 하지 않았다. 함수명 정리 같은 리팩터는 운영 리스크를 줄이기 위해 미뤘다.
+- **Next top 3**: 다음 거래일 12시 자동 피드백에서 BUY/SELL 체결 자동 반영 확인 / BUY 누락 발생 시 원인 로그 점검 / 실제 매수와 추천 기준가 차이가 큰 경우 문구 고도화.
+
+---
+
 ## 2026-06-13
 
 ### 12시 피드백 시드 분배 분석 추가
