@@ -173,6 +173,54 @@ def test_reprice_until_rec_date_iso_filters(monkeypatch):
     assert calls[0][0] == "111111"
 
 
+def test_reprice_keeps_existing_intraday_mark_when_refresh_is_empty(monkeypatch):
+    """일시적 빈 분봉 응답이 기존 정상 고가를 null로 덮어쓰면 안 된다."""
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add(
+        _make_rec(
+            rec_date="2026-06-12",
+            stock_code="005290",
+            evaluated=1,
+            t1_marks_price=64000,
+            t1_marks_hhmm="08:01",
+            t1_marks_method="nxt_early_window_high_08_10",
+            t1_eval_window="08:00~08:10",
+        )
+    )
+    sess.commit()
+    sess.close()
+
+    monkeypatch.setattr(
+        bt,
+        "_eval_t1_prices_for_rec",
+        lambda rec, ed, target: {
+            "window_missing": True,
+            "mark_price": None,
+        },
+    )
+
+    n = bt.reprice_evaluated_recommendations(
+        since_rec_date_iso="2026-06-01",
+        until_rec_date_iso="2026-06-30",
+    )
+
+    sess = bt.SessionLocal()
+    rec = sess.query(bt.Recommendation).filter(bt.Recommendation.stock_code == "005290").one()
+    try:
+        assert n == 0
+        assert rec.t1_marks_price == 64000
+        assert rec.t1_marks_hhmm == "08:01"
+        assert rec.t1_marks_method == "nxt_early_window_high_08_10"
+    finally:
+        sess.close()
+
+
 def test_feedback_detail_report_escapes_dynamic_html():
     text = bt.build_feedback_detail_report(
         [
@@ -372,7 +420,8 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
     assert "채점 3개" in text
     assert "AI 보류 매매 1건 포함 채점" in text
     assert "승 3 / 패 0 / 보류 0" in text
-    assert "시드 분배(실제매수가×매수수량)" in text
+    assert "시드 분배(실제매수가×매수수량):\n- 메인" in text
+    assert "메인 0원 (0.0%) / 위험" not in text
     assert "위험 2,015,000원 (68.2%)" in text
     assert "보류 938,000원 (31.8%)" in text
     assert "보류 비중 31.8%는 큽니다" in text

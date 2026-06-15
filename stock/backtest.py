@@ -1038,20 +1038,33 @@ def _get_t1_intraday_window(stock_code: str, eval_date: date, *, market_tag: str
     try:
         from stock import toss_api as toss
         if toss.is_configured():
-            rows = toss.get_minute_chart_for_date(stock_code, eval_date)
-            parsed = _parse_intraday_window_rows(
-                rows,
-                base_dt=base_dt,
-                window_start=window_start,
-                window_end=window_end,
-                sell_start=sell_start,
-                sell_end=sell_end,
+            import time
+
+            row_count = 0
+            for attempt in range(2):
+                rows = toss.get_minute_chart_for_date(stock_code, eval_date)
+                row_count = len(rows or [])
+                parsed = _parse_intraday_window_rows(
+                    rows,
+                    base_dt=base_dt,
+                    window_start=window_start,
+                    window_end=window_end,
+                    sell_start=sell_start,
+                    sell_end=sell_end,
+                )
+                if parsed:
+                    parsed["source_note"] = "토스 1분봉 기준"
+                    parsed["eval_window"] = eval_window
+                    return parsed
+                if attempt == 0:
+                    time.sleep(0.4)
+            logger.info(
+                "토스 분봉 평가구간 없음 (%s %s %s rows=%s)",
+                stock_code,
+                eval_date.isoformat(),
+                eval_window,
+                row_count,
             )
-            if parsed:
-                parsed["source_note"] = "토스 1분봉 기준"
-                parsed["eval_window"] = eval_window
-                return parsed
-            logger.info("토스 분봉 평가구간 없음 (%s %s %s)", stock_code, eval_date.isoformat(), eval_window)
     except Exception as e:
         logger.info("토스 분봉 조회 실패 (%s): %s", stock_code, e)
 
@@ -1215,6 +1228,14 @@ def reprice_evaluated_recommendations(
             ed = _next_weekday(td)
             out = _eval_t1_prices_for_rec(rec, ed, rec.rec_date)
             if not out:
+                continue
+            if out.get("window_missing") and rec.t1_marks_price is not None:
+                logger.info(
+                    "reprice_evaluated_recommendations: 빈 분봉 응답으로 기존 평가값 유지 (%s %s %s)",
+                    rec.rec_date,
+                    rec.stock_code,
+                    rec.t1_marks_price,
+                )
                 continue
             rec.t1_open = out["day_open"]
             rec.t1_high = out["t1_high"]
@@ -2065,12 +2086,10 @@ def _seed_allocation_lines(rows: list[dict]) -> list[str]:
     risk_pct = pct("risk")
     held_pct = pct("held")
     lines = [
-        (
-            "시드 분배(실제매수가×매수수량): "
-            f"메인 {amounts['main']:,.0f}원 ({main_pct:.1f}%) / "
-            f"위험 {amounts['risk']:,.0f}원 ({risk_pct:.1f}%) / "
-            f"보류 {amounts['held']:,.0f}원 ({held_pct:.1f}%)"
-        )
+        "시드 분배(실제매수가×매수수량):",
+        f"- 메인 {amounts['main']:,.0f}원 ({main_pct:.1f}%)",
+        f"- 위험 {amounts['risk']:,.0f}원 ({risk_pct:.1f}%)",
+        f"- 보류 {amounts['held']:,.0f}원 ({held_pct:.1f}%)",
     ]
     if held_pct >= 30:
         lines.append(f"시드 피드백: 보류 비중 {held_pct:.1f}%는 큽니다. 다음에는 보류 종목은 소액 확인매매로 낮추는 쪽이 좋습니다.")

@@ -4,6 +4,48 @@
 
 ## 2026-06-15
 
+### NXT 분봉 재가격 안정화와 시드 분배 줄바꿈 표시
+
+**변경 파일**
+- `stock/backtest.py` — Toss 1분봉 평가구간 조회가 비면 한 번 더 재시도하도록 변경. 재가격 중 새 조회가 일시적으로 빈 값이면 기존 정상 고가/시간/거래량 평가값을 null로 덮어쓰지 않도록 보호. 12시 피드백 요약의 시드 분배를 한 줄 슬래시 구분에서 메인/위험/보류 줄바꿈 항목으로 변경.
+- `tests/test_backtest_rec_date_stats.py` — 빈 분봉 응답이 기존 정상 고가를 덮지 않는지 검증 추가. 시드 분배 줄바꿈 포맷 검증 갱신.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 동진쎄미켐은 Toss API에 2026-06-15 08:01~08:10 NXT 분봉이 실제로 있었지만, 이전 재전송 시 일시적 빈 응답이 `데이터 없음`으로 DB에 저장됐다.
+- 같은 재가격 작업에서 원익QnC도 한 번 빈 응답으로 정상 고가가 null로 덮이는 현상이 재현됐다.
+- 12시 요약의 시드 분배는 한 줄에 `/`로 이어 쓰면 모바일에서 읽기 어렵다.
+
+**리스크/롤백 포인트**
+- 실제로 평가구간 데이터가 계속 없고 기존 정상값도 없으면 기존처럼 `구간 데이터 없음`으로 남긴다.
+- 기존 정상값이 있는 경우에는 새 빈 응답보다 기존값을 우선한다. 잘못 저장된 기존값을 강제로 지우려면 별도 보정 작업이 필요하다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 17 passed
+py -m pytest -q
+# 129 passed
+py main.py --test
+# 테스트 완료
+reprice_evaluated_recommendations(None, "2026-06-12")
+# 동진쎄미켐 64,000원(08:01), 원익QnC 44,750원(08:01), 이오테크닉스 628,000원(08:01)
+resend_noon_feedback_for_rec_date("2026-06-12", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: NXT 08시 분봉 일시 누락으로 기존 정상 평가값이 null로 바뀌는 문제를 막고, 2026-06-12 피드백을 정상 고가/줄바꿈 시드 분배 형식으로 다시 전송했다.
+- **Not done**: 과거 전체 날짜의 `no_intraday_window` 저장값 일괄 복구는 하지 않았다.
+- **Next top 3**: 다음 12시 자동 피드백에서 Toss 분봉 빈 응답 로그 발생 여부 확인 / 과거 `no_intraday_window` 행 스캔 및 복구 여부 판단 / 시드 피드백 문구를 실제 원칙 비중 기준으로 세분화.
+
+---
+
+## 2026-06-15
+
 ### 12시 피드백 실제 매수 체결가 기준 승패 계산
 
 **변경 파일**
