@@ -2,6 +2,614 @@
 
 ---
 
+## 2026-06-16
+
+### 텔레그램 명령어에서 수동 보정/테스트 실행 제거
+
+**변경 파일**
+- `telegram_bot/bot.py` — `/help`에서 `/sell`, `/runtestsquick`, `/runtestsfull` 안내 제거. 봇 핸들러 등록에서 `/sell`, `/runtests`, `/runtestsquick`, `/runtestsfull` 제거. 텔레그램 슬래시 메뉴에서도 `/sell`, `/runtestsquick`, `/runtestsfull` 제거.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `/sell` 수동 보정 입력과 테스트 실행 명령은 운영 중 오입력/오실행 가능성이 있어 일반 텔레그램 명령에서 제거한다.
+- `/help`와 슬래시 메뉴가 실제 사용 가능한 명령과 다르면 혼란이 생긴다.
+
+**리스크/롤백 포인트**
+- 내부 함수는 남겨뒀지만 텔레그램 CommandHandler에 등록하지 않아 사용자가 명령으로 호출할 수 없다.
+- `/test`는 텔레그램/AI 연결 확인용이라 유지했다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile telegram_bot\bot.py
+# OK
+py -m pytest tests/test_disabled_telegram_features.py tests/test_sender.py -q
+# 7 passed
+py main.py --test
+# 테스트 완료
+py -m pytest -q
+# 138 passed
+```
+
+**Handoff**
+- **Done**: `/sell`, `/runtests`, `/runtestsquick`, `/runtestsfull` 텔레그램 호출 경로와 `/help`/슬래시 메뉴 노출을 제거했다.
+- **Not done**: 내부 함수 코드는 삭제하지 않았다. 필요하면 별도 정리 커밋으로 제거 가능하다.
+- **Next top 3**: 봇 재시작 후 텔레그램 슬래시 메뉴 갱신 확인 / `/help` 실제 출력 확인 / 수동 보정이 필요해질 경우 관리자 전용 경로 설계.
+
+---
+
+## 2026-06-16
+
+### /report 실매매 체결 기준 성적표 전환
+
+**변경 파일**
+- `stock/backtest.py` — `/report` 기본 출력을 백테스트 성적표에서 실매매 성적표로 전환. 실제 매수·매도 체결가가 모두 있는 종목만 승패/평균 실제 수익률에 포함하고, 매수 또는 매도 누락은 보류로 표시. 평가구간 고가는 참고 지표로만 함께 표시.
+- `telegram_bot/bot.py` — `/help`, 명령 설명, 조회 대기 문구를 `백테스트 성적표`에서 `실매매 성적표`로 변경.
+- `tests/test_backtest_rec_date_stats.py` — 실제 매수/매도가가 이론 고가보다 우선해 승패를 결정하는지, 매도 누락 시 보류되는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 보는 `/report`는 최근 7일 운영 성적 확인 용도라 실제 매수·매도 단가 기준이어야 한다.
+- 이전 수정으로 백테스트 기준은 정상화됐지만, 운영 목적에는 실제 체결 기준 report가 더 맞다.
+- 실제 체결이 없는 과거 종목을 이론 수익률로 섞으면 다시 성적표가 실제와 달라지므로, 체결 누락은 보류로 분리한다.
+
+**리스크/롤백 포인트**
+- `/report`의 승률 분모는 전체 추천 수가 아니라 실제 매수+매도 체결이 모두 확인된 `채점` 건수다.
+- `get_report_for_period(..., actual_trades=False)`는 기존 백테스트 기준을 유지해 월간/백테스트용 호출과 분리했다.
+- 최근 운영 데이터 기준 `/report`는 18건 중 채점 5건, 승 4, 패 1, 보류 13으로 표시된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py telegram_bot\bot.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 21 passed
+get_report(days=7, as_of=datetime(2026,6,16,10,23,47))
+# 대한항공 매수 29,950→매도 29,120 (-2.8%) 패, 대한유화/6월12일 3종목 실제 체결 기준 승 확인
+py -m pytest -q
+# 138 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: `/report`를 실제 매수·매도 체결 기준 성적표로 전환했고, 체결 누락 종목은 보류로 표시하게 했다.
+- **Not done**: 실매매 report와 별도로 이론 백테스트 report 명령을 새로 만들지는 않았다.
+- **Next top 3**: 필요 시 `/backtest` 별도 명령 추가 / 보류 종목의 누락 원인 집계 추가 / 7일 report에서 시드 가중 수익률 병기.
+
+---
+
+## 2026-06-16
+
+### 백테스트 성적표 수익률/승패 기준 혼선 수정
+
+**변경 파일**
+- `stock/backtest.py` — `/report` 백테스트 성적표가 표시 고가와 다른 수익률 컬럼을 섞어 쓰던 문제를 수정. 재가격/평가 시 `t1_return_pct`에는 실제 매매 수익률이 아니라 T+1 평가구간 고가 기준 수익률을 저장하도록 변경. 저장 수익률이 비어 있으면 진입가와 `t1_marks_price`로 보정 계산하고, null을 `+0.0% 패`로 표시하지 않도록 방어.
+- `tests/test_backtest_rec_date_stats.py` — 고가가 있는데 수익률 저장값이 비어도 `+0.0% 패`가 되지 않는지, 재가격이 평가구간 고가 기준 수익률을 저장하는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 12시 실제 매매 피드백 도입 후 `evaluate_pending_for_rec_date()`가 추천 백테스트 수익률 컬럼을 실제 매매 수익률 또는 null로 덮어썼다.
+- `/report`는 `진입가→t1_marks_price`는 장초반 고가를 보여주면서, 승패/수익률은 덮인 `t1_return_pct`를 읽어 대한항공 `29,750→32,300 (-2.8%) 패` 같은 모순이 생겼다.
+- 수익률 저장값이 null이면 상세에서 `0`으로 바꿔 판정해 `+0.0% 패`가 대량 발생했다.
+
+**리스크/롤백 포인트**
+- `/report`는 백테스트 성적표이므로 실제 매매 수익률이 아니라 추천 기준가 대비 T+1 평가구간 고가 수익률을 보여준다.
+- 실제 매매 수익률은 12시 피드백의 `actual_return_pct` 경로에서만 사용한다.
+- 최근 2026-06-08~2026-06-15 평가 rows를 재가격해 로컬 DB를 보정했다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 19 passed
+reprice_evaluated_recommendations("2026-06-08", until_rec_date_iso="2026-06-15")
+# 16
+get_report(days=7, as_of=datetime(2026,6,16,10,23,47))
+# 대한항공 +8.6% 승, 동진쎄미켐 +9.0% 승, +0.0% 패 제거 확인
+py -m pytest -q
+# 136 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: `/report` 성적표의 표시 고가/수익률/승패 기준을 같은 T+1 평가구간 고가 기준으로 통일했고 최근 DB도 재가격했다.
+- **Not done**: `/report`에 실제 매매 수익률을 함께 병기하는 새 기능은 추가하지 않았다.
+- **Next top 3**: 사용자가 원하면 실제 매매 성적표 별도 명령 추가 / 월간 AI 리포트의 null 수익률 방어 확대 / 과거 전체 평가 rows 재가격 여부 결정.
+
+---
+
+## 2026-06-16
+
+### Toss NXT 판별 nested 필드 대응 및 stale KRX 태그 보정
+
+**변경 파일**
+- `stock/data.py` — Toss 종목 응답의 `koreanMarketDetail.nxtSupported`를 읽도록 NXT 판별 파서를 확장. `"false"` 같은 문자열 boolean을 안전하게 처리하고, `markets=[]` 빈 목록은 NXT 아님으로 조기 확정하지 않고 로컬 마스터 fallback까지 내려가게 변경.
+- `news/scheduler.py` — 추천/재전송 DM 태그 생성 시 저장 payload가 `nxt=false`여도 코드 기준 최신 판별이 NXT면 `[NXT]`로 보정.
+- `news/realtime_alerts.py` — 실시간 알림 태그도 scheduler와 같은 stale payload 보정 적용.
+- `tests/test_stock_data_nxt.py` — Toss nested NXT 필드, 빈 markets fallback, 문자열 false 처리 테스트 추가.
+- `tests/test_scheduler_swing_verdict.py` — 저장 payload가 KRX로 낡아도 추천 DM 태그가 NXT로 보정되는지 검증.
+- `tests/test_realtime_alerts.py` — 실시간 알림 태그의 동일 보정 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-15 추천 대한항공은 Toss 원응답상 `koreanMarketDetail.nxtSupported=true`였지만, 기존 `is_nxt_eligible()`이 최상위 `nxtSupported`만 찾아 `False`로 오판했다.
+- 기존 코드는 `markets=[]` 빈 목록도 바로 `False`로 반환해 로컬 NXT 마스터 fallback을 타지 못했다.
+- 그 결과 대한항공/대한유화가 `nxt=false`, `[KRX]`, 매수 마감 18:00, 매도 시작 08:30으로 저장됐고, 실제 NXT 20:00/08:00 거래와 불일치했다.
+
+**리스크/롤백 포인트**
+- Toss가 명시적으로 `nxtSupported=false`를 주면 로컬 fallback보다 Toss 값을 우선한다.
+- 저장 payload가 `nxt=false`여도 코드 기준 NXT 판별이 true면 표시 태그는 `[NXT]`로 보정한다.
+- 로컬 운영 데이터도 보정했다: 2026-06-15 추천 중 HJ중공업은 KRX 유지, 대한항공/대한유화는 NXT로 교정. `data/daily_recommendations.json`과 SQLite DB는 git 추적 대상이 아니므로 커밋에는 포함되지 않는다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -c "from stock.data import is_nxt_eligible; from news.scheduler import _market_tag; print({'is_nxt_eligible': is_nxt_eligible('003490_AL'), 'tag_with_stale_payload': _market_tag('대한항공','003490_AL', {'trading_hours': {'nxt': False}, 'market_tag': '[KRX]'})})"
+# {'is_nxt_eligible': True, 'tag_with_stale_payload': '[NXT]'}
+py -m py_compile stock\data.py news\scheduler.py news\realtime_alerts.py tests\test_stock_data_nxt.py tests\test_scheduler_swing_verdict.py tests\test_realtime_alerts.py
+# OK
+py -m pytest tests/test_stock_data_nxt.py tests/test_scheduler_swing_verdict.py tests/test_realtime_alerts.py -q
+# 17 passed
+py -m pytest -q
+# 134 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: Toss nested NXT 판별을 고치고 stale KRX payload 보정까지 넣었다. 2026-06-15 대한항공/대한유화 운영 저장값도 NXT로 교정했다.
+- **Not done**: 과거 전체 추천 히스토리의 NXT 오분류 일괄 마이그레이션은 하지 않았다.
+- **Next top 3**: 2026-06-16 12시 피드백에서 대한항공/대한유화가 08:00~08:10 기준으로 채점되는지 확인 / 과거 `trading_hours_json`의 `nxt=false` 중 실제 NXT 종목 스캔 / 추천 DM에 매수 가능 세션 문구를 더 눈에 띄게 표시.
+
+---
+
+## 2026-06-15
+
+### NXT 분봉 재가격 안정화와 시드 분배 줄바꿈 표시
+
+**변경 파일**
+- `stock/backtest.py` — Toss 1분봉 평가구간 조회가 비면 한 번 더 재시도하도록 변경. 재가격 중 새 조회가 일시적으로 빈 값이면 기존 정상 고가/시간/거래량 평가값을 null로 덮어쓰지 않도록 보호. 12시 피드백 요약의 시드 분배를 한 줄 슬래시 구분에서 메인/위험/보류 줄바꿈 항목으로 변경.
+- `tests/test_backtest_rec_date_stats.py` — 빈 분봉 응답이 기존 정상 고가를 덮지 않는지 검증 추가. 시드 분배 줄바꿈 포맷 검증 갱신.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 동진쎄미켐은 Toss API에 2026-06-15 08:01~08:10 NXT 분봉이 실제로 있었지만, 이전 재전송 시 일시적 빈 응답이 `데이터 없음`으로 DB에 저장됐다.
+- 같은 재가격 작업에서 원익QnC도 한 번 빈 응답으로 정상 고가가 null로 덮이는 현상이 재현됐다.
+- 12시 요약의 시드 분배는 한 줄에 `/`로 이어 쓰면 모바일에서 읽기 어렵다.
+
+**리스크/롤백 포인트**
+- 실제로 평가구간 데이터가 계속 없고 기존 정상값도 없으면 기존처럼 `구간 데이터 없음`으로 남긴다.
+- 기존 정상값이 있는 경우에는 새 빈 응답보다 기존값을 우선한다. 잘못 저장된 기존값을 강제로 지우려면 별도 보정 작업이 필요하다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 17 passed
+py -m pytest -q
+# 129 passed
+py main.py --test
+# 테스트 완료
+reprice_evaluated_recommendations(None, "2026-06-12")
+# 동진쎄미켐 64,000원(08:01), 원익QnC 44,750원(08:01), 이오테크닉스 628,000원(08:01)
+resend_noon_feedback_for_rec_date("2026-06-12", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: NXT 08시 분봉 일시 누락으로 기존 정상 평가값이 null로 바뀌는 문제를 막고, 2026-06-12 피드백을 정상 고가/줄바꿈 시드 분배 형식으로 다시 전송했다.
+- **Not done**: 과거 전체 날짜의 `no_intraday_window` 저장값 일괄 복구는 하지 않았다.
+- **Next top 3**: 다음 12시 자동 피드백에서 Toss 분봉 빈 응답 로그 발생 여부 확인 / 과거 `no_intraday_window` 행 스캔 및 복구 여부 판단 / 시드 피드백 문구를 실제 원칙 비중 기준으로 세분화.
+
+---
+
+## 2026-06-15
+
+### 12시 피드백 실제 매수 체결가 기준 승패 계산
+
+**변경 파일**
+- `stock/trade_review.py` — 추천일+종목 기준 체결 조회를 BUY/SELL 공통 함수로 확장하고, 토스 공식 매수 체결 여러 건을 수량 가중 평균 단가로 집계하도록 추가.
+- `stock/toss_order_tracker.py` — 추천 종목 닫힌 주문 보강 조회 범위를 추천일~평가일로 넓히고, SELL뿐 아니라 BUY 체결도 공식 체결 기록으로 저장하도록 변경.
+- `stock/backtest.py` — 12시 피드백 승패/수익률을 추천가가 아니라 실제 매수 체결가 기준으로 계산. 실제 매수 단가/수량/시간과 추천가 대비 차이를 상세 메시지에 표시하고, 시드 분배도 실제 매수가×매수수량 기준으로 교체.
+- `tests/test_trade_review.py` — 공식 매수 체결 여러 건의 평균 매수가 집계 테스트 추가.
+- `tests/test_toss_order_tracker.py` — 추천 종목 BUY 닫힌 주문 보강 저장 테스트 추가.
+- `tests/test_backtest_rec_date_stats.py` — 실제 매수가 기준 승패 계산, 매수 누락 시 보류 처리, 실제 매수가 기준 시드 분배 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 12시 피드백은 실제 매도가는 토스 체결로 잡았지만, 수익률 계산 기준은 추천 기준가였다.
+- 실제 매수가가 추천가보다 높거나 낮으면 승패가 틀어질 수 있으므로, 앞으로는 토스 BUY 공식 체결가가 없으면 승패 계산을 보류한다.
+- 하루 시드 분배도 실제 투입금 기준이어야 하므로 추천가가 아니라 실제 매수가와 매수 수량으로 계산한다.
+
+**리스크/롤백 포인트**
+- 토스 BUY 체결 조회가 누락되면 매도 체결이 있어도 수익률은 `매수 미확인 / 채점 보류`로 남긴다.
+- 기존 함수명 `backfill_closed_recommended_sell_orders`는 호출부 안정성을 위해 유지했지만, 내부 동작은 BUY/SELL 닫힌 주문 모두를 수집한다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\trade_review.py stock\toss_order_tracker.py stock\backtest.py tests\test_trade_review.py tests\test_toss_order_tracker.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_trade_review.py tests/test_toss_order_tracker.py tests/test_backtest_rec_date_stats.py -q
+# 28 passed
+py -m pytest -q
+# 128 passed
+py main.py --test
+# 테스트 완료
+backfill_closed_recommended_sell_orders("2026-06-12", trade_date="2026-06-15")
+# watching 3 / captured 6 / updated 9 / errors []
+resend_noon_feedback_for_rec_date("2026-06-12", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: 12시 피드백 수익률/승패/시드 분배를 실제 토스 BUY 체결가 기준으로 교체했고, 2026-06-12 추천 3종목 피드백을 다시 전송했다.
+- **Not done**: 자동 주문 실행 연결은 하지 않았다. 함수명 정리 같은 리팩터는 운영 리스크를 줄이기 위해 미뤘다.
+- **Next top 3**: 다음 거래일 12시 자동 피드백에서 BUY/SELL 체결 자동 반영 확인 / BUY 누락 발생 시 원인 로그 점검 / 실제 매수와 추천 기준가 차이가 큰 경우 문구 고도화.
+
+---
+
+## 2026-06-13
+
+### 12시 피드백 시드 분배 분석 추가
+
+**변경 파일**
+- `stock/backtest.py` — 12시 피드백 요약에 `추천가×매도수량` 기준 메인/위험/보류 시드 비중과 간단한 시드 분배 피드백을 추가. AI 보류 매매 제목 아이콘을 승/패 결과 아이콘과 동일하게 변경.
+- `tests/test_backtest_rec_date_stats.py` — 위험/보류 시드 비중 계산, 보류 비중 경고, 보류 매매 승리 아이콘 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 하루 매매 결과는 수익률뿐 아니라 어느 그룹에 시드를 얼마나 넣었는지가 중요하다.
+- 보류 종목에 시드가 크게 들어가면 승패와 별개로 원칙 점검 대상이어야 한다.
+- 보류 종목도 실제 결과가 승이면 `✅`, 패면 `❌`로 보여야 결과 판단이 직관적이다.
+
+**리스크/롤백 포인트**
+- 시드 분배는 현재 확보 가능한 공식 데이터 기준인 `추천 기준가 × 실제 매도 수량`으로 계산한다.
+- 매도 수량이나 추천 기준가가 없는 종목은 시드 분배 계산에서 제외하고 참고 문구를 붙인다.
+- 2026-06-11 예시는 메인 0.0%, 위험 68.2%, 보류 31.8%로 표시된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 14 passed
+py -m pytest -q
+# 124 passed
+py main.py --test
+# 테스트 완료
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: 12시 피드백에 메인/위험/보류 시드 분배와 보류 비중 피드백을 추가했고, 2026-06-11 피드백을 다시 전송했다.
+- **Not done**: 실제 매수 체결 기반 원금 계산은 아직 하지 않았다. 현재는 추천가와 매도 수량 기준이다.
+- **Next top 3**: 실제 매수 체결 조회가 토스에서 가능하면 시드 기준을 매수 체결 원금으로 교체 / 보류 비중 경고 기준 조정 / 2026-06-15 피드백에서 6월 12일 추천 3개 시드 분배 확인.
+
+---
+
+## 2026-06-13
+
+### AI 보류 매매도 승패 채점에 포함
+
+**변경 파일**
+- `stock/backtest.py` — 12시 피드백 요약에서 AI 보류 매매도 승/패/보류 합계에 포함하도록 변경. 보류 매매 상세에는 실제 결과 해석 문구를 추가.
+- `tests/test_backtest_rec_date_stats.py` — 보류 매매가 승패 합계에 포함되고, 상세 메시지에 “보류였지만 실제 결과는 승/패” 해석이 표시되는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제로 매매한 종목이면 AI가 보류 판정했더라도 결과 채점에서 빼면 안 된다.
+- 보류 판정은 “집계 제외” 사유가 아니라, 피드백에서 결과를 해석하는 단서여야 한다.
+- 동우팜투테이블처럼 AI 보류였지만 실제 매매가 발생한 경우에도 전체 승패 수에 포함해 하루 결과를 봐야 한다.
+
+**리스크/롤백 포인트**
+- 보류 매매가 실제 승패 집계와 `/report` 계열 평가 표본에도 포함된다.
+- 메시지에는 `보류매매` 꼬리표를 유지해, 일반 승인 추천과 구분 가능하게 했다.
+- 문제가 있으면 `stock/backtest.py`의 `build_feedback_summary_report()`와 `_fetch_evaluated_rows_in_period()` 변경만 되돌리면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 14 passed
+py -m pytest -q
+# 124 passed
+py main.py --test
+# 테스트 완료
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: AI 보류 매매를 승패 합계에 포함하도록 바꾸고, 2026-06-11 피드백을 다시 전송했다. 현재 요약은 `채점 3개`, `승 3 / 패 0 / 보류 0`으로 표시된다.
+- **Not done**: 보류 판정 기준 자체나 매매 금지 로직은 건드리지 않았다.
+- **Next top 3**: 2026-06-15 12시 피드백에서 보류/승인 혼합 케이스 문구 확인 / 보류 매매가 패일 때 해석 문구 확인 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-13
+
+### AI 보류 후보도 실제 매매 시 12시 복기 포함
+
+**변경 파일**
+- `stock/backtest.py` — 추천 DB에 `ai_verdict`, `ai_hold_reason` 컬럼을 추가하고, AI 보류 후보를 `held`로 저장/평가/복기할 수 있게 확장. 단, 성적표·월간 리포트·학습 가중치에는 승인 추천만 집계되도록 분리.
+- `stock/toss_order_tracker.py` — 토스 주문 추적 watchlist가 승인 추천뿐 아니라 AI 보류 후보도 포함하도록 변경.
+- `telegram_bot/bot.py` — 자동 추적 실패 시 `/sell` 수동 보정도 AI 보류 후보를 허용하도록 변경.
+- `news/scheduler.py` — 15시 AI 판정 보류 종목을 메시지만 보내고 버리지 않고, 실제 매매 복기용 후보로 DB에 저장.
+- `tests/test_backtest_rec_date_stats.py` — 보류 후보 저장, 기본 추천 목록 제외, 보류 매매 별도 복기/요약 문구 검증 추가.
+- `tests/test_toss_order_tracker.py` — 토스 추적 watchlist에 AI 보류 후보가 포함되는지 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-11 동우팜투테이블은 AI 보류였지만 실제 매매가 발생했다.
+- 기존 설계는 최종 승인 추천만 저장/추적해서, 보류 종목을 매매하면 12시 피드백에 빠졌다.
+- 사용자가 실제로 매매한 종목은 “추천 성공”으로 섞지는 않더라도, 원칙 준수와 매도 품질 복기 대상에는 반드시 포함되어야 한다.
+
+**리스크/롤백 포인트**
+- 보류 매매는 `AI 보류 매매 복기`로 별도 표시하고, 마지막 요약에서도 `승패 집계 제외`로 분리한다.
+- `recommendations` 테이블에 `ai_verdict`, `ai_hold_reason` 컬럼이 자동 추가된다.
+- 기존 승인 추천의 `ai_verdict`가 비어 있어도 승인으로 취급한다.
+- 2026-06-11 동우팜투테이블은 로그 기준으로 보류 후보를 복구했고, 토스 공식 매도 체결 400주/2,355원을 백필했다. 이 런타임 DB 변경은 커밋 대상이 아니다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py stock\toss_order_tracker.py telegram_bot\bot.py news\scheduler.py tests\test_backtest_rec_date_stats.py tests\test_toss_order_tracker.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py tests/test_toss_order_tracker.py -q
+# 18 passed
+py -m pytest -q
+# 124 passed
+py main.py --test
+# 테스트 완료
+backfill_closed_recommended_sell_orders("2026-06-11", trade_date=2026-06-12)
+# watching=3, captured=1, updated=4
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: AI 보류 후보도 실제 매매가 있으면 토스 orderId 기반으로 추적/채점/복기에 포함되도록 수정했고, 2026-06-11 동우팜투테이블을 복구해 12시 피드백을 다시 전송했다.
+- **Not done**: 자동매매 연결은 하지 않았다. 보류 매매를 추천 승률에 합산하지도 않았다.
+- **Next top 3**: 2026-06-15 12시 피드백에서 6월 12일 추천 3개 모두 평가되는지 확인 / 보류 매매가 발생하면 원칙 위반 경고 문구 강도 조정 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-12
+
+### 토스 분봉 거래량 복구 및 후보/채점 수 표시
+
+**변경 파일**
+- `stock/toss_api.py` — 토스 1분봉 조회가 KST 기준 날짜 끝에서 시작해 `nextBefore` 페이지를 따라가며 하루 전체 분봉을 가져오도록 수정.
+- `stock/backtest.py` — 12시 평가구간 거래량을 DB에 저장하고, 재전송 때도 거래량 복기 문장이 유지되도록 보강. 12시 요약에 후보/AI 보류/채점 수 흐름을 표시.
+- `tests/test_toss_api.py` — 토스 분봉 페이지 조회와 KST `before` 파라미터 검증 추가.
+- `tests/test_backtest_rec_date_stats.py` — 거래량 복기 문장, 자연스러운 조사, 후보 3개 중 1개 보류 표시 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-11 15시 스크리너 후보는 3개였지만, 동우팜투테이블 1개가 AI 판정 보류되어 최종 저장/채점 대상은 하림·원익홀딩스 2개였다.
+- 12시 요약이 이 차이를 설명하지 않아 “추천 3개인데 왜 2개만 채점하나”로 보였다.
+- 토스 1분봉은 실제로 거래량을 제공했지만, 기존 조회가 200개 첫 페이지만 보고 장 초반 09시 구간을 놓칠 수 있었고, 재전송용 DB에도 거래량 저장 칸이 없었다.
+
+**리스크/롤백 포인트**
+- `recommendations` 테이블에 `t1_eval_window`, `t1_window_volume`, `t1_sell_window_volume` 컬럼이 자동 추가된다.
+- 토스 분봉 timestamp는 토스 응답 기준으로 표시한다. 6월 12일 첫 장초반 고가는 토스 캔들 기준 `09:01`로 저장됐다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 건드리지 않았다.
+- 문제가 있으면 이번 커밋만 되돌리거나 백업 태그 `backup/pre-toss-migration-2026-06-12`로 코드 롤백한다.
+
+**검증**
+```powershell
+py -m py_compile stock\toss_api.py stock\backtest.py news\scheduler.py tests\test_toss_api.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_toss_api.py tests/test_backtest_rec_date_stats.py -q
+# 19 passed
+py -m pytest -q
+# 121 passed
+py main.py --test
+# 테스트 완료
+reprice_evaluated_recommendations(None, "2026-06-11")
+# 2
+resend_noon_feedback_for_rec_date("2026-06-11", include_extras=False)
+# True
+```
+
+**Handoff**
+- **Done**: 6월 11일 추천분을 토스 전체 분봉 기준으로 재가격 갱신했고, 12시 피드백을 다시 전송했다. 이제 거래량이 숫자로 표시되고 요약에 `후보 3개 → AI 보류 1개(동우팜투테이블) → 채점 2개`가 나온다.
+- **Not done**: 6월 12일 15시 추천 3개는 아직 다음 거래일 평가 전이라 채점하지 않았다.
+- **Next top 3**: 2026-06-15 12시 피드백에서 오늘 추천 3개가 모두 평가되는지 확인 / 토스 분봉의 `09:01` 표기가 사용자에게 헷갈리면 "토스 캔들 기준" 문구 추가 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-12
+
+### 토스 공식 체결 백필 성공 및 다중 매도 집계 수정
+
+**변경 파일**
+- `stock/toss_api.py` — `/api/v1/orders/{orderId}` 상세조회 경로가 rate-limit 로그에 그대로 찍히지 않도록 `orderId` 마스킹 추가.
+- `stock/trade_review.py` — 같은 추천일/종목에 토스 공식 매도 체결이 여러 건 있으면 총수량과 가중평균 매도가로 집계해 반환하도록 수정.
+- `tests/test_toss_api.py` — 주문 상세 경로 마스킹 검증 추가.
+- `tests/test_trade_review.py` — 여러 공식 매도 주문이 하나의 평균 매도가/총수량으로 집계되는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 토스 계좌 조회가 가능해진 뒤 2026-06-11 추천분을 백필해 보니, 원익홀딩스 매도가 18주와 2주로 나뉘어 체결됐다.
+- 기존 피드백은 여러 공식 체결 중 한 건만 잡을 수 있어 실제 매도 수량과 평균가가 틀어질 수 있었다.
+- 토스 `orderId`는 민감한 값이므로, API 재시도 로그에도 그대로 남지 않게 해야 한다.
+
+**리스크/롤백 포인트**
+- 집계는 공식 토스 체결(`source=toss_order_detail`)끼리만 수행한다. 사용자 수동 입력은 기존처럼 단일 보정 기록으로 유지한다.
+- 체결시각은 여러 공식 매도 중 마지막 체결시각을 대표값으로 사용한다.
+- 로컬 `.env`는 UTF-8로 정리하고 토스 키를 반영했지만, `.gitignore` 대상이라 커밋에는 포함하지 않는다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\trade_review.py stock\toss_api.py stock\backtest.py stock\toss_order_tracker.py
+# OK
+py -m pytest tests/test_trade_review.py tests/test_toss_api.py tests/test_toss_order_tracker.py -q
+# 15 passed
+py -m pytest -q
+# 118 passed
+py main.py --test
+# 테스트 완료
+backfill_closed_recommended_sell_orders("2026-06-11", trade_date=2026-06-12)
+# watching=2, captured=7, updated=3
+resend_noon_feedback_for_rec_date("2026-06-11")
+# sent_ok=True
+```
+
+**Handoff**
+- **Done**: 토스 키 로컬 반영 후 2026-06-11 추천분의 공식 매도 체결을 백필했고, 다중 매도 체결은 평균가/총수량으로 집계되도록 고쳤다.
+- **Not done**: 2026-06-12 오늘 15시 추천 3개는 아직 평가일이 오지 않았다. 다음 실제 거래일 2026-06-15 12시에 평가된다.
+- **Next top 3**: 2026-06-15 오전 `OPEN`+`CLOSED` 추적 로그 확인 / 12시 피드백에서 오늘 추천 3개 모두 평가되는지 확인 / 노출된 토스 live 키 재발급.
+
+---
+
+## 2026-06-12
+
+### 매도 미확인 원인 표시 보강
+
+**변경 파일**
+- `stock/toss_order_tracker.py` — 이미 `AUTO_TRACE_FAILED` 상태인 종목도 재조회 때마다 실패 원인을 최신 상태로 갱신하도록 수정.
+- `stock/backtest.py` — 12시 종목별 복기 메시지에 `매도 조회 상태` 한 줄을 추가해 토스 키 미설정/닫힌 주문 조회 실패/orderId 미포착 원인을 표시.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 실제 매도했는데 메시지가 `매도 미확인`만 표시되면 사용자가 매도하지 않은 것처럼 오해할 수 있다.
+- 이번 로컬 환경은 `.env`에 토스 키가 없어 주문 조회 자체가 실행되지 않았는데, 그 원인이 텔레그램에 드러나지 않았다.
+- 이전 상태 파일에 남은 오래된 실패 문구가 계속 재사용되어 원인 추적이 흐려졌다.
+
+**리스크/롤백 포인트**
+- 12시 피드백 문구가 한 줄 늘어난다. 원치 않으면 `stock/backtest.py`의 `trace_line` 표시만 제거하면 된다.
+- 런타임 상태 파일 `data/toss_order_traces.json`은 실행 중 갱신됐지만 커밋 대상이 아니다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile stock\toss_order_tracker.py stock\backtest.py news\scheduler.py
+# OK
+py -m pytest tests/test_toss_order_tracker.py tests/test_toss_api.py -q
+# 8 passed
+resend_noon_feedback_for_rec_date("2026-06-11")
+# sent_ok=True
+```
+
+**Handoff**
+- **Done**: `매도 미확인`의 실제 원인을 12시 피드백에 표시하도록 수정하고 재전송했다.
+- **Not done**: `.env`에 토스 키가 없어 실제 계좌 주문 조회는 아직 실행하지 못했다.
+- **Next top 3**: 재발급 토스 키 `.env` 반영 / 2026-06-11 주문 백필 재실행 / 2026-06-12 추천 3개는 2026-06-15 12시 평가 확인.
+
+---
+
+## 2026-06-12
+
+### 토스 CLOSED 주문 백필 및 숫자형 `/sell` 입력 보강
+
+**변경 파일**
+- `stock/toss_api.py` — 토스 `/api/v1/orders?status=CLOSED` 페이지 조회용 `iter_orders()`, `get_closed_orders()` 추가.
+- `stock/toss_order_tracker.py` — 오전 `OPEN` 주문에서 놓친 추천 종목 SELL 주문을 `CLOSED` 주문 목록으로 다시 찾아 공식 체결 기록으로 저장하도록 보강.
+- `telegram_bot/bot.py` — `/sell 1 0907 2885 3`처럼 종목번호/시간/가격/수량만 입력하는 짧은 수동 보정 형식 추가. 기존 긴 형식도 유지.
+- `stock/backtest.py` — 12시 종목별 메시지에 자동추적 실패 시 짧은 보정 입력 힌트를 표시하고, `원로`처럼 어색한 조사 문구를 수정.
+- `news/scheduler.py` — 정오 피드백 재전송 함수가 예전 학습 리포트 묶음이 아니라 새 종목별 메시지 + 짧은 요약 형식을 쓰도록 변경.
+- `tests/test_toss_api.py`, `tests/test_toss_order_tracker.py` — CLOSED 주문 페이지 조회와 닫힌 SELL 주문 백필 검증 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 실제로 오늘 매도했다면 주문은 체결 완료 상태로 남아야 하므로, 밤에 다시 확인할 때도 `OPEN`만 볼 게 아니라 `CLOSED` 주문 목록을 조회해야 한다.
+- 시장가/즉시체결 주문은 `OPEN` 상태로 머무는 시간이 짧아 오전 20초 주기 추적 사이에 지나가면 놓칠 수 있다.
+- 수동 보정은 정상 흐름이 아니지만, 정말 실패했을 때는 사용자가 긴 날짜/종목코드를 치지 않고 피드백에 나온 번호와 숫자만 넣도록 줄이는 편이 낫다.
+- 임시 PowerShell 인라인 전송에서 한글이 깨질 수 있으므로, 재전송은 UTF-8 코드 파일 안의 함수로 처리하게 바꿨다.
+
+**리스크/롤백 포인트**
+- 토스 명세에는 `CLOSED` 주문 파라미터가 있지만, 설명에 현재 `closed-not-supported`가 반환될 수 있다는 문구도 있어 실패 시 장애 원인으로 상태 파일에 남긴다.
+- `.env`에 `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`, 필요 시 `TOSS_ACCOUNT_SEQ`가 없으면 주문 백필은 실행되지 않는다.
+- 수동 `/sell`은 여전히 `AUTO_TRACE_FAILED` 종목에만 허용하며, 공식 토스 체결 기록이 있으면 중복 저장하지 않는다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile telegram_bot\bot.py stock\toss_api.py stock\toss_order_tracker.py stock\backtest.py news\scheduler.py
+# OK
+py -m pytest tests/test_toss_api.py tests/test_toss_order_tracker.py tests/test_sender.py -q
+# 13 passed
+py -m pytest -q
+# 116 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- stock/toss_api.py stock/toss_order_tracker.py telegram_bot/bot.py stock/backtest.py news/scheduler.py tests/test_toss_api.py tests/test_toss_order_tracker.py
+# OK
+```
+
+**Handoff**
+- **Done**: 닫힌 토스 주문 백필, 숫자형 `/sell` 입력, 새 정오 재전송 함수, 종목별 보정 힌트와 문장 조사를 보강했다.
+- **Not done**: 로컬 `.env`에 토스 키가 없어 실제 계좌의 오늘 주문 조회는 실행하지 못했다.
+- **Next top 3**: 토스 키 재발급 후 `.env` 반영 / `resend_noon_feedback_for_rec_date("2026-06-11")`로 공식 체결 백필 확인 / 다음 거래일 오전 `OPEN`+`CLOSED` 추적 로그 확인.
+
+---
+
+## 2026-06-12
+
+### 토스 API 우선 전환 및 추천 매도 추적 재설계
+
+**변경 파일**
+- `config.py` — 토스 API 환경변수(`TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`, `TOSS_ACCOUNT_SEQ`, `TOSS_API_BASE_URL`, `SORI_BROKER`)를 추가.
+- `main.py` — 토스 계정/토큰 관련 설정명이 로그에 노출되지 않도록 마스킹 목록에 추가.
+- `stock/toss_api.py` — 토스 REST 클라이언트 신규 추가. 토큰 발급/갱신, 계좌 헤더, 429 재시도, 오류 파싱, 로그 마스킹, 시세/캔들/계좌/주문 조회를 담당.
+- `stock/data.py` — 현재가, 종목 정보, NXT 여부, 일봉/분봉 조회를 토스 우선으로 전환하고 기존 키움/공개 데이터는 fallback으로 유지.
+- `stock/toss_order_tracker.py` — 직전 추천 거래일의 추천 종목 SELL 주문만 `orderId` 기준으로 추적하는 읽기 전용 추적기 추가.
+- `stock/trade_review.py` — 공식 토스 체결과 사용자 확인 수동 입력을 구분해 저장하도록 실행 기록 스키마 확장.
+- `stock/backtest.py` — 직전/다음 실제 거래일 계산, NXT 08:00~08:10 / KRX 09:00~09:10 평가, 실제 매도 체결 기반 12시 피드백, 종목별 상세 메시지와 짧은 요약 메시지 생성 추가.
+- `news/scheduler.py` — 12시 피드백을 직전 추천 거래일 기준으로 재구성하고, 추천 매도 주문 추적 잡을 장전~정오 전 주기로 등록.
+- `telegram_bot/bot.py` — 자동 추적 실패(`AUTO_TRACE_FAILED`) 종목에 한해서만 `/sell 종목코드 날짜 시간 가격 수량` 수동 보정 입력을 허용.
+- `telegram_bot/sender.py` — 모든 전송 경로가 같은 안전 splitter를 쓰도록 교체하고, 긴 한글/HTML/특수문자 메시지 분할 안정성을 보강.
+- `tests/test_sender.py`, `tests/test_trade_review.py`, `tests/test_toss_api.py`, `tests/test_toss_order_tracker.py`, `tests/test_backtest_trading_days.py` — 토스 클라이언트, 주문 추적, 거래일 계산, 텔레그램 분할, 수동 입력 저장 검증 추가/보강.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자는 토스증권으로 실제 매매하므로, 가능한 조회 기능은 토스 API를 먼저 쓰는 편이 실제 매도 시간/가격/수량 확인에 가장 가깝다.
+- 추천 종목 외 매매까지 억지로 추적하면 `orderId`를 놓쳤을 때 근거 없는 추정 기록이 생길 수 있어, 추적 범위를 전날 15:00 추천 종목으로 제한했다.
+- 보유 수량 변화만 보고 매수/매도를 만든 기록은 신뢰하기 어렵다. 이번 패치에서는 공식 `orderId` 체결 정보가 없으면 채점을 보류하고, 장애 상황에만 사용자가 직접 입력하도록 했다.
+- 월요일/공휴일 다음날 12시 피드백 누락은 단순 `days_back` 방식이 실제 거래일을 모르는 데서 생긴 문제라, 직전 추천 거래일 탐색 방식으로 바꿨다.
+- 긴 텔레그램 문장이 잘리는 문제는 메시지를 보내는 곳마다 분할 방식이 달랐던 것이 원인이 될 수 있어, 전송 분할 경로를 하나로 통일했다.
+
+**리스크/롤백 포인트**
+- 작업 전 백업 완료: 브랜치 `codex/toss-api-migration`, 태그 `backup/pre-toss-migration-2026-06-12`, 번들 `../sori-backups/sori-pre-toss-20260612.bundle`, 전체 폴더 `../sori-backups/sori-pre-toss-20260612/`.
+- 코드만 되돌릴 때는 봇 종료 후 `git reset --hard backup/pre-toss-migration-2026-06-12`를 사용한다.
+- 완전히 되돌릴 때는 봇 종료 후 `../sori-backups/sori-pre-toss-20260612/` 폴더를 현재 프로젝트 폴더로 복원한다.
+- 토스 API 키는 코드에 쓰지 않았다. 대화에 노출된 기존 키는 재발급 후 `.env`에만 넣어야 한다.
+- 자동 주문 실행은 연결하지 않았다. 이번 변경은 주문/체결 조회와 수동 보정 입력까지만 담당한다.
+- `data/backtest_compare_2025-01-01_2026-05-20.*`와 `sori-program-guide-local.html`의 기존 작업 상태는 이번 작업과 무관해 건드리지 않았다.
+
+**검증**
+```powershell
+py -m py_compile config.py main.py telegram_bot\sender.py telegram_bot\bot.py news\scheduler.py stock\toss_api.py stock\toss_order_tracker.py stock\trade_review.py stock\backtest.py stock\data.py
+# OK
+py -m pytest -q
+# 114 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- config.py main.py news/scheduler.py stock/backtest.py stock/data.py stock/trade_review.py telegram_bot/bot.py telegram_bot/sender.py tests/test_sender.py tests/test_trade_review.py stock/toss_api.py stock/toss_order_tracker.py tests/test_backtest_trading_days.py tests/test_toss_api.py tests/test_toss_order_tracker.py
+# OK
+```
+
+**Handoff**
+- **Done**: 토스 API 읽기 전용 클라이언트, 추천 종목 전용 `orderId` 추적, 자동 추적 실패 수동 `/sell` 보정, 실제 거래일 기준 12시 피드백, 텔레그램 공통 splitter를 구현했다.
+- **Not done**: 토스 실계좌 키로 실제 API 응답을 호출하는 운영 검증은 하지 않았다. 대화에 노출된 키 재발급 후 `.env` 설정이 필요하다.
+- **Next top 3**: 토스 키 재발급 및 `.env` 반영 / 장전~정오 실제 `orderId` 추적 로그 확인 / 다음 12시 피드백에서 종목별 상세 메시지와 최종 요약 수신 확인.
+
+---
+
 ## 2026-06-09
 
 ### 저우선순위 텔레그램 기능 3종 아카이브 비활성화
