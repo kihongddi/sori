@@ -1,7 +1,7 @@
 """추천일(rec_date) 구간 집계 get_outcome_stats_by_rec_date_range."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy.orm import sessionmaker
 
@@ -139,6 +139,43 @@ def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatc
     assert out["wins"] == 1
 
 
+def test_report_uses_mark_price_when_stored_return_is_missing(monkeypatch):
+    """고가는 있는데 수익률 저장값이 비어도 +0.0% 패로 표시하면 안 된다."""
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add(
+        _make_rec(
+            rec_date="2026-06-12",
+            stock_code="005290",
+            stock_name="동진쎄미켐",
+            evaluated=1,
+            entry_price=58700,
+            t1_marks_price=64000,
+            t1_marks_hhmm="08:01",
+            t1_return_pct=None,
+            t1_hit_stop=0,
+            trading_hours_json='{"nxt": true}',
+        )
+    )
+    sess.commit()
+    sess.close()
+
+    report = bt.get_report_for_period(
+        date(2026, 6, 12),
+        date(2026, 6, 12),
+        as_of=datetime(2026, 6, 16, 10, 30),
+    )
+
+    assert "승 1 | 패 0" in report
+    assert "동진쎄미켐 | 진입가 58,700→64,000 (+9.0%) [승]" in report
+    assert "(+0.0%) [패]" not in report
+
+
 def test_reprice_until_rec_date_iso_filters(monkeypatch):
     """until_rec_date_iso 가 있으면 그 이후 rec_date는 재채점 대상에서 제외된다."""
     calls = []
@@ -171,6 +208,61 @@ def test_reprice_until_rec_date_iso_filters(monkeypatch):
     assert n == 0
     assert len(calls) == 1
     assert calls[0][0] == "111111"
+
+
+def test_reprice_stores_theoretical_window_return(monkeypatch):
+    """재가격은 실제 매매 수익률이 아니라 평가구간 고가 기준 수익률을 저장한다."""
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add(
+        _make_rec(
+            rec_date="2026-06-12",
+            stock_code="005290",
+            evaluated=1,
+            entry_price=58700,
+            t1_return_pct=-3.0,
+        )
+    )
+    sess.commit()
+    sess.close()
+
+    monkeypatch.setattr(
+        bt,
+        "_eval_t1_prices_for_rec",
+        lambda rec, ed, target: {
+            "day_open": 58700,
+            "t1_high": 64000,
+            "t1_low": 58000,
+            "t1_close": 60700,
+            "mark_price": 64000,
+            "mark_method": "nxt_early_window_high_08_10",
+            "mh": 8,
+            "mmc": 1,
+            "t1_return": 9.03,
+            "t1_max": 9.03,
+            "hit_t1": 1,
+            "hit_t2": 1,
+            "hit_stop": 0,
+            "eval_window": "08:00~08:10",
+            "window_volume": 1,
+            "sell_window_volume": 1,
+        },
+    )
+
+    assert bt.reprice_evaluated_recommendations(rec_date_eq="2026-06-12") == 1
+
+    sess = bt.SessionLocal()
+    rec = sess.query(bt.Recommendation).filter(bt.Recommendation.stock_code == "005290").one()
+    try:
+        assert rec.t1_return_pct == 9.03
+        assert rec.t1_marks_price == 64000
+    finally:
+        sess.close()
 
 
 def test_reprice_keeps_existing_intraday_mark_when_refresh_is_empty(monkeypatch):

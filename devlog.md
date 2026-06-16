@@ -4,6 +4,49 @@
 
 ## 2026-06-16
 
+### 백테스트 성적표 수익률/승패 기준 혼선 수정
+
+**변경 파일**
+- `stock/backtest.py` — `/report` 백테스트 성적표가 표시 고가와 다른 수익률 컬럼을 섞어 쓰던 문제를 수정. 재가격/평가 시 `t1_return_pct`에는 실제 매매 수익률이 아니라 T+1 평가구간 고가 기준 수익률을 저장하도록 변경. 저장 수익률이 비어 있으면 진입가와 `t1_marks_price`로 보정 계산하고, null을 `+0.0% 패`로 표시하지 않도록 방어.
+- `tests/test_backtest_rec_date_stats.py` — 고가가 있는데 수익률 저장값이 비어도 `+0.0% 패`가 되지 않는지, 재가격이 평가구간 고가 기준 수익률을 저장하는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 12시 실제 매매 피드백 도입 후 `evaluate_pending_for_rec_date()`가 추천 백테스트 수익률 컬럼을 실제 매매 수익률 또는 null로 덮어썼다.
+- `/report`는 `진입가→t1_marks_price`는 장초반 고가를 보여주면서, 승패/수익률은 덮인 `t1_return_pct`를 읽어 대한항공 `29,750→32,300 (-2.8%) 패` 같은 모순이 생겼다.
+- 수익률 저장값이 null이면 상세에서 `0`으로 바꿔 판정해 `+0.0% 패`가 대량 발생했다.
+
+**리스크/롤백 포인트**
+- `/report`는 백테스트 성적표이므로 실제 매매 수익률이 아니라 추천 기준가 대비 T+1 평가구간 고가 수익률을 보여준다.
+- 실제 매매 수익률은 12시 피드백의 `actual_return_pct` 경로에서만 사용한다.
+- 최근 2026-06-08~2026-06-15 평가 rows를 재가격해 로컬 DB를 보정했다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 19 passed
+reprice_evaluated_recommendations("2026-06-08", until_rec_date_iso="2026-06-15")
+# 16
+get_report(days=7, as_of=datetime(2026,6,16,10,23,47))
+# 대한항공 +8.6% 승, 동진쎄미켐 +9.0% 승, +0.0% 패 제거 확인
+py -m pytest -q
+# 136 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: `/report` 성적표의 표시 고가/수익률/승패 기준을 같은 T+1 평가구간 고가 기준으로 통일했고 최근 DB도 재가격했다.
+- **Not done**: `/report`에 실제 매매 수익률을 함께 병기하는 새 기능은 추가하지 않았다.
+- **Next top 3**: 사용자가 원하면 실제 매매 성적표 별도 명령 추가 / 월간 AI 리포트의 null 수익률 방어 확대 / 과거 전체 평가 rows 재가격 여부 결정.
+
+---
+
+## 2026-06-16
+
 ### Toss NXT 판별 nested 필드 대응 및 stale KRX 태그 보정
 
 **변경 파일**

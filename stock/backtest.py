@@ -1188,6 +1188,26 @@ def _result_outcome(return_pct: float | None, hit_stop: int | None) -> str:
     return "패"
 
 
+def _row_backtest_return_pct(row) -> float | None:
+    """추천 백테스트용 수익률. 저장값이 비었으면 표시 고가로 보정 계산한다."""
+    ret = _optional_float(getattr(row, "t1_return_pct", None))
+    if ret is not None:
+        return ret
+    entry = _optional_float(getattr(row, "entry_price", None))
+    mark = _optional_float(getattr(row, "t1_marks_price", None))
+    if entry is None or mark is None or entry <= 0 or mark <= 0:
+        return None
+    return round((mark - entry) / entry * 100, 2)
+
+
+def _row_backtest_outcome(row) -> str:
+    return _result_outcome(_row_backtest_return_pct(row), getattr(row, "t1_hit_stop", None))
+
+
+def _row_backtest_returns(rows) -> list[float]:
+    return [r for r in (_row_backtest_return_pct(row) for row in rows) if r is not None]
+
+
 def reprice_evaluated_recommendations(
     since_rec_date_iso: str | None = None,
     rec_date_eq: str | None = None,
@@ -1247,7 +1267,7 @@ def reprice_evaluated_recommendations(
             rec.t1_eval_window = out.get("eval_window")
             rec.t1_window_volume = out.get("window_volume")
             rec.t1_sell_window_volume = out.get("sell_window_volume")
-            rec.t1_return_pct = None
+            rec.t1_return_pct = out["t1_return"]
             rec.t1_max_pct = out["t1_max"]
             rec.t1_hit_target1 = out["hit_t1"]
             rec.t1_hit_target2 = out["hit_t2"]
@@ -1314,7 +1334,7 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                 rec.t1_eval_window = out.get("eval_window")
                 rec.t1_window_volume = out.get("window_volume")
                 rec.t1_sell_window_volume = out.get("sell_window_volume")
-                rec.t1_return_pct = None
+                rec.t1_return_pct = out["t1_return"]
                 rec.t1_max_pct = out["t1_max"]
                 rec.t1_hit_target1 = out["hit_t1"]
                 rec.t1_hit_target2 = out["hit_t2"]
@@ -1375,7 +1395,6 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                     "low_mm": out.get("low_mm"),
                 }
                 attached = _attach_sell_execution_to_feedback(result)
-                rec.t1_return_pct = attached.get("actual_return_pct")
                 results.append(attached)
 
             except Exception as e:
@@ -1742,14 +1761,17 @@ def _bucket_outcome_counts_from_rows(rows) -> tuple[list[str], dict]:
         b_rows = [r for r in rows if _canonical_bucket(r.bucket) == b]
         if not b_rows:
             continue
-        wins = sum(1 for r in b_rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
-        losses = len(b_rows) - wins
+        wins = sum(1 for r in b_rows if _row_backtest_outcome(r) == "승")
+        losses = sum(1 for r in b_rows if _row_backtest_outcome(r) == "패")
+        holds = len(b_rows) - wins - losses
         stop_touches = sum(1 for r in b_rows if r.t1_hit_stop)
-        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패 / -5%터치 {stop_touches}건")
+        hold_text = f"/{holds}보류" if holds else ""
+        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패{hold_text} / -5%터치 {stop_touches}건")
         stats[b] = {
             "total": len(b_rows),
             "wins": wins,
             "losses": losses,
+            "holds": holds,
             "liquidations": 0,
             "stop_touches": stop_touches,
             "win_rate": round(wins / len(b_rows) * 100, 1) if b_rows else 0.0,
@@ -2256,23 +2278,21 @@ def get_report_for_period(
             )
 
         total = len(rows)
-        wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
-        losses = total - wins
+        wins = sum(1 for r in rows if _row_backtest_outcome(r) == "승")
+        losses = sum(1 for r in rows if _row_backtest_outcome(r) == "패")
+        holds = total - wins - losses
         win_rate = (wins / total * 100) if total else 0
-        avg_return = (
-            sum((r.t1_return_pct or 0) for r in rows) / total
-            if total
-            else 0
-        )
+        valid_returns = _row_backtest_returns(rows)
+        avg_return = sum(valid_returns) / len(valid_returns) if valid_returns else 0.0
         hit_t1 = sum(1 for r in rows if r.t1_hit_target1)
         hit_stop = sum(1 for r in rows if r.t1_hit_stop)
 
         lines = [
             f"📊 <b>{_html(title)}</b>\n",
-            "기준: 수익률/승패는 T+1 09:00~09:10 최고가, -5% 터치는 09:00~10:00 리스크 참고\n",
+            "기준: 수익률/승패는 T+1 평가구간 고가(NXT 08:00~08:10, KRX 09:00~09:10), -5% 터치는 10시까지 리스크 참고\n",
             f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
             f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            f"전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {win_rate:.0f}%",
+            f"전체 {total}건 | 승 {wins} | 패 {losses}" + (f" | 보류 {holds}" if holds else "") + f" | 승률 {win_rate:.0f}%",
             f"평균 수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
             f"-5% 손절 터치: {hit_stop}건 ({hit_stop/total*100:.0f}%)",
@@ -2287,15 +2307,16 @@ def get_report_for_period(
         ])
 
         for r in rows:
-            ret = float(r.t1_return_pct or 0)
-            outcome = _result_outcome(ret, r.t1_hit_stop)
-            icon = {"승": "✅", "패": "❌"}.get(outcome, "❌")
+            ret = _row_backtest_return_pct(r)
+            outcome = _row_backtest_outcome(r)
+            icon = {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
             bucket_label = _bucket_label(r.bucket)
             tag = f"[{bucket_label}]" if bucket_label else ""
             show = float(r.t1_marks_price) if r.t1_marks_price is not None else (r.t1_open or 0)
+            ret_text = f"{ret:+.1f}%" if ret is not None else "보류"
             lines.append(
                 f"  {icon} {r.rec_date} {_html(tag)} {_html(_market_tag_from_trading_hours_json(r.trading_hours_json, r.stock_code))} "
-                f"{_html(r.stock_name)} | 진입가 {r.entry_price:,.0f}→{show:,.0f} ({ret:+.1f}%) [{outcome}]"
+                f"{_html(r.stock_name)} | 진입가 {r.entry_price:,.0f}→{show:,.0f} ({ret_text}) [{outcome}]"
             )
 
         return "\n".join(lines)
@@ -2332,6 +2353,7 @@ def get_period_outcome_stats(
                 "total": 0,
                 "wins": 0,
                 "losses": 0,
+                "holds": 0,
                 "liquidations": 0,
                 "stop_touches": 0,
                 "avg_return": 0.0,
@@ -2341,10 +2363,12 @@ def get_period_outcome_stats(
                 "stop_touch_rate": 0.0,
                 "by_bucket": {},
             }
-        wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
-        losses = total - wins
+        wins = sum(1 for r in rows if _row_backtest_outcome(r) == "승")
+        losses = sum(1 for r in rows if _row_backtest_outcome(r) == "패")
+        holds = total - wins - losses
         stop_touches = sum(1 for r in rows if r.t1_hit_stop)
-        avg_return = sum((r.t1_return_pct or 0) for r in rows) / total
+        valid_returns = _row_backtest_returns(rows)
+        avg_return = sum(valid_returns) / len(valid_returns) if valid_returns else 0.0
         _, by_bucket = _bucket_outcome_counts_from_rows(rows)
         return {
             "since_date": since_date.isoformat(),
@@ -2352,6 +2376,7 @@ def get_period_outcome_stats(
             "total": total,
             "wins": wins,
             "losses": losses,
+            "holds": holds,
             "liquidations": 0,
             "stop_touches": stop_touches,
             "avg_return": round(avg_return, 2),
@@ -2369,6 +2394,7 @@ def get_period_outcome_stats(
             "total": 0,
             "wins": 0,
             "losses": 0,
+            "holds": 0,
             "liquidations": 0,
             "stop_touches": 0,
             "avg_return": 0.0,
@@ -2411,6 +2437,7 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
                 "total": 0,
                 "wins": 0,
                 "losses": 0,
+                "holds": 0,
                 "liquidations": 0,
                 "stop_touches": 0,
                 "avg_return": 0.0,
@@ -2420,10 +2447,12 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
                 "stop_touch_rate": 0.0,
                 "by_bucket": {},
             }
-        wins = sum(1 for r in rows if _result_outcome(r.t1_return_pct, r.t1_hit_stop) == "승")
-        losses = total - wins
+        wins = sum(1 for r in rows if _row_backtest_outcome(r) == "승")
+        losses = sum(1 for r in rows if _row_backtest_outcome(r) == "패")
+        holds = total - wins - losses
         stop_touches = sum(1 for r in rows if r.t1_hit_stop)
-        avg_return = sum((r.t1_return_pct or 0) for r in rows) / total
+        valid_returns = _row_backtest_returns(rows)
+        avg_return = sum(valid_returns) / len(valid_returns) if valid_returns else 0.0
         _, by_bucket = _bucket_outcome_counts_from_rows(rows)
         return {
             "since_date": since_s,
@@ -2431,6 +2460,7 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
             "total": total,
             "wins": wins,
             "losses": losses,
+            "holds": holds,
             "liquidations": 0,
             "stop_touches": stop_touches,
             "avg_return": round(avg_return, 2),
@@ -2448,6 +2478,7 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
             "total": 0,
             "wins": 0,
             "losses": 0,
+            "holds": 0,
             "liquidations": 0,
             "stop_touches": 0,
             "avg_return": 0.0,
