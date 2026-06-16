@@ -90,10 +90,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/ping — 봇 상태 확인\n"
         "/restart — 봇 재시작\n"
         "/test — 텔레그램/AI 연결 테스트\n"
-        "/runtestsquick — 빠른 테스트\n"
-        "/runtestsfull — 전체 테스트\n"
         "/report — 실매매 성적표(최근 7일)\n"
-        "/sell 1 0907 2885 3 — 자동 추적 실패 매도 보정 입력\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
         "/token — AI 토큰 사용량\n"
         "/help — 전체 명령어 안내\n\n"
@@ -754,11 +751,7 @@ def run_bot(token=None):
         app.add_handler(CommandHandler("ping", ping_command))
         app.add_handler(CommandHandler("restart", restart_command))
         app.add_handler(CommandHandler("test", test_command))
-        app.add_handler(CommandHandler("runtests", runtests_command))
-        app.add_handler(CommandHandler("runtestsquick", runtests_quick_command))
-        app.add_handler(CommandHandler("runtestsfull", runtests_full_command))
         app.add_handler(CommandHandler("report", report_command))
-        app.add_handler(CommandHandler("sell", sell_command))
         app.add_handler(CommandHandler("theme", theme_command))
         app.add_handler(CommandHandler("token", token_command))
         app.add_handler(CommandHandler("help", help_command))
@@ -780,11 +773,8 @@ def run_bot(token=None):
             await app.bot.set_my_commands([
                 BotCommand("ping", "봇 상태 확인"),
                 BotCommand("test", "텔레그램/AI 연결 테스트"),
-                BotCommand("runtestsquick", "빠른 테스트"),
-                BotCommand("runtestsfull", "전체 테스트"),
                 BotCommand("restart", "봇 재시작"),
                 BotCommand("report", "실매매 성적표(최근 7일)"),
-                BotCommand("sell", "예: /sell 1 0907 2885 3"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
                 BotCommand("token", "AI 토큰 사용량"),
                 BotCommand("help", "전체 명령어 안내"),

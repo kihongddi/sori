@@ -4,6 +4,42 @@
 
 ## 2026-06-16
 
+### 텔레그램 명령어에서 수동 보정/테스트 실행 제거
+
+**변경 파일**
+- `telegram_bot/bot.py` — `/help`에서 `/sell`, `/runtestsquick`, `/runtestsfull` 안내 제거. 봇 핸들러 등록에서 `/sell`, `/runtests`, `/runtestsquick`, `/runtestsfull` 제거. 텔레그램 슬래시 메뉴에서도 `/sell`, `/runtestsquick`, `/runtestsfull` 제거.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `/sell` 수동 보정 입력과 테스트 실행 명령은 운영 중 오입력/오실행 가능성이 있어 일반 텔레그램 명령에서 제거한다.
+- `/help`와 슬래시 메뉴가 실제 사용 가능한 명령과 다르면 혼란이 생긴다.
+
+**리스크/롤백 포인트**
+- 내부 함수는 남겨뒀지만 텔레그램 CommandHandler에 등록하지 않아 사용자가 명령으로 호출할 수 없다.
+- `/test`는 텔레그램/AI 연결 확인용이라 유지했다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile telegram_bot\bot.py
+# OK
+py -m pytest tests/test_disabled_telegram_features.py tests/test_sender.py -q
+# 7 passed
+py main.py --test
+# 테스트 완료
+py -m pytest -q
+# 138 passed
+```
+
+**Handoff**
+- **Done**: `/sell`, `/runtests`, `/runtestsquick`, `/runtestsfull` 텔레그램 호출 경로와 `/help`/슬래시 메뉴 노출을 제거했다.
+- **Not done**: 내부 함수 코드는 삭제하지 않았다. 필요하면 별도 정리 커밋으로 제거 가능하다.
+- **Next top 3**: 봇 재시작 후 텔레그램 슬래시 메뉴 갱신 확인 / `/help` 실제 출력 확인 / 수동 보정이 필요해질 경우 관리자 전용 경로 설계.
+
+---
+
+## 2026-06-16
+
 ### /report 실매매 체결 기준 성적표 전환
 
 **변경 파일**
