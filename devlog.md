@@ -2,6 +2,51 @@
 
 ---
 
+## 2026-06-16
+
+### Toss NXT 판별 nested 필드 대응 및 stale KRX 태그 보정
+
+**변경 파일**
+- `stock/data.py` — Toss 종목 응답의 `koreanMarketDetail.nxtSupported`를 읽도록 NXT 판별 파서를 확장. `"false"` 같은 문자열 boolean을 안전하게 처리하고, `markets=[]` 빈 목록은 NXT 아님으로 조기 확정하지 않고 로컬 마스터 fallback까지 내려가게 변경.
+- `news/scheduler.py` — 추천/재전송 DM 태그 생성 시 저장 payload가 `nxt=false`여도 코드 기준 최신 판별이 NXT면 `[NXT]`로 보정.
+- `news/realtime_alerts.py` — 실시간 알림 태그도 scheduler와 같은 stale payload 보정 적용.
+- `tests/test_stock_data_nxt.py` — Toss nested NXT 필드, 빈 markets fallback, 문자열 false 처리 테스트 추가.
+- `tests/test_scheduler_swing_verdict.py` — 저장 payload가 KRX로 낡아도 추천 DM 태그가 NXT로 보정되는지 검증.
+- `tests/test_realtime_alerts.py` — 실시간 알림 태그의 동일 보정 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-15 추천 대한항공은 Toss 원응답상 `koreanMarketDetail.nxtSupported=true`였지만, 기존 `is_nxt_eligible()`이 최상위 `nxtSupported`만 찾아 `False`로 오판했다.
+- 기존 코드는 `markets=[]` 빈 목록도 바로 `False`로 반환해 로컬 NXT 마스터 fallback을 타지 못했다.
+- 그 결과 대한항공/대한유화가 `nxt=false`, `[KRX]`, 매수 마감 18:00, 매도 시작 08:30으로 저장됐고, 실제 NXT 20:00/08:00 거래와 불일치했다.
+
+**리스크/롤백 포인트**
+- Toss가 명시적으로 `nxtSupported=false`를 주면 로컬 fallback보다 Toss 값을 우선한다.
+- 저장 payload가 `nxt=false`여도 코드 기준 NXT 판별이 true면 표시 태그는 `[NXT]`로 보정한다.
+- 로컬 운영 데이터도 보정했다: 2026-06-15 추천 중 HJ중공업은 KRX 유지, 대한항공/대한유화는 NXT로 교정. `data/daily_recommendations.json`과 SQLite DB는 git 추적 대상이 아니므로 커밋에는 포함되지 않는다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -c "from stock.data import is_nxt_eligible; from news.scheduler import _market_tag; print({'is_nxt_eligible': is_nxt_eligible('003490_AL'), 'tag_with_stale_payload': _market_tag('대한항공','003490_AL', {'trading_hours': {'nxt': False}, 'market_tag': '[KRX]'})})"
+# {'is_nxt_eligible': True, 'tag_with_stale_payload': '[NXT]'}
+py -m py_compile stock\data.py news\scheduler.py news\realtime_alerts.py tests\test_stock_data_nxt.py tests\test_scheduler_swing_verdict.py tests\test_realtime_alerts.py
+# OK
+py -m pytest tests/test_stock_data_nxt.py tests/test_scheduler_swing_verdict.py tests/test_realtime_alerts.py -q
+# 17 passed
+py -m pytest -q
+# 134 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: Toss nested NXT 판별을 고치고 stale KRX payload 보정까지 넣었다. 2026-06-15 대한항공/대한유화 운영 저장값도 NXT로 교정했다.
+- **Not done**: 과거 전체 추천 히스토리의 NXT 오분류 일괄 마이그레이션은 하지 않았다.
+- **Next top 3**: 2026-06-16 12시 피드백에서 대한항공/대한유화가 08:00~08:10 기준으로 채점되는지 확인 / 과거 `trading_hours_json`의 `nxt=false` 중 실제 NXT 종목 스캔 / 추천 DM에 매수 가능 세션 문구를 더 눈에 띄게 표시.
+
+---
+
 ## 2026-06-15
 
 ### NXT 분봉 재가격 안정화와 시드 분배 줄바꿈 표시

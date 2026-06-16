@@ -139,32 +139,72 @@ def get_market_type(code: str) -> str:
     return _load_stock_master()[1].get(code6, "UNKNOWN")
 
 
+def _coerce_bool_flag(value) -> bool | None:
+    """API boolean-like 값을 안전하게 bool/None으로 정규화한다."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in {"true", "1", "y", "yes", "on", "가능", "지원"}:
+        return True
+    if text in {"false", "0", "n", "no", "off", "불가", "미지원"}:
+        return False
+    return None
+
+
+def _toss_nxt_flag(info: dict) -> bool | None:
+    """Toss 종목 응답에서 NXT 지원 여부를 추출한다."""
+    if not isinstance(info, dict):
+        return None
+    for key in (
+        "nxt",
+        "isNxt",
+        "nxtSupported",
+        "isNxtSupported",
+        "nxtEnabled",
+        "nxtTradable",
+    ):
+        if key in info:
+            flag = _coerce_bool_flag(info.get(key))
+            if flag is not None:
+                return flag
+
+    for detail_key in (
+        "koreanMarketDetail",
+        "marketDetail",
+        "marketDetails",
+        "domesticMarketDetail",
+    ):
+        detail = info.get(detail_key)
+        if not isinstance(detail, dict):
+            continue
+        for key in ("nxtSupported", "isNxtSupported", "nxtEnabled", "nxtTradable"):
+            if key in detail:
+                flag = _coerce_bool_flag(detail.get(key))
+                if flag is not None:
+                    return flag
+    return None
+
+
 def is_nxt_eligible(code: str) -> bool:
     """NXT(넥스트레이드) 거래 가능 종목인지."""
     code6 = _norm_stk_cd(code)
     if _TOSS_FIRST and code6:
         try:
             info = toss.get_stock_info(code6)
-            for key in (
-                "nxt",
-                "isNxt",
-                "nxtSupported",
-                "isNxtSupported",
-                "nxtEnabled",
-                "nxtTradable",
-            ):
-                if key in info:
-                    return bool(info.get(key))
+            flag = _toss_nxt_flag(info)
+            if flag is not None:
+                return flag
             markets = (
                 info.get("markets")
                 or info.get("availableMarkets")
                 or info.get("tradingMarkets")
                 or info.get("sessions")
-                or []
             )
             if isinstance(markets, str):
                 return "NXT" in markets.upper()
-            if isinstance(markets, list):
+            if isinstance(markets, list) and markets:
                 return any("NXT" in str(x).upper() for x in markets)
         except Exception as e:
             logger.debug("토스 NXT 여부 조회 실패 (%s): %s", code6, e)

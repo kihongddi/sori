@@ -101,13 +101,18 @@ def _is_nxt_code(code: str) -> bool:
 
 def _market_tag(name: str = "", code: str = "", payload: dict | None = None) -> str:
     payload = payload or {}
+    code_s = str(code or "").strip()
     th = payload.get("trading_hours")
     if isinstance(th, dict) and "nxt" in th:
-        return "[NXT]" if bool(th.get("nxt")) else "[KRX]"
+        if bool(th.get("nxt")):
+            return "[NXT]"
+        if code_s and _is_nxt_code(code_s):
+            return "[NXT]"
+        return "[KRX]"
+    if code_s and _is_nxt_code(code_s):
+        return "[NXT]"
     if payload.get("market_tag") in ("[NXT]", "[KRX]"):
         return str(payload.get("market_tag"))
-    if code and _is_nxt_code(str(code).strip()):
-        return "[NXT]"
     return "[KRX]"
 
 

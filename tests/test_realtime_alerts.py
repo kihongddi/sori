@@ -2,6 +2,16 @@ from news import realtime_alerts
 from stock import short_squeeze
 
 
+def test_market_tag_overrides_stale_krx_payload_when_code_is_nxt(monkeypatch):
+    monkeypatch.setattr(realtime_alerts, "_is_nxt_code", lambda code: True)
+
+    assert realtime_alerts._market_tag(
+        "대한항공",
+        "003490_AL",
+        {"trading_hours": {"nxt": False}, "market_tag": "[KRX]"},
+    ) == "[NXT]"
+
+
 def test_next_realtime_fear_batch_rotates_without_duplicates():
     old_cursor = realtime_alerts._realtime_fear_cursor
     old_batch_size = realtime_alerts._REALTIME_FEAR_BATCH_SIZE

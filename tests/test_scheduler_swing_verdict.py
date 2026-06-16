@@ -4,6 +4,7 @@ from news.scheduler import (
     _display_stock_code,
     _extract_reject_reason,
     _format_saved_swing_recommendations_summary,
+    _market_tag,
     _is_swing_ai_rejected,
     _parse_swing_entry_verdict,
     _swing_ai_body_for_verdict,
@@ -74,6 +75,18 @@ def test_swing_ai_verdict_rejects_hold_or_risk_first_line():
 def test_display_stock_code_strips_internal_suffix():
     assert _display_stock_code("009470_AL") == "009470"
     assert _display_stock_code("007810") == "007810"
+
+
+def test_market_tag_overrides_stale_krx_payload_when_code_is_nxt(monkeypatch):
+    import news.scheduler as scheduler
+
+    monkeypatch.setattr(scheduler, "_is_nxt_code", lambda code: True)
+
+    assert _market_tag(
+        "대한항공",
+        "003490_AL",
+        {"trading_hours": {"nxt": False}, "market_tag": "[KRX]"},
+    ) == "[NXT]"
 
 
 def test_saved_swing_recommendation_summary_keeps_names_and_escapes_html():
