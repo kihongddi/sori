@@ -2215,7 +2215,8 @@ def get_report(days: int = 7, as_of: datetime | None = None) -> str:
         since_date=since_utc.date(),
         until_date=as_of_utc.date(),
         as_of=as_of_utc,
-        title=f"백테스트 성적표 (최근 {days}일 이내 평가 완료)",
+        title=f"실매매 성적표 (최근 {days}일 이내 평가 완료)",
+        actual_trades=True,
     )
 
 
@@ -2251,12 +2252,107 @@ def _fetch_evaluated_rows_in_period(
     )
 
 
+def _actual_report_bucket_lines(results: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for b in ("main", "risk"):
+        rows = [r for r in results if _canonical_bucket(r.get("bucket")) == b]
+        if not rows:
+            continue
+        wins = sum(1 for r in rows if r.get("outcome") == "승")
+        losses = sum(1 for r in rows if r.get("outcome") == "패")
+        holds = sum(1 for r in rows if r.get("outcome") == "보류")
+        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패" + (f"/{holds}보류" if holds else ""))
+    return lines
+
+
+def _actual_report_missing_reason(row: dict) -> str:
+    if not row.get("actual_buy_price") and not row.get("actual_sell_price"):
+        return "매수/매도 미확인"
+    if not row.get("actual_buy_price"):
+        return "매수 미확인"
+    if not row.get("actual_sell_price"):
+        return "매도 미확인"
+    return "채점 보류"
+
+
+def _build_actual_trade_report(
+    rows,
+    since_date: date,
+    until_date: date,
+    as_of_utc: datetime,
+    title: str,
+) -> str:
+    """실제 BUY/SELL 체결 기준 report."""
+    results = [_recommendation_to_feedback_result_dict(r) for r in rows]
+    total = len(results)
+    wins = sum(1 for r in results if r.get("outcome") == "승")
+    losses = sum(1 for r in results if r.get("outcome") == "패")
+    holds = sum(1 for r in results if r.get("outcome") == "보류")
+    scored = wins + losses
+    win_rate = (wins / scored * 100) if scored else 0.0
+    actual_returns = [
+        float(r.get("actual_return_pct"))
+        for r in results
+        if _optional_float(r.get("actual_return_pct")) is not None
+    ]
+    avg_return = sum(actual_returns) / len(actual_returns) if actual_returns else 0.0
+    hit_t1 = sum(1 for r in results if r.get("hit_target1"))
+    hit_stop = sum(1 for r in results if r.get("hit_stop"))
+
+    lines = [
+        f"📊 <b>{_html(title)}</b>\n",
+        "기준: 승패/수익률은 실제 매수·매도 체결가 기준. 매수 또는 매도 체결이 없으면 보류.\n",
+        "참고: 고가/+3%/-5%는 추천 평가구간 기준 보조 지표입니다.\n",
+        f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
+        f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        f"전체 {total}건 | 채점 {scored}건 | 승 {wins} | 패 {losses} | 보류 {holds} | 승률 {win_rate:.0f}%",
+        f"평균 실제 수익률: {avg_return:+.2f}%",
+        f"+3% 목표 도달(참고): {hit_t1}건 ({hit_t1/total*100:.0f}%)",
+        f"-5% 손절 터치(참고): {hit_stop}건 ({hit_stop/total*100:.0f}%)",
+    ]
+    bucket_lines = _actual_report_bucket_lines(results)
+    if bucket_lines:
+        lines.append("버킷별 실매매 성과:")
+        lines.extend(bucket_lines)
+    lines.extend(["", "<b>종목별 상세:</b>"])
+
+    for r in sorted(results, key=lambda x: (str(x.get("rec_date") or ""), str(x.get("name") or "")), reverse=True):
+        outcome = r.get("outcome") or "보류"
+        icon = {"승": "✅", "패": "❌", "보류": "⏸"}.get(outcome, "⏸")
+        bucket_label = _bucket_label(r.get("bucket"))
+        tag = f"[{bucket_label}]" if bucket_label else ""
+        market_tag = _html(r.get("market_tag") or "[KRX]")
+        name = _html(r.get("name") or "?")
+        rec_date = _html(str(r.get("rec_date") or "")[:10])
+        buy = _optional_float(r.get("actual_buy_price"))
+        sell = _optional_float(r.get("actual_sell_price"))
+        ret = _optional_float(r.get("actual_return_pct"))
+        high = _optional_float(r.get("t1_marks"))
+        if buy is not None and sell is not None and ret is not None:
+            trade_line = f"매수 {buy:,.0f}→매도 {sell:,.0f} ({ret:+.1f}%)"
+        else:
+            parts = []
+            parts.append(f"매수 {buy:,.0f}" if buy is not None else "매수 미확인")
+            parts.append(f"매도 {sell:,.0f}" if sell is not None else "매도 미확인")
+            trade_line = " / ".join(parts)
+        high_line = f" | 평가고가 {high:,.0f}" if high is not None else ""
+        lines.append(
+            f"  {icon} {rec_date} {_html(tag)} {market_tag} {name} | "
+            f"{trade_line}{high_line} [{_html(outcome)}]"
+        )
+        if outcome == "보류":
+            lines.append(f"     - 보류 사유: {_html(_actual_report_missing_reason(r))}")
+
+    return "\n".join(lines)
+
+
 def get_report_for_period(
     since_date: date,
     until_date: date,
     *,
     as_of: datetime | None = None,
     title: str = "백테스트 성적표",
+    actual_trades: bool = False,
 ) -> str:
     """지정 기간(추천일 기준) 평가 완료 성적표 생성."""
     _ensure_tables()
@@ -2276,6 +2372,8 @@ def get_report_for_period(
                 f"{since_date.isoformat()} ~ {until_date.isoformat()} 구간에 "
                 "평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
             )
+        if actual_trades:
+            return _build_actual_trade_report(rows, since_date, until_date, as_of_utc, title)
 
         total = len(rows)
         wins = sum(1 for r in rows if _row_backtest_outcome(r) == "승")

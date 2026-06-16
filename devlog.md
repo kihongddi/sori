@@ -4,6 +4,48 @@
 
 ## 2026-06-16
 
+### /report 실매매 체결 기준 성적표 전환
+
+**변경 파일**
+- `stock/backtest.py` — `/report` 기본 출력을 백테스트 성적표에서 실매매 성적표로 전환. 실제 매수·매도 체결가가 모두 있는 종목만 승패/평균 실제 수익률에 포함하고, 매수 또는 매도 누락은 보류로 표시. 평가구간 고가는 참고 지표로만 함께 표시.
+- `telegram_bot/bot.py` — `/help`, 명령 설명, 조회 대기 문구를 `백테스트 성적표`에서 `실매매 성적표`로 변경.
+- `tests/test_backtest_rec_date_stats.py` — 실제 매수/매도가가 이론 고가보다 우선해 승패를 결정하는지, 매도 누락 시 보류되는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 보는 `/report`는 최근 7일 운영 성적 확인 용도라 실제 매수·매도 단가 기준이어야 한다.
+- 이전 수정으로 백테스트 기준은 정상화됐지만, 운영 목적에는 실제 체결 기준 report가 더 맞다.
+- 실제 체결이 없는 과거 종목을 이론 수익률로 섞으면 다시 성적표가 실제와 달라지므로, 체결 누락은 보류로 분리한다.
+
+**리스크/롤백 포인트**
+- `/report`의 승률 분모는 전체 추천 수가 아니라 실제 매수+매도 체결이 모두 확인된 `채점` 건수다.
+- `get_report_for_period(..., actual_trades=False)`는 기존 백테스트 기준을 유지해 월간/백테스트용 호출과 분리했다.
+- 최근 운영 데이터 기준 `/report`는 18건 중 채점 5건, 승 4, 패 1, 보류 13으로 표시된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py telegram_bot\bot.py
+# OK
+py -m pytest tests/test_backtest_rec_date_stats.py -q
+# 21 passed
+get_report(days=7, as_of=datetime(2026,6,16,10,23,47))
+# 대한항공 매수 29,950→매도 29,120 (-2.8%) 패, 대한유화/6월12일 3종목 실제 체결 기준 승 확인
+py -m pytest -q
+# 138 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: `/report`를 실제 매수·매도 체결 기준 성적표로 전환했고, 체결 누락 종목은 보류로 표시하게 했다.
+- **Not done**: 실매매 report와 별도로 이론 백테스트 report 명령을 새로 만들지는 않았다.
+- **Next top 3**: 필요 시 `/backtest` 별도 명령 추가 / 보류 종목의 누락 원인 집계 추가 / 7일 report에서 시드 가중 수익률 병기.
+
+---
+
+## 2026-06-16
+
 ### 백테스트 성적표 수익률/승패 기준 혼선 수정
 
 **변경 파일**

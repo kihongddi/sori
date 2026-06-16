@@ -176,6 +176,115 @@ def test_report_uses_mark_price_when_stored_return_is_missing(monkeypatch):
     assert "(+0.0%) [패]" not in report
 
 
+def test_actual_trade_report_uses_buy_sell_prices(monkeypatch):
+    """실매매 report는 평가고가가 아니라 실제 매수/매도가로 승패를 낸다."""
+    from stock import trade_review
+
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add(
+        _make_rec(
+            rec_date="2026-06-12",
+            stock_code="000001",
+            stock_name="테스트",
+            bucket="main",
+            evaluated=1,
+            entry_price=10000,
+            t1_marks_price=12000,
+            t1_return_pct=20.0,
+            trading_hours_json='{"nxt": true}',
+        )
+    )
+    sess.commit()
+    sess.close()
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 11000,
+            "executed_at": "2026-06-12T19:00:00+09:00",
+        },
+    )
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10500,
+            "executed_at": "2026-06-15T08:01:00+09:00",
+        },
+    )
+
+    report = bt.get_report_for_period(
+        date(2026, 6, 12),
+        date(2026, 6, 12),
+        as_of=datetime(2026, 6, 16, 10, 30),
+        actual_trades=True,
+    )
+
+    assert "채점 1건 | 승 0 | 패 1 | 보류 0" in report
+    assert "매수 11,000→매도 10,500 (-4.5%)" in report
+    assert "평가고가 12,000 [패]" in report
+    assert "(+20.0%) [승]" not in report
+
+
+def test_actual_trade_report_holds_missing_sell(monkeypatch):
+    from stock import trade_review
+
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    sess = bt.SessionLocal()
+    sess.add(
+        _make_rec(
+            rec_date="2026-06-12",
+            stock_code="000001",
+            stock_name="테스트",
+            evaluated=1,
+            entry_price=10000,
+            t1_marks_price=12000,
+            t1_return_pct=20.0,
+        )
+    )
+    sess.commit()
+    sess.close()
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 11000,
+            "executed_at": "2026-06-12T19:00:00+09:00",
+        },
+    )
+    monkeypatch.setattr(trade_review, "get_sell_execution_for_recommendation", lambda rec_date, code: None)
+
+    report = bt.get_report_for_period(
+        date(2026, 6, 12),
+        date(2026, 6, 12),
+        as_of=datetime(2026, 6, 16, 10, 30),
+        actual_trades=True,
+    )
+
+    assert "채점 0건 | 승 0 | 패 0 | 보류 1" in report
+    assert "매수 11,000 / 매도 미확인" in report
+    assert "보류 사유: 매도 미확인" in report
+
+
 def test_reprice_until_rec_date_iso_filters(monkeypatch):
     """until_rec_date_iso 가 있으면 그 이후 rec_date는 재채점 대상에서 제외된다."""
     calls = []

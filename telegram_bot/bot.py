@@ -92,7 +92,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/test — 텔레그램/AI 연결 테스트\n"
         "/runtestsquick — 빠른 테스트\n"
         "/runtestsfull — 전체 테스트\n"
-        "/report — 백테스트 성적표(최근 7일)\n"
+        "/report — 실매매 성적표(최근 7일)\n"
         "/sell 1 0907 2885 3 — 자동 추적 실패 매도 보정 입력\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
         "/token — AI 토큰 사용량\n"
@@ -492,13 +492,13 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /report — 최근 7일 이내 평가 완료된 백테스트 성적표 조회
+    /report — 최근 7일 이내 평가 완료된 실매매 성적표 조회
     (명령어 요청 시각 기준)
     """
     if not await _check_command_cooldown(update, "/report", _DEFAULT_COMMAND_COOLDOWN_SEC):
         return
 
-    msg = await update.message.reply_text("⏳ 백테스트 성적표 조회 중...")
+    msg = await update.message.reply_text("⏳ 실매매 성적표 조회 중...")
     try:
         from stock.backtest import get_report
         from telegram_bot.sender import split_and_balance_html
@@ -783,7 +783,7 @@ def run_bot(token=None):
                 BotCommand("runtestsquick", "빠른 테스트"),
                 BotCommand("runtestsfull", "전체 테스트"),
                 BotCommand("restart", "봇 재시작"),
-                BotCommand("report", "백테스트 성적표(최근 7일)"),
+                BotCommand("report", "실매매 성적표(최근 7일)"),
                 BotCommand("sell", "예: /sell 1 0907 2885 3"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
                 BotCommand("token", "AI 토큰 사용량"),
