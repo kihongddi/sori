@@ -55,17 +55,15 @@ MIN_CATCHUP_GAP     = 3.0             # 테마-종목 최소 gap (메인 조건)
 MIN_VOLUME_RATIO    = float(os.getenv("SCREENER_MIN_VOLUME_RATIO", "1.5"))
 MAX_RSI_MAIN        = 75.0             # RSI 이 이상 → 고위험 분류
 HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위험 분류
-TWO_WAY_MAX_RECOMMENDATIONS = 3        # 2-way 최적화 결과: 하루 최대 3종목
-TWO_WAY_MIN_MAIN = 1                   # 가능하면 메인 1종목 이상 포함
-TWO_WAY_MAIN_SCORE_THRESHOLD = 39.0
-TWO_WAY_MAIN_MAX_DAILY_GAIN = 12.0
-TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD = 52.0
-TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN = 15.0
-TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE = 45.0
+TWO_WAY_MAX_RECOMMENDATIONS = 3        # 하루 최대 3종목. 조건이 부족하면 억지로 채우지 않는다.
+TWO_WAY_MIN_MAIN = 0                   # 메인 강제 승격 금지: 없으면 쉬어간다.
+TWO_WAY_MAIN_SCORE_THRESHOLD = 66.0    # 종가베팅 기대값 점수 기준
+TWO_WAY_MIN_RECOMMEND_SCORE = 52.0
+TWO_WAY_MAIN_MAX_DAILY_GAIN = 14.0
+TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD = 74.0
+TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN = 18.0
+TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE = 60.0
 TWO_WAY_MAIN_MIN_VOLUME_RATIO = 1.0
-TWO_WAY_MAIN_FALLBACK_SCORE_THRESHOLD = 48.0
-TWO_WAY_MAIN_FALLBACK_MAX_DAILY_GAIN = 20.0
-TWO_WAY_MAIN_FALLBACK_MIN_OVERNIGHT_SCORE = 45.0
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
 
@@ -75,15 +73,137 @@ _FALLBACK_ISSUE_STOPWORDS = {
 }
 
 
+def _bounded(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, float(value or 0.0)))
+
+
+def _overnight_edge_score(stock: dict) -> dict:
+    """
+    실제 종가베팅용 선발 점수.
+
+    기존 screen_score는 테마/당일 상승률 기대를 크게 보지만, 이 점수는
+    "마감 이후 매수해서 다음 거래일 첫 10분에 팔기 좋은가"를 우선한다.
+    """
+    overnight_score = _bounded(float(stock.get("overnight_score") or 0.0))
+    overnight_verdict = str(stock.get("overnight_verdict") or "")
+    day_gain = float(stock.get("stock_diff") or 0.0)
+    theme_diff = float(stock.get("theme_diff") or 0.0)
+    catchup_gap = float(stock.get("catchup_gap") or 0.0)
+    volume_ratio = float(stock.get("volume_ratio20") or 0.0)
+    execution_strength = float(stock.get("execution_strength") or 50.0)
+    inv_foreign = float(stock.get("inv_foreign") or 0.0)
+    inv_inst = float(stock.get("inv_inst") or 0.0)
+    above_ma5 = bool(stock.get("above_ma5", True))
+    warnings = [str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()]
+    discipline = stock.get("discipline_json") or {}
+    levels = discipline.get("levels") if isinstance(discipline, dict) else {}
+    flags = discipline.get("flags") if isinstance(discipline, dict) else {}
+    if not isinstance(levels, dict):
+        levels = {}
+    if not isinstance(flags, dict):
+        flags = {}
+
+    tech = overnight_score * 0.38
+
+    flow = 0.0
+    flow += min(10.0, max(0.0, volume_ratio) / 3.0 * 10.0)
+    flow += min(5.0, max(0.0, execution_strength - 50.0) / 70.0 * 5.0)
+    if inv_foreign > 0 and inv_inst > 0:
+        flow += 5.0
+    elif inv_foreign > 0 or inv_inst > 0:
+        flow += 2.5
+    flow = min(flow, 20.0)
+
+    momentum = 0.0
+    if 2.0 <= day_gain <= 12.0:
+        momentum += 14.0
+    elif 12.0 < day_gain <= 18.0:
+        momentum += 10.0
+    elif 0.0 <= day_gain < 2.0:
+        momentum += 6.0
+    elif 18.0 < day_gain <= 25.0:
+        momentum += 4.0
+    if 0.0 <= catchup_gap <= 8.0:
+        momentum += 4.0
+    elif catchup_gap > 8.0:
+        momentum += 2.0
+    elif catchup_gap < -12.0:
+        momentum -= 3.0
+    momentum = max(0.0, min(momentum, 18.0))
+
+    position = 0.0
+    close_position = float(levels.get("close_position_pct") or 50.0)
+    upper_wick = float(levels.get("upper_wick_pct") or 0.0)
+    breakout = float(levels.get("breakout_pct") or 0.0)
+    if close_position >= 70.0:
+        position += 5.0
+    elif close_position >= 55.0:
+        position += 3.0
+    if upper_wick <= 1.5:
+        position += 4.0
+    elif upper_wick <= 3.5:
+        position += 2.0
+    if breakout >= 0.5:
+        position += 4.0
+    elif bool(flags.get("needs_breakout")):
+        position -= 2.0
+    if bool(flags.get("chasing_risk")):
+        position -= 3.0
+    position = max(0.0, min(position, 12.0))
+
+    theme = min(7.0, max(0.0, theme_diff) / 6.0 * 7.0)
+
+    penalty = 0.0
+    if overnight_verdict in ("위험", "보류", "데이터 부족"):
+        penalty += 18.0 if overnight_verdict == "위험" else 12.0
+    if not above_ma5:
+        penalty += 10.0
+    if volume_ratio < 0.8:
+        penalty += 7.0
+    elif volume_ratio < 1.2:
+        penalty += 3.0
+    if day_gain >= 25.0:
+        penalty += 12.0
+    elif day_gain >= 20.0:
+        penalty += 7.0
+    if any("악재" in w or "유상증자" in w or "소송" in w for w in warnings):
+        penalty += 12.0
+    if upper_wick >= 4.0:
+        penalty += 5.0
+
+    total = round(_bounded(tech + flow + momentum + position + theme - penalty), 1)
+    notes: list[str] = []
+    if overnight_score >= 70:
+        notes.append(f"기술엔진 {overnight_score:.0f}점")
+    if flow >= 14:
+        notes.append(f"거래량/수급 {flow:.0f}점")
+    if day_gain >= 20:
+        notes.append(f"당일 +{day_gain:.1f}% 과열")
+    if penalty:
+        notes.append(f"위험 감점 {penalty:.0f}점")
+
+    return {
+        "total": total,
+        "components": {
+            "technical": round(tech, 1),
+            "flow": round(flow, 1),
+            "momentum": round(momentum, 1),
+            "position": round(position, 1),
+            "theme": round(theme, 1),
+            "penalty": round(penalty, 1),
+        },
+        "notes": notes,
+    }
+
+
 def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool, str, list[str]]:
     """
     Decide whether a 2-way candidate can be shown as main.
 
-    기본 메인 조건은 기존 최적화 기준을 유지한다. 다만 실제 운영에서 메인이
-    과도하게 막히던 문제를 줄이기 위해, 새 점수표가 강한 후보는 기술엔진
-    '위험/보류' 라벨 하나만으로 메인에서 제외하지 않는다.
+    메인은 실제 종가베팅 점수와 오버나이트 기술엔진이 동시에 좋아야 한다.
+    메인이 없으면 억지 승격하지 않고, 조건이 되는 위험 후보만 따로 보낸다.
     """
-    score_total = float(stock.get("screen_score") or 0.0)
+    score_total = float(stock.get("overnight_edge_score") or stock.get("screen_score") or 0.0)
     stock_gain = float(stock.get("stock_diff") or 0.0)
     above_ma5 = bool(stock.get("above_ma5", True))
     overnight_verdict = str(stock.get("overnight_verdict") or "")
@@ -93,7 +213,8 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
         score_total >= TWO_WAY_MAIN_SCORE_THRESHOLD
         and stock_gain <= TWO_WAY_MAIN_MAX_DAILY_GAIN
         and above_ma5
-        and overnight_verdict not in ("위험", "보류", "데이터 부족")
+        and overnight_verdict in ("종가 진입 적합", "조건부 진입", "양호")
+        and overnight_score >= TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE
     )
     if base_ok:
         return True, "basic", ["기본 메인 기준 통과"]
@@ -137,7 +258,7 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
 
     notes: list[str] = []
     if score_total < TWO_WAY_MAIN_SCORE_THRESHOLD:
-        notes.append(f"메인 기준 점수 미달 ({score_total:.1f}점)")
+        notes.append(f"종가베팅 메인 점수 미달 ({score_total:.1f}점)")
     elif score_total < TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD:
         notes.append(f"보완 메인 점수 미달 ({score_total:.1f}점)")
     if stock_gain > TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN:
@@ -150,47 +271,6 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
 
 def _stock_identity(stock: dict) -> tuple[str, str]:
     return (str(stock.get("stock_code") or ""), str(stock.get("name") or ""))
-
-
-def _two_way_fallback_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool, list[str]]:
-    """
-    메인이 0개일 때만 쓰는 '오늘 중심 후보' 승격 판단.
-
-    완전 안전 통과로 포장하지 않고, 치명 조건이 없는 위험 후보 중 가장
-    매매 기준에 가까운 종목을 메인 슬롯에 올리기 위한 최소 가드레일이다.
-    """
-    score_total = float(stock.get("screen_score") or 0.0)
-    stock_gain = float(stock.get("stock_diff") or 0.0)
-    overnight_verdict = str(stock.get("overnight_verdict") or "")
-    overnight_score = float(stock.get("overnight_score") or 0.0)
-    warnings = [str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()]
-    trading_value = int(stock.get("trading_value") or 0)
-
-    blockers: list[str] = []
-    if bool(stock.get("is_sanghan")) or any("상한가 구간" in w for w in warnings):
-        blockers.append("상한가 구간")
-    if stock_gain >= TWO_WAY_MAIN_FALLBACK_MAX_DAILY_GAIN:
-        blockers.append(f"당일 +{stock_gain:.1f}% 과열")
-    if trading_value < int(min_trading_value or 0):
-        blockers.append(f"거래대금 부족 ({trading_value // 100_000_000}억)")
-    if any("악재 뉴스" in w for w in warnings):
-        blockers.append("악재 뉴스")
-    if overnight_verdict == "데이터 부족":
-        blockers.append("기술 데이터 부족")
-    if score_total < TWO_WAY_MAIN_FALLBACK_SCORE_THRESHOLD:
-        blockers.append(f"중심 후보 점수 미달 ({score_total:.1f}점)")
-    if overnight_score < TWO_WAY_MAIN_FALLBACK_MIN_OVERNIGHT_SCORE:
-        blockers.append(f"기술엔진 점수 부족 ({overnight_score:.0f}점)")
-
-    if blockers:
-        return False, list(dict.fromkeys(blockers))
-
-    return True, [
-        "완전 안전 통과는 아니지만 오늘 후보 중 우선 확인할 자리",
-        f"점수 {score_total:.1f}점",
-        f"당일등락 {stock_gain:+.1f}%",
-        f"기술엔진 {overnight_score:.0f}점",
-    ]
 
 
 def _is_kiwoom_configured() -> bool:
@@ -756,15 +836,13 @@ def screen_stocks(
     """
     기본은 2-way 스크리닝이다.
 
-    메인 기준(2026-05-22 optimizer):
-      1. 최적화 점수 39점 이상
-      2. 당일등락 +12% 이하
+    메인 기준(2026-06-18 실제 체결 기준 보정):
+      1. 종가베팅 기대값 점수 66점 이상
+      2. 당일등락 +14% 이하
       3. MA5 위
-      4. 오버나이트 기술엔진이 위험/보류/데이터 부족이 아님
-      5. 보완 메인: 점수 52점 이상, 당일 +15% 이하, 유동성/거래량/수급 치명 조건 없음,
-         기술엔진 45점 이상이면 위험/보류 라벨 하나만으로 메인에서 제외하지 않음
-      6. 메인 0개 방지: 메인이 비면 위험 후보 중 치명 조건이 없는 최고점 종목을
-         '오늘 중심 후보'로 1개 승격. 단, 상한가/악재/거래대금 부족/기술 데이터 부족은 승격 금지.
+      4. 오버나이트 기술엔진이 종가 진입 적합/조건부 진입/양호
+      5. 기술엔진 점수 60점 이상
+      6. 조건 미달이면 메인 0개도 허용. 위험 후보도 기대값 52점 미만이면 추천하지 않음.
 
     나머지는 모두 위험으로 합친다. legacy 모드는 optimizer 재현용으로만 쓴다.
 
@@ -898,10 +976,20 @@ def screen_stocks(
                     news_risks.append(issue)
                     break
 
-        # 공통 전략 점수표 적용 (정오 평가 기반 적응 가중치 반영)
+        # 공통 전략 점수표 적용 (참고값) + 실제 종가베팅 선발 점수 계산
         score = score_stock(e, issues_to_news_texts(issues), adaptive=adaptive)
-        e["score_breakdown"] = score
-        e["screen_score"] = score["total"]
+        legacy_total = float(score.get("total") or 0.0)
+        edge = _overnight_edge_score(e)
+        score_with_edge = dict(score)
+        score_with_edge["legacy_total"] = legacy_total
+        score_with_edge["overnight_edge"] = edge
+        score_with_edge["total"] = edge["total"]
+        e["score_breakdown"] = score_with_edge
+        e["legacy_screen_score"] = legacy_total
+        e["overnight_edge_score"] = edge["total"]
+        e["overnight_edge_breakdown"] = edge.get("components") or {}
+        e["overnight_edge_notes"] = edge.get("notes") or []
+        e["screen_score"] = edge["total"]
 
         # ════════════════════════════════════
         # 위험등급 분류
@@ -955,9 +1043,9 @@ def screen_stocks(
             e["legacy_bucket"] = "main"
             main_pool.append(e)
 
-    main_pool.sort(     key=lambda x: x["screen_score"], reverse=True)
-    high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
-    ultra_high_risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+    main_pool.sort(     key=lambda x: x["overnight_edge_score"], reverse=True)
+    high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
+    ultra_high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
 
     if str(bucket_mode or "two_way").lower() == "two_way":
         all_pool = main_pool + high_risk_pool + ultra_high_risk_pool
@@ -969,6 +1057,14 @@ def screen_stocks(
             score_total = float(s.get("screen_score") or 0.0)
             stock_gain = float(s.get("stock_diff") or 0.0)
             overnight_verdict = str(s.get("overnight_verdict") or "")
+            if score_total < TWO_WAY_MIN_RECOMMEND_SCORE:
+                filtered_out.append(
+                    {
+                        "name": s.get("name", ""),
+                        "reason": f"종가베팅 기대값 부족 ({score_total:.1f}점)",
+                    }
+                )
+                continue
             main_ok, main_reason, main_notes = _two_way_main_decision(
                 s,
                 min_trading_value=min_trading_value,
@@ -991,12 +1087,12 @@ def screen_stocks(
                 s["risk_warnings"] = list(dict.fromkeys(str(x) for x in risk_notes if str(x).strip()))
                 risk_pool.append(s)
 
-        two_way_main_pool.sort(key=lambda x: x["screen_score"], reverse=True)
-        risk_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+        two_way_main_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
+        risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
 
         main_selected = select_with_theme_diversify(
             two_way_main_pool,
-            min(TWO_WAY_MIN_MAIN, TWO_WAY_MAX_RECOMMENDATIONS),
+            min(1, TWO_WAY_MAX_RECOMMENDATIONS) if two_way_main_pool else 0,
         )
         remaining = max(0, TWO_WAY_MAX_RECOMMENDATIONS - len(main_selected))
         risk_selected = select_with_theme_diversify(risk_pool, remaining)
@@ -1007,7 +1103,7 @@ def screen_stocks(
                 s for s in (two_way_main_pool + risk_pool)
                 if (s.get("stock_code"), s.get("name")) not in used
             ]
-            fill_pool.sort(key=lambda x: x["screen_score"], reverse=True)
+            fill_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
             fill = select_with_theme_diversify(
                 fill_pool,
                 TWO_WAY_MAX_RECOMMENDATIONS - len(main_selected) - len(risk_selected),
@@ -1017,57 +1113,6 @@ def screen_stocks(
                     main_selected.append(item)
                 else:
                     risk_selected.append(item)
-
-        if not main_selected and risk_pool:
-            fallback_candidates = sorted(
-                risk_pool,
-                key=lambda x: float(x.get("screen_score") or 0.0),
-                reverse=True,
-            )
-            fallback_main = None
-            fallback_notes: list[str] = []
-            for candidate in fallback_candidates:
-                can_promote, notes = _two_way_fallback_main_decision(
-                    candidate,
-                    min_trading_value=min_trading_value,
-                )
-                if can_promote:
-                    fallback_main = dict(candidate)
-                    fallback_notes = notes
-                    break
-
-            if fallback_main:
-                fallback_key = _stock_identity(fallback_main)
-                fallback_main["bucket"] = "main"
-                fallback_main["two_way_bucket"] = "main"
-                fallback_main["main_selection_reason"] = "fallback_best"
-                fallback_main["main_selection_notes"] = fallback_notes
-                fallback_main["risk_warnings"] = list(
-                    dict.fromkeys(
-                        str(x)
-                        for x in (fallback_main.get("risk_warnings") or [])
-                        if str(x).strip()
-                    )
-                )
-
-                risk_selected = [
-                    s for s in risk_selected
-                    if _stock_identity(s) != fallback_key
-                ]
-                if len(risk_selected) >= TWO_WAY_MAX_RECOMMENDATIONS:
-                    risk_selected = risk_selected[:TWO_WAY_MAX_RECOMMENDATIONS - 1]
-                main_selected = [fallback_main]
-                two_way_main_pool.append(fallback_main)
-                risk_pool = [
-                    s for s in risk_pool
-                    if _stock_identity(s) != fallback_key
-                ]
-                logger.info(
-                    "two-way fallback main promoted: %s score=%.1f notes=%s",
-                    fallback_main.get("name"),
-                    float(fallback_main.get("screen_score") or 0.0),
-                    "; ".join(fallback_notes),
-                )
 
         logger.info(
             "-- two-way selected main=%d risk=%d pool_main=%d pool_risk=%d --",
@@ -1090,15 +1135,14 @@ def screen_stocks(
             thresholds={
                 "max_recommendations": TWO_WAY_MAX_RECOMMENDATIONS,
                 "min_main": TWO_WAY_MIN_MAIN,
+                "min_recommend_score": TWO_WAY_MIN_RECOMMEND_SCORE,
                 "main_score_threshold": TWO_WAY_MAIN_SCORE_THRESHOLD,
                 "main_max_daily_gain": TWO_WAY_MAIN_MAX_DAILY_GAIN,
                 "main_strong_score_threshold": TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD,
                 "main_strong_max_daily_gain": TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN,
                 "main_min_overnight_score": TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE,
                 "main_min_volume_ratio": TWO_WAY_MAIN_MIN_VOLUME_RATIO,
-                "main_fallback_score_threshold": TWO_WAY_MAIN_FALLBACK_SCORE_THRESHOLD,
-                "main_fallback_max_daily_gain": TWO_WAY_MAIN_FALLBACK_MAX_DAILY_GAIN,
-                "main_fallback_min_overnight_score": TWO_WAY_MAIN_FALLBACK_MIN_OVERNIGHT_SCORE,
+                "main_fallback": "disabled",
                 "min_trading_value": min_trading_value,
                 "min_volume_ratio": MIN_VOLUME_RATIO,
                 "max_rsi_main": MAX_RSI_MAIN,

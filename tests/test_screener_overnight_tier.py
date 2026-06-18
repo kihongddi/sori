@@ -1,4 +1,4 @@
-"""스크리너: 오버나이트 '위험' 단독 → risk."""
+"""스크리너: 실제 종가베팅 점수 중심 추천."""
 
 from stock.screener import _attach_entry_guidance, screen_stocks
 
@@ -27,8 +27,8 @@ def _minimal_candidate(**extra):
     return base
 
 
-def test_overnight_verdict_weak_score_stays_risk(monkeypatch):
-    """오버나이트 위험이면서 점수가 약하면 2-way 기준에서 risk로 둔다."""
+def test_overnight_verdict_weak_score_is_not_forced_into_recommendation(monkeypatch):
+    """오버나이트 위험이면서 종가베팅 점수가 약하면 3종목을 채우려고 추천하지 않는다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -44,20 +44,16 @@ def test_overnight_verdict_weak_score_stays_risk(monkeypatch):
 
     buckets = screen_stocks([_minimal_candidate()], main_top_n=5, high_risk_top_n=3)
     assert len(buckets["ultra_high_risk"]) == 0
-    assert len(buckets["risk"]) == 1
-    assert buckets["risk"][0]["bucket"] == "risk"
-    assert buckets["risk"][0]["legacy_bucket"] == "high_risk"
-    assert buckets["risk"][0]["overnight_verdict"] == "위험"
-    assert buckets["risk"][0]["screen_score"] == 45.0
-    assert "entry_guidance" in buckets["risk"][0]
-    assert "discipline_notes" in buckets["risk"][0]
+    assert buckets["main"] == []
+    assert buckets["risk"] == []
     assert buckets["filter_audit"]["scanned_count"] == 1
     assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
-    assert buckets["filter_audit"]["pool_counts"]["two_way_risk"] == 1
+    assert buckets["filter_audit"]["pool_counts"]["two_way_risk"] == 0
+    assert buckets["filter_audit"]["reason_counts"]["combined"]["종가베팅 기대값 부족"] == 1
 
 
-def test_overnight_verdict_strong_score_can_be_main(monkeypatch):
-    """새 점수표가 강하면 기술엔진 위험 라벨 하나만으로 메인에서 제외하지 않는다."""
+def test_overnight_verdict_danger_cannot_be_main_by_legacy_score(monkeypatch):
+    """기존 테마 점수가 강해도 기술엔진 위험이면 메인으로 올리지 않는다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -74,14 +70,16 @@ def test_overnight_verdict_strong_score_can_be_main(monkeypatch):
     candidate = _minimal_candidate(stock_diff=13.0, overnight_verdict="위험", overnight_score=52.0)
     buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
 
-    assert len(buckets["main"]) == 1
-    assert buckets["main"][0]["bucket"] == "main"
-    assert buckets["main"][0]["main_selection_reason"] == "strong_score"
-    assert buckets["filter_audit"]["main_reason_counts"]["strong_score"] == 1
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) <= 1
+    if buckets["risk"]:
+        assert buckets["risk"][0]["bucket"] == "risk"
+        assert buckets["risk"][0]["legacy_screen_score"] == 56.0
+        assert buckets["risk"][0]["overnight_edge_score"] < 66.0
 
 
-def test_no_main_promotes_best_nonfatal_risk_as_center_candidate(monkeypatch):
-    """메인이 0개면 치명 조건이 없는 최고점 위험 후보를 오늘 중심 후보로 올린다."""
+def test_no_main_does_not_promote_best_risk_as_center_candidate(monkeypatch):
+    """메인이 0개여도 위험 후보를 메인으로 강제 승격하지 않는다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -98,12 +96,9 @@ def test_no_main_promotes_best_nonfatal_risk_as_center_candidate(monkeypatch):
     candidate = _minimal_candidate(stock_diff=18.0, overnight_verdict="위험", overnight_score=48.0)
     buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
 
-    assert len(buckets["main"]) == 1
-    assert buckets["risk"] == []
-    assert buckets["main"][0]["bucket"] == "main"
-    assert buckets["main"][0]["main_selection_reason"] == "fallback_best"
-    assert buckets["main"][0]["risk_warnings"]
-    assert buckets["filter_audit"]["main_reason_counts"]["fallback_best"] == 1
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) <= 1
+    assert buckets["filter_audit"]["main_reason_counts"].get("fallback_best", 0) == 0
 
 
 def test_no_main_does_not_promote_fatal_technical_data_gap(monkeypatch):
@@ -135,7 +130,7 @@ def test_no_main_does_not_promote_fatal_technical_data_gap(monkeypatch):
 
 
 def test_two_way_main_uses_optimized_policy(monkeypatch):
-    """점수 39 이상, +12% 이하, MA5 위, 기술엔진 정상인 종목은 main."""
+    """종가베팅 점수, +14% 이하, MA5 위, 기술엔진 정상인 종목은 main."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -156,6 +151,40 @@ def test_two_way_main_uses_optimized_policy(monkeypatch):
     assert buckets["main"][0]["bucket"] == "main"
     assert buckets["risk"] == []
     assert buckets["filter_audit"]["selected_counts"]["main"] == 1
+
+
+def test_does_not_force_fill_three_slots(monkeypatch):
+    """조건 미달 후보가 섞여도 하루 3종목을 억지로 채우지 않는다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr(
+        "stock.screener.score_stock",
+        lambda s, texts, adaptive=None: {"total": 90.0},
+    )
+
+    good = _minimal_candidate(
+        stock_code="000001",
+        name="좋은종가",
+        overnight_verdict="종가 진입 적합",
+        overnight_score=78.0,
+        stock_diff=7.0,
+        execution_strength=130,
+    )
+    bad_1 = _minimal_candidate(stock_code="000002", name="위험테마", overnight_verdict="위험", overnight_score=35.0)
+    bad_2 = _minimal_candidate(stock_code="000003", name="과열테마", overnight_verdict="보류", overnight_score=42.0, stock_diff=28.0)
+
+    buckets = screen_stocks([good, bad_1, bad_2], main_top_n=5, high_risk_top_n=3)
+
+    selected = buckets["main"] + buckets["risk"]
+    assert len(selected) == 1
+    assert selected[0]["name"] == "좋은종가"
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 1
 
 
 def test_screen_stocks_prefers_ka10063_intraday_investor_cache(monkeypatch):

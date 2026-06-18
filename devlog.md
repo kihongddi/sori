@@ -2,6 +2,48 @@
 
 ---
 
+## 2026-06-18
+
+### 종가베팅 추천 알고리즘 실제 체결 기준 1차 보정
+
+**변경 파일**
+- `stock/screener.py` — 기존 테마 중심 `screen_score`를 최종 추천 정렬 기준으로 쓰지 않고, 실제 종가베팅용 `overnight_edge_score`를 새로 계산해 선별/정렬에 사용. 메인 강제 승격과 3종목 억지 채우기를 제거하고, 기대값 52점 미만 후보는 추천에서 제외.
+- `stock/analyzer.py` — 15시 AI 리포트에 `종가베팅 선발 점수`와 기존 참고 점수표를 분리 표시.
+- `stock/filter_audit.py` — 필터 감사에 `종가베팅 기대값 부족` 사유 추가.
+- `tests/test_screener_overnight_tier.py` — 위험 라벨 강제 승격 제거, 3종목 강제 채우기 제거, 새 종가베팅 점수 기준 추천 테스트 갱신.
+- `docs/overnight_algorithm_audit_2026-06-18.md` — 최근 실제 체결 기준 감사 보고서 작성. NXT는 사용자의 실제 운용 기준인 `19:55 이후 매수`를 별도 점검 포인트로 기록.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 최근 수익률 부진 원인을 점검한 결과, 정오 피드백/체결 복기는 종가베팅에 맞춰졌지만 추천 알고리즘은 여전히 상승 테마 추격형 점수에 크게 의존했다.
+- 기존 점수표는 `theme 50 / flow 25 / quant 5` 구조라 오버나이트 기술 적합도와 실제 종가 위치보다 당일 테마 강도가 추천을 더 많이 밀어 올렸다.
+- 실제 체결 7건 기준 전체 평균은 +1.03%였고, 새 점수 통과군 6건은 +1.92%, 탈락군 1건은 -4.27%였다. 표본은 작지만 손실 후보 필터 방향이 맞아 1차 보정으로 반영했다.
+
+**리스크/롤백 포인트**
+- 하루 추천 종목이 3개보다 적게 올 수 있다. 조건이 부족하면 쉬는 쪽을 우선한다.
+- 표본 7건 기준 1차 보정이므로, 실제 체결 표본이 20건 이상 쌓이면 임계값을 다시 조정해야 한다.
+- 과거 전체 후보군을 새 점수로 재선별하는 완전 워크포워드는 아직 수행하지 않았다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\screener.py stock\analyzer.py stock\filter_audit.py tests\test_screener_overnight_tier.py
+# OK
+py -m pytest tests/test_screener_overnight_tier.py tests/test_filter_audit.py tests/test_strategy_score.py -q
+# 10 passed
+py -m pytest -q
+# 139 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 종가베팅 기대값 점수 기반 추천 선별로 전환했고, 위험 후보 메인 강제 승격/3종목 강제 채우기를 제거했다. 최근 실제 체결 기준 감사 보고서를 추가했다.
+- **Not done**: 과거 전체 후보군 워크포워드 재실행, NXT `19:55~20:00` proxy 기반 백테스트 엔진 반영은 아직 하지 않았다.
+- **Next top 3**: 새 점수 적용 후 15시 추천 품질 관찰 / 실제 체결 20건 이상 누적 후 임계값 재조정 / NXT 매수 proxy를 워크포워드 백테스트에 공식 반영.
+
+---
+
 ## 2026-06-16
 
 ### 텔레그램 명령어에서 수동 보정/테스트 실행 제거

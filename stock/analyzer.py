@@ -242,6 +242,9 @@ def build_swing_prompt(
         str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()
     )
     sb = stock.get("score_breakdown", {}) or {}
+    edge_score = stock.get("overnight_edge_score", stock.get("screen_score", 0))
+    legacy_score = stock.get("legacy_screen_score", sb.get("legacy_total", sb.get("total", 0)))
+    edge_breakdown = stock.get("overnight_edge_breakdown") or sb.get("overnight_edge", {}).get("components", {})
 
     rsi_context = (
         f"※ 상한가 종목 특성: RSI 과매수({rsi})는 매도 신호가 아님. 상한가는 구조적으로 RSI가 높게 나타남. "
@@ -292,7 +295,9 @@ def build_swing_prompt(
 ## 복합 신호
 - 종합 판단: {comp.get('action','N/A')} | 신뢰도 {comp.get('confidence','N/A')} | 스코어 {comp.get('score','N/A')}점
 - 스코어 구성: {comp.get('breakdown','N/A')}
-- 전략 점수표: 총점 {stock.get('screen_score', 0)}점
+- 종가베팅 선발 점수: {edge_score}점
+  (기술 {edge_breakdown.get('technical','N/A')} / 수급 {edge_breakdown.get('flow','N/A')} / 모멘텀 {edge_breakdown.get('momentum','N/A')} / 종가위치 {edge_breakdown.get('position','N/A')} / 테마 {edge_breakdown.get('theme','N/A')} / 감점 {edge_breakdown.get('penalty','N/A')})
+- 기존 참고 점수표: 총점 {legacy_score}점
   (뉴스 {sb.get('news','N/A')} / 수급 {sb.get('flow','N/A')} / 퀀트 {sb.get('quant','N/A')} / 테마 {sb.get('theme','N/A')} / 리스크 {sb.get('risk','N/A')})
 
 ## 종가 진입 → 다음날 아침 매도 전용 4축 기술분석
