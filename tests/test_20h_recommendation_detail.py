@@ -2,7 +2,11 @@ from news.scheduler import (
     _buy_snapshot_from_orders,
     _format_20h_recommendation_detail,
     _format_20h_recommendation_summary,
+    _format_saved_swing_recommendations_summary,
+    _seed_allocation_for_recommendations,
+    _summarize_orderbook_for_liquidity,
 )
+import time
 
 
 def _sample_item():
@@ -17,6 +21,15 @@ def _sample_item():
         "overnight_edge_score": 55.9,
         "rsi": 46.5,
         "volume_ratio20": 0.91,
+        "trading_value": 2316000000,
+        "execution_strength": 11.9,
+        "score_breakdown": {
+            "news": 0.0,
+            "news_count": 3,
+            "weights": {"news": 0.0},
+            "factors": {"negative_news_hits": 0},
+        },
+        "news_issues": ["해외", "성추청", "채비"],
         "risk_warnings": ["거래대금 부족 (23억)", "거래량 미달 (20일평균 0.91배)"],
         "overnight_technical": {
             "axes": {
@@ -54,6 +67,7 @@ def _sample_context():
             "high20": 17990,
             "close_position_pct": 86.0,
         },
+        "orderbook": {},
         "minute_windows": [
             {"start": "15:00", "end": "15:10", "high": 14870, "high_time": "15:06", "low": 14650, "close": 14770, "volume": 10765},
         ],
@@ -73,6 +87,10 @@ def test_20h_detail_formats_actual_buy_and_next_day_levels():
 
     assert "[20:00 추천 상세 점검 1/1]" in text
     assert "삼영전자" in text
+    assert "권장 시드: 100%" in text
+    assert "뉴스 반영: 점수 가산 0점" in text
+    assert "매도 난이도 D" in text
+    assert "큰 시드 금지" in text
     assert "14,905.89원" in text
     assert "1,182주" in text
     assert "+206원 / +1.40%" in text
@@ -89,6 +107,9 @@ def test_20h_summary_counts_confirmed_seed_and_slippage():
     )
 
     assert "추천 1종목: 메인 0 / 위험 1" in text
+    assert "시드 100%" in text
+    assert "난이도 D" in text
+    assert "뉴스 반영: 점수 가산 0점" in text
     assert "토스 매수 확인: 1/1" in text
     assert "투입 시드 확인분: 17,618,760원" in text
     assert "평균 추천가 대비 매수 차이: +1.40%" in text
@@ -135,3 +156,79 @@ def test_buy_snapshot_uses_only_post_recommendation_filled_buys():
     assert snap["qty"] == 2
     assert snap["avg_price"] == 14900
     assert snap["amount"] == 29800
+
+
+def test_seed_allocation_uses_all_seed_for_single_pick():
+    rows = _seed_allocation_for_recommendations([_sample_item()])
+
+    assert len(rows) == 1
+    assert rows[0]["pct"] == 100.0
+
+
+def test_seed_allocation_sums_to_100_and_penalizes_thin_liquidity():
+    liquid = {
+        **_sample_item(),
+        "stock_code": "000001",
+        "screen_score": 60,
+        "trading_value": 120_000_000_000,
+        "volume_ratio20": 4.0,
+        "execution_strength": 120,
+        "bucket": "main",
+    }
+    thin = {
+        **_sample_item(),
+        "stock_code": "000002",
+        "screen_score": 60,
+        "trading_value": 2_000_000_000,
+        "volume_ratio20": 0.4,
+        "execution_strength": 20,
+        "bucket": "risk",
+    }
+    rows = _seed_allocation_for_recommendations([liquid, thin])
+
+    assert round(sum(x["pct"] for x in rows), 1) == 100.0
+    assert rows[0]["pct"] > rows[1]["pct"]
+    assert rows[1]["profile"]["grade"] in {"C", "D"}
+
+
+def test_saved_15h_summary_shows_seed_and_news_zero_without_good_news_promo():
+    text = _format_saved_swing_recommendations_summary(
+        [_sample_item()],
+        rec_date_iso="2026-06-18",
+    )
+
+    assert "시드 배분: 추천 종목끼리 합계 100%" in text
+    assert "삼영전자(005680): 100%" in text
+    assert "뉴스 반영: 점수 가산 0점" in text
+    assert "뉴스 호재" not in text
+
+
+def test_orderbook_summary_extracts_spread_and_depth():
+    out = _summarize_orderbook_for_liquidity(
+        {
+            "asks": [{"askPrice": "1010", "askQuantity": "100"}],
+            "bids": [{"bidPrice": "1000", "bidQuantity": "60000"}],
+        }
+    )
+
+    assert round(out["spread_pct"], 2) == 1.0
+    assert out["bid_value"] == 60_000_000
+
+
+def test_recommendation_formatting_stays_fast_for_three_mocked_items():
+    items = [
+        {**_sample_item(), "stock_code": f"00000{i}", "name": f"테스트{i}"}
+        for i in range(3)
+    ]
+    started = time.perf_counter()
+    _seed_allocation_for_recommendations(items)
+    for idx, item in enumerate(items, 1):
+        _format_20h_recommendation_detail(
+            item,
+            {**_sample_context(), "code": f"00000{idx}", "buy": {}},
+            rec_date_iso="2026-06-18",
+            index=idx,
+            total=3,
+        )
+
+    assert time.perf_counter() - started < 2.0

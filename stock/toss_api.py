@@ -313,8 +313,14 @@ def get_current_price(symbol: str) -> dict:
     }
 
 
-def get_orderbook(symbol: str) -> dict:
-    return _request("GET", "/api/v1/orderbook", params={"symbol": _norm_stk_cd(symbol) or symbol}) or {}
+def get_orderbook(symbol: str, *, timeout: float = 10.0, max_attempts: int = 3) -> dict:
+    return _request(
+        "GET",
+        "/api/v1/orderbook",
+        params={"symbol": _norm_stk_cd(symbol) or symbol},
+        timeout=timeout,
+        max_attempts=max_attempts,
+    ) or {}
 
 
 def get_trades(symbol: str) -> list[dict]:

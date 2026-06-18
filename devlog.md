@@ -2,6 +2,47 @@
 
 ---
 
+## 2026-06-19
+
+### 뉴스 0점 기준 DM 정리와 시드 100% 배분/저유동성 매도 난이도 추가
+
+**변경 파일**
+- `news/scheduler.py` - 추천 종목 시드 배분을 합계 100%로 계산하는 helper, 저유동성 매도 난이도 A~D, 뉴스 0점/악재 확인 문구, 15시 추천 완료 요약과 20시 상세 DM 반영, 20시 상세 재전송 helper 추가.
+- `stock/toss_api.py` - 20시 상세 점검에서 호가를 천천히 조회할 수 있도록 `get_orderbook()`에 `timeout`/`max_attempts` 선택 인자 추가.
+- `tests/test_20h_recommendation_detail.py` - 삼영전자 fixture 기반 시드 100%, 뉴스 0점 표시, 저유동성 난이도, 호가 요약, 포맷 속도 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 현재 점수식에서 뉴스 가산점은 0점이므로 15시/20시 DM에서 뉴스 호재를 핵심 근거처럼 보이면 실제 엔진과 맞지 않는다.
+- 저유동성 종목은 장초반 지정가 전량 매도가 어려워, 추천 단계에서 시드 비중과 매도 난이도를 같이 보여줘야 한다.
+- 사용자는 추천된 종목끼리 그날 매매 시드 100%를 전부 배분하길 원했다. 그래서 현금/관찰 비중을 만들지 않고 추천 종목 내부에서만 재분배한다.
+- 20시 DM은 천천히 API를 호출해도 된다는 사용자 요청을 반영해 호가 조회를 여유 있게 수행한다.
+
+**리스크/롤백 포인트**
+- 시드 배분은 자동매매가 아니라 DM 안내값이다. 실제 주문 연결은 하지 않았다.
+- 15시에는 새 API 호출을 추가하지 않고 기존 스크리너 값으로만 요약해 지연을 늘리지 않도록 했다.
+- 20시 상세 점검은 토스 호가 조회가 추가되어 조회 메모가 늘 수 있다. 문제가 생기면 `_build_20h_recommendation_context()`의 호가 조회 블록만 제거하면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_20h_recommendation_detail.py tests/test_strategy_score.py tests/test_sender.py -q
+# 15 passed
+py -m pytest -q
+# 156 passed
+py main.py --test
+# 테스트 완료
+py -c "import asyncio; from news.scheduler import resend_20h_recommendation_detail; print(asyncio.run(resend_20h_recommendation_detail('2026-06-18', only_code='005680')))"
+# True
+```
+
+**Handoff**
+- **Done**: 뉴스 0점 기준 문구, 시드 100% 배분, 저유동성 매도 난이도, 20시 상세 재전송 helper, 삼영전자 새 DM 재전송을 완료했다.
+- **Not done**: 자동매매/주문 실행은 연결하지 않았다. 15시 종목별 AI 본문 자체를 늦게 보내는 구조 변경도 하지 않았다.
+- **Next top 3**: 다음 15시 추천 완료 요약의 시드표 확인 / 다음 20시 상세 DM의 호가 조회 메모 확인 / 실제 장초반 매도 체결 품질과 난이도 등급 비교.
+
+---
+
 ## 2026-06-18
 
 ### 15시 AI 규칙 문구 누출 차단과 20시 상세 DM 재전송
