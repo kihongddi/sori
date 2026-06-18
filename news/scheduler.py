@@ -219,6 +219,48 @@ def _news_policy_text(item: dict) -> str:
     return f"점수 가산 {news_score:.0f}점 / 뉴스 없음 또는 미확인"
 
 
+def _fmt_signed_qty(value: object) -> str:
+    v = _optional_float(value)
+    if v is None:
+        return "미확인"
+    return f"{v:+,.0f}"
+
+
+def _sign(value: object) -> int:
+    v = _optional_float(value)
+    if v is None:
+        return 0
+    if v > 0:
+        return 1
+    if v < 0:
+        return -1
+    return 0
+
+
+def _investor_flip_lines(item: dict, ctx: dict | None = None) -> list[str]:
+    """15시 저장 수급과 20시 재조회 수급의 +/- 전환만 짧게 표시한다."""
+    ctx = ctx or {}
+    after = ctx.get("investor_after") or ctx.get("investor") or {}
+    if not isinstance(after, dict) or not after:
+        return []
+    labels = (
+        ("foreign", "외국인", "inv_foreign"),
+        ("inst", "기관", "inv_inst"),
+        ("indiv", "개인", "inv_indiv"),
+    )
+    out: list[str] = []
+    for key, label, saved_key in labels:
+        before = item.get(saved_key)
+        now = after.get(key)
+        s0 = _sign(before)
+        s1 = _sign(now)
+        if s0 > 0 and s1 < 0:
+            out.append(f"{label} +→- ({_fmt_signed_qty(before)}→{_fmt_signed_qty(now)})")
+        elif s0 < 0 and s1 > 0:
+            out.append(f"{label} -→+ ({_fmt_signed_qty(before)}→{_fmt_signed_qty(now)})")
+    return out
+
+
 def _exit_liquidity_profile(item: dict, ctx: dict | None = None) -> dict:
     ctx = ctx or {}
     daily = ctx.get("daily") or {}
@@ -335,6 +377,15 @@ def _seed_line_for_item(item: dict, allocation_map: dict[str, dict]) -> str:
     return f"- 권장 시드: {pct} | 매도 난이도 {profile['grade']}({profile['label']})"
 
 
+def _compact_sell_tip(profile: dict) -> str:
+    grade = str(profile.get("grade") or "")
+    if grade in {"C", "D"}:
+        return "10~20%씩 분할, 미체결 시 1~2분 안에 가격 조정"
+    if grade == "B":
+        return "20% 안팎 분할, 첫 체결 흐름 확인"
+    return "일반 분할매도 가능"
+
+
 def _format_saved_swing_recommendations_summary(
     items: list[dict],
     *,
@@ -345,9 +396,7 @@ def _format_saved_swing_recommendations_summary(
     저장된 15시 추천을 안전하게 재전송할 때 쓰는 요약문.
     셸/PowerShell에 한글 문장을 직접 넣지 않아도 되도록 코드 안에서 UTF-8 문자열을 만든다.
     """
-    lines = [
-        f"📌 <b>[15:00 오버나이트 추천 재전송]</b> {html.escape(rec_date_iso, quote=False)}",
-    ]
+    lines = [f"📌 <b>[15:00 추천]</b> {html.escape(rec_date_iso, quote=False)}"]
     if notice:
         lines.append(html.escape(str(notice), quote=False))
     lines.append("")
@@ -357,24 +406,6 @@ def _format_saved_swing_recommendations_summary(
         return "\n".join(lines)
 
     allocation_map = _seed_allocation_map(items)
-    lines.extend(
-        [
-            "시드 배분: 추천 종목끼리 합계 100%로 전부 배분합니다.",
-            "뉴스 반영: 현재 점수식은 뉴스 가산 0점이며, 악재 여부만 리스크로 확인합니다.",
-            "",
-            "<b>시드 배분 요약</b>",
-        ]
-    )
-    for item in items:
-        name = html.escape(str(item.get("name") or "?"), quote=False)
-        code = html.escape(_display_stock_code(item.get("stock_code")), quote=False)
-        row = allocation_map.get(_display_stock_code(item.get("stock_code"))) or {}
-        profile = row.get("profile") or _exit_liquidity_profile(item)
-        lines.append(
-            f"- {name}({code}): {_fmt_seed_pct(row.get('pct'))} / "
-            f"매도 난이도 {profile['grade']}({profile['label']})"
-        )
-    lines.append("")
 
     for i, item in enumerate(items, 1):
         name = html.escape(str(item.get("name") or "?"), quote=False)
@@ -383,42 +414,30 @@ def _format_saved_swing_recommendations_summary(
         theme = html.escape(str(item.get("theme") or ""), quote=False)
         price = int(_to_float(item.get("current_price") or item.get("entry_price_locked")))
         score = _to_float(item.get("screen_score"))
-        rsi = _to_float(item.get("rsi"))
         volume_ratio = _to_float(item.get("volume_ratio20"))
-        catchup_gap = _to_float(item.get("catchup_gap"))
-        stock_diff = _to_float(item.get("stock_diff"))
         inv_foreign = int(_to_float(item.get("inv_foreign")))
         inv_inst = int(_to_float(item.get("inv_inst")))
-        verdict = html.escape(str(item.get("overnight_verdict") or ""), quote=False)
-        guidance = str(item.get("entry_guidance") or "").replace("한 줄 판단: ", "").strip()
-        guidance = html.escape(guidance or "없음", quote=False)
+        inv_indiv = int(_to_float(item.get("inv_indiv")))
         warnings = item.get("risk_warnings") or []
-        warnings_text = " / ".join(html.escape(str(x), quote=False) for x in warnings[:3]) if warnings else "없음"
+        warnings_text = " / ".join(html.escape(str(x), quote=False) for x in warnings[:2]) if warnings else "특이 없음"
         profile = (allocation_map.get(_display_stock_code(item.get("stock_code"))) or {}).get("profile") or _exit_liquidity_profile(item)
         tv = _fmt_money(profile.get("trading_value"), fallback="미확인")
+        row = allocation_map.get(_display_stock_code(item.get("stock_code"))) or {}
 
         lines.extend(
             [
-                f"{i}. <b>[{bucket}] {name} ({code})</b>",
-                f"- 테마: {theme}",
-                _seed_line_for_item(item, allocation_map),
-                f"- 뉴스 반영: {html.escape(_news_policy_text(item), quote=False)}",
-                f"- 진입 기준가: {price:,}원 | 당일등락 {stock_diff:+.2f}%",
-                (
-                    f"- 유동성: 거래대금 {tv} | 거래량 {volume_ratio:.2f}x | "
-                    f"체결강도 {profile.get('execution_strength', 0):.1f}"
-                ),
-                f"- 매도 팁: {html.escape(profile['tip'], quote=False)}",
-                f"- 점수: {score:.1f} | RSI {rsi:.2f} | catch-up {catchup_gap:+.2f}",
-                f"- 수급: 외국인 {inv_foreign:+,} / 기관 {inv_inst:+,}",
-                f"- 기술판정: {verdict}",
-                f"- 한 줄 판단: {guidance}",
+                f"{i}. <b>[{bucket}] {name}({code})</b>" + (f" / {theme}" if theme else ""),
+                f"- 시드 {_fmt_seed_pct(row.get('pct'))} / 매도 {profile['grade']}({profile['label']})",
+                f"- 기준가 {price:,}원 / 점수 {score:.1f}",
+                f"- 유동성 {tv}, 거래량 {volume_ratio:.2f}배, 체결강도 {profile.get('execution_strength', 0):.1f}",
+                f"- 수급: 외국인 {inv_foreign:+,} / 기관 {inv_inst:+,} / 개인 {inv_indiv:+,}",
+                f"- 매도: {html.escape(_compact_sell_tip(profile), quote=False)}",
                 f"- 주의: {warnings_text}",
                 "",
             ]
         )
 
-    lines.append("매매 기준: 종가 근처 진입 → 다음 거래일 장초반 수익 구간에서 짧게 정리.")
+    lines.append("기준: 다음 거래일 장초반 짧게 정리.")
     return "\n".join(lines)
 
 
@@ -1406,7 +1425,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         f"- {name}({html.escape(code, quote=False)}): {_fmt_seed_pct(row.get('pct'))} "
                         f"/ 매도 난이도 {profile['grade']}({profile['label']})"
                     )
-                seed_lines.append("뉴스 반영: 점수 가산 0점, 악재 여부만 리스크로 확인합니다.")
             seed_block = "\n".join(seed_lines)
             await _run_sync(send_message,
                 f"✅ <b>추천 완료 (메인 {approved_main} + 위험 {approved_risk})</b>"
@@ -1920,7 +1938,9 @@ def _build_20h_recommendation_context(item: dict, rec_date_iso: str) -> dict:
     try:
         from stock.data import get_investor_trading_raw
 
-        ctx["investor"] = get_investor_trading_raw(code, days=1)
+        ctx["investor_intraday"] = get_investor_trading_raw(code, days=1)
+        ctx["investor_after"] = get_investor_trading_raw(code, days=3)
+        ctx["investor"] = ctx.get("investor_after") or ctx.get("investor_intraday")
     except Exception as e:
         logger.debug("20h investor lookup failed (%s): %s", code, e)
     return ctx
@@ -1942,6 +1962,12 @@ def _buy_quality_text(recommend_price: float | None, buy: dict, bucket: str) -> 
     if str(bucket or "").lower() == "risk":
         return "위험 버킷에서 추천가보다 1% 이상 높게 잡혀 기대값이 꽤 깎였습니다."
     return "추천가보다 1% 이상 높게 잡혀 내일 초반 본전 관리가 중요합니다."
+
+
+def _format_key_levels(levels: dict, recommend_price: float | None) -> str:
+    plus3 = levels.get("target_3pct") or (recommend_price * 1.03 if recommend_price else None)
+    stop = levels.get("stop_5pct") or (recommend_price * 0.95 if recommend_price else None)
+    return f"+3% {_fmt_money(plus3)} / -5% {_fmt_money(stop)}"
 
 
 def _format_20h_recommendation_detail(item: dict, ctx: dict, *, rec_date_iso: str, index: int, total: int) -> str:
@@ -1984,91 +2010,47 @@ def _format_20h_recommendation_detail(item: dict, ctx: dict, *, rec_date_iso: st
     liquidity = _exit_liquidity_profile(item, ctx)
     seed_pct = _fmt_seed_pct(allocation.get("pct", 100.0 if total == 1 else None))
 
-    def _ma_gap_text(key: str) -> str:
-        ma = _optional_float(daily.get(key))
-        if not ma or not current_price:
-            return f"{key.upper()} {_fmt_money(ma)}"
-        gap = (current_price - ma) / ma * 100.0
-        return f"{key.upper()} {_fmt_money(ma)}({gap:+.2f}%)"
-
     buy_line = "- 실제 매수: 미확인"
     if buy_avg and buy_qty:
         at = str(buy.get("last_at") or buy.get("first_at") or "").strip()
         at_text = f" / {html.escape(at, quote=False)}" if at else ""
-        buy_line = (
-            f"- 실제 매수: {_fmt_money(buy_avg, decimals=2)} / {_fmt_qty(buy_qty)}"
-            f" / 총 {_fmt_money(buy_amount)}{at_text} (토스 공식 체결)"
-        )
+        buy_line = f"- 매수: {_fmt_money(buy_avg, decimals=2)} / {_fmt_qty(buy_qty)}{at_text}"
 
-    buy_gap_line = "- 추천가 대비 매수: 미확인"
+    buy_gap_line = "- 추천가 대비: 미확인"
     if buy_vs_rec_pct is not None:
-        buy_gap_line = f"- 추천가 대비 매수: {buy_vs_rec_amount:+,.0f}원 / {buy_vs_rec_pct:+.2f}%"
+        buy_gap_line = f"- 추천가 대비: {buy_vs_rec_amount:+,.0f}원 / {buy_vs_rec_pct:+.2f}%"
 
     market_note = "NXT 가능" if ctx.get("nxt_supported") else "NXT 미지원"
     if ctx.get("nxt_supported") is None:
         market_note = "NXT 여부 미확인"
-    eval_window = "08:00 첫 체결/첫 1분봉 우선" if str(ctx.get("market_tag")) == "[NXT]" else "09:00 첫 체결/첫 1분봉 우선"
-    score_tail = f" | 기존 {legacy_score:.1f} / edge {edge_score:.1f}" if legacy_score is not None and edge_score is not None else ""
+    eval_window = "08:00" if str(ctx.get("market_tag")) == "[NXT]" else "09:00"
+    score_tail = f" / 기존 {legacy_score:.1f} / edge {edge_score:.1f}" if legacy_score is not None and edge_score is not None else ""
+    inv_flips = _investor_flip_lines(item, ctx)
+    after_source = str((ctx.get("investor_after") or investor or {}).get("source") or inv_source or "").strip()
+    inv_line = (
+        f"- 수급({after_source or '확인'}): 외국인 {_fmt_signed_qty(inv_foreign)} / "
+        f"기관 {_fmt_signed_qty(inv_inst)} / 개인 {_fmt_signed_qty((ctx.get('investor_after') or investor or {}).get('indiv'))}"
+        if inv_foreign is not None and inv_inst is not None
+        else "- 수급: 미확인"
+    )
+    flip_line = "- 수급 전환: " + (" / ".join(inv_flips) if inv_flips else "없음")
+    warnings_text = " / ".join(risk_warnings[:2]) if risk_warnings else "특이 없음"
 
     lines = [
-        f"🔎 <b>[20:00 추천 상세 점검 {index}/{total}] {market_tag} {name} ({code})</b>",
-        f"- 추천일: {html.escape(rec_date_iso, quote=False)} | 시장: {market_note}",
-        f"- 권장 시드: {seed_pct} | 매도 난이도 {liquidity['grade']}({liquidity['label']})",
-        f"- 뉴스 반영: {html.escape(_news_policy_text(item), quote=False)}",
-        f"- 추천가: {_fmt_money(recommend_price)} | 현재/종가: {_fmt_money(current_price)} ({_fmt_pct(rec_to_close)})",
+        f"🔎 <b>[20:00 점검 {index}/{total}] {market_tag} {name}({code})</b>",
+        f"- 시드 {seed_pct} / 매도 {liquidity['grade']}({liquidity['label']}) / {market_note}",
+        f"- 추천가 {_fmt_money(recommend_price)} → 현재 {_fmt_money(current_price)} ({_fmt_pct(rec_to_close)})",
         buy_line,
         buy_gap_line,
-        f"- 엔진: {bucket_ko} | 새 점수 {score:.1f} / 메인 기준 {main_threshold:.0f}{score_tail}",
-        "",
-        "추천 근거",
-        (
-            f"1) 추세: 종가 기준 {_ma_gap_text('ma5')}, {_ma_gap_text('ma20')}, {_ma_gap_text('ma60')}."
-        ),
-        (
-            f"2) 모멘텀: RSI {_optional_float(item.get('rsi')) or _optional_float(momentum.get('rsi')) or 0:.2f}, "
-            f"MACD 히스토그램 {((momentum.get('macd') or {}).get('histogram') or 0):+.2f}."
-        ),
-        (
-            f"3) 거래량: 5일 평균 대비 {_optional_float(daily.get('volume_ratio5')) or _optional_float(volume_flow.get('volume_ratio5')) or 0:.2f}배, "
-            f"20일 평균 대비 {_optional_float(daily.get('volume_ratio20')) or _optional_float(item.get('volume_ratio20')) or 0:.2f}배."
-        ),
-        (
-            f"4) 수급{f'({inv_source})' if inv_source else ''}: 외국인 {inv_foreign:+,.0f}주 / 기관 {inv_inst:+,.0f}주."
-            if inv_foreign is not None and inv_inst is not None
-            else "4) 수급: 확인 가능한 최신 투자자 수급이 부족합니다."
-        ),
+        f"- 점수: {score:.1f}{score_tail}",
+        inv_line,
+        flip_line,
+        f"- 유동성: 거래대금 {_fmt_money(liquidity.get('trading_value'), fallback='미확인')} / 체결강도 {liquidity.get('execution_strength', 0):.1f} / {html.escape(liquidity.get('orderbook_note') or '호가 미확인', quote=False)}",
+        f"- 매도: {html.escape(_compact_sell_tip(liquidity), quote=False)}",
+        f"- 기준: {eval_window} 첫 체결 우선 / {_format_key_levels(levels, recommend_price)}",
+        f"- 주의: {html.escape(warnings_text, quote=False)}",
+        f"- 판단: {_buy_quality_text(recommend_price, buy, bucket)}",
     ]
-
-    if ctx.get("minute_windows"):
-        lines.extend(["", "15시 이후 흐름"])
-        for win in ctx["minute_windows"][:4]:
-            lines.append(
-                f"- {win['start']}~{win['end']}: 고가 {_fmt_money(win.get('high'))}({win.get('high_time')}) "
-                f"/ 저가 {_fmt_money(win.get('low'))} / 종가 {_fmt_money(win.get('close'))} / 거래량 {win.get('volume', 0):,.0f}주"
-            )
-
-    lines.extend(
-        [
-            "",
-            "유동성/매도",
-            f"- 거래대금 {_fmt_money(liquidity.get('trading_value'), fallback='미확인')} / 체결강도 {liquidity.get('execution_strength', 0):.1f} / {html.escape(liquidity.get('orderbook_note') or '호가 미확인', quote=False)}",
-            f"- 대응: {html.escape(liquidity['tip'], quote=False)}",
-            "",
-            "리스크",
-            f"- {html.escape(' / '.join(risk_warnings[:3]) if risk_warnings else '특이 경고 없음', quote=False)}",
-            f"- 20일 고점 {_fmt_money(daily.get('high20') or levels.get('resistance_20d_high'))}이 위쪽 매물 기준입니다.",
-            f"- 종가 위치: 당일 범위 상단 {(_optional_float(daily.get('close_position_pct')) or 0):.1f}% 지점.",
-            "",
-            "내일 기준",
-            f"- 평가 기준: {eval_window}, 10분 고가는 놓친 기회 지표로만 봅니다.",
-            f"- 비용 포함 손익분기 추정: {_fmt_money(breakeven)}",
-            f"- 추천가 기준 +3%: {_fmt_money(levels.get('target_3pct') or (recommend_price * 1.03 if recommend_price else None))}",
-            f"- 추천가 기준 +5%: {_fmt_money(levels.get('target_5pct') or (recommend_price * 1.05 if recommend_price else None))}",
-            f"- 방어선: 추천가 기준 -5% {_fmt_money(levels.get('stop_5pct') or (recommend_price * 0.95 if recommend_price else None))}",
-            "",
-            f"판단: {_buy_quality_text(recommend_price, buy, bucket)}",
-        ]
-    )
 
     if ctx.get("errors"):
         lines.append(f"조회 메모: {html.escape(' / '.join(str(x)[:60] for x in ctx['errors'][:2]), quote=False)}")
@@ -2089,6 +2071,8 @@ def _format_20h_recommendation_summary(items: list[dict], contexts: list[dict], 
         name = str(item.get("name") or code)
         alloc = allocation_map.get(code) or {}
         profile = alloc.get("profile") or _exit_liquidity_profile(item, ctx)
+        flips = _investor_flip_lines(item, ctx)
+        flip_text = " / ".join(flips) if flips else "없음"
         rec = _optional_float(item.get("entry_price_locked") or item.get("current_price") or item.get("close_price"))
         buy = ctx.get("buy") or {}
         avg = _optional_float(buy.get("avg_price"))
@@ -2099,22 +2083,31 @@ def _format_20h_recommendation_summary(items: list[dict], contexts: list[dict], 
             if rec:
                 slippages.append((avg - rec) / rec * 100.0)
             rows.append(
-                f"- {html.escape(name, quote=False)}: 시드 {_fmt_seed_pct(alloc.get('pct'))} / "
-                f"난이도 {profile['grade']} / 매수 {_fmt_money(avg, decimals=2)} / {_fmt_qty(qty)}"
+                "\n".join(
+                    [
+                        f"- {html.escape(name, quote=False)}",
+                        f"  시드 {_fmt_seed_pct(alloc.get('pct'))} / 매도 {profile['grade']}",
+                        f"  매수 {_fmt_money(avg, decimals=2)}",
+                        f"  수급전환 {html.escape(flip_text, quote=False)}",
+                    ]
+                )
             )
         else:
             rows.append(
-                f"- {html.escape(name, quote=False)}: 시드 {_fmt_seed_pct(alloc.get('pct'))} / "
-                f"난이도 {profile['grade']} / 매수 미확인"
+                "\n".join(
+                    [
+                        f"- {html.escape(name, quote=False)}",
+                        f"  시드 {_fmt_seed_pct(alloc.get('pct'))} / 매도 {profile['grade']}",
+                        "  매수 미확인",
+                        f"  수급전환 {html.escape(flip_text, quote=False)}",
+                    ]
+                )
             )
     avg_slip = sum(slippages) / len(slippages) if slippages else None
     lines = [
-        f"📌 <b>[20:00 추천 상세 점검 요약]</b> {html.escape(rec_date_iso, quote=False)}",
-        f"추천 {total}종목: 메인 {main} / 위험 {risk}",
-        f"토스 매수 확인: {confirmed}/{total}",
-        f"투입 시드 확인분: {_fmt_money(seed)}",
-        f"평균 추천가 대비 매수 차이: {_fmt_pct(avg_slip)}",
-        "뉴스 반영: 점수 가산 0점, 악재 여부만 리스크로 확인",
+        f"📌 <b>[20:00 요약]</b> {html.escape(rec_date_iso, quote=False)}",
+        f"추천 {total}종목(메인 {main}/위험 {risk}) | 매수확인 {confirmed}/{total}",
+        f"투입 {_fmt_money(seed)} | 평균 괴리 {_fmt_pct(avg_slip)}",
         "",
     ]
     lines.extend(rows)
@@ -2137,7 +2130,7 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
     items = _dedupe_stocks_by_code(items)
     contexts: list[dict] = []
     ok = await _send_with_plain_fallback(
-        f"🌙 <b>[20:00 추천 상세 점검]</b> {html.escape(key, quote=False)} 15시 추천 {len(items)}종목을 실제 매수/종가 기준으로 다시 봅니다.",
+        f"🌙 <b>[20:00 점검]</b> {html.escape(key, quote=False)} 추천 {len(items)}종목",
         label="20:00 recommendation detail start",
     )
     for idx, item in enumerate(items, 1):
@@ -2181,7 +2174,7 @@ async def resend_20h_recommendation_detail(
     if code_filter:
         title += f" ({code_filter})"
     ok = await _send_with_plain_fallback(
-        f"🌙 <b>[20:00 추천 상세 점검 재전송]</b> {html.escape(title, quote=False)}을 새 양식으로 다시 봅니다.",
+        f"🌙 <b>[20:00 점검 재전송]</b> {html.escape(title, quote=False)}",
         label="20:00 recommendation detail resend start",
     )
     for idx, item in enumerate(items, 1):

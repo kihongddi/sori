@@ -4,6 +4,51 @@
 
 ## 2026-06-19
 
+### 15시/20시 DM 간결화와 수급 부호 전환 알림
+
+**변경 파일**
+- `news/scheduler.py` - 15시 재전송 문구를 짧은 카드형으로 축소. 20시 상세 점검은 15시 저장 수급과 20시 재조회 수급을 비교해 외국인/기관/개인 중 `+→-`, `-→+` 전환만 표시하도록 변경. 15시/20시 DM에서 `뉴스: 가산 0점` 문구를 제거하고, 20시 요약 종목 줄을 여러 줄로 분리.
+- `tests/test_20h_recommendation_detail.py` - 삼영전자 fixture에 15시 저장 수급과 20시 재조회 수급을 넣고, 외국인 `+→-` 전환과 간결한 15시/20시 문구, 뉴스 0점 문구 미노출, 20시 요약 줄바꿈을 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 15시 DM과 20시 DM에 설명 문장이 많아 실제 매매 판단에 필요한 숫자가 잘 보이지 않았다.
+- 삼영전자에서 15시 장중 수급은 외국인 `+17,000`으로 저장됐지만, 장마감후 재조회 수급은 `-16,844`로 확인됐다.
+- 사용자는 수급이 `+→-` 또는 `-→+`로 바뀌는 경우만 알려주면 된다고 했다.
+- `뉴스: 가산 0점, 악재만 확인` 문구는 실제 판단에 도움이 되지 않고, 20시 요약 한 줄은 너무 길어 모바일에서 잘려 보였다.
+
+**리스크/롤백 포인트**
+- 20시 수급 전환은 저장된 15시 수급과 20시 재조회 수급의 부호만 비교한다. 0에서 + 또는 0에서 -로 바뀐 경우는 전환 알림에 넣지 않는다.
+- 20시 재조회는 장마감후 성격의 `days=3` 경로를 사용하므로, 증권사 API 반영 시점이 늦으면 조회 메모나 수급값이 늦게 바뀔 수 있다.
+- 문구를 줄이면서 일부 상세 설명은 빠졌다. 필요하면 상세형/간결형 옵션으로 나눌 수 있다.
+- 뉴스 가중치 0점 정책 자체는 유지하지만, 추천 DM에는 더 이상 표시하지 않는다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_20h_recommendation_detail.py -q
+# 8 passed
+py -m pytest tests/test_20h_recommendation_detail.py tests/test_strategy_score.py tests/test_sender.py -q
+# 15 passed
+py -m pytest -q
+# 156 passed
+py main.py --test
+# 테스트 완료
+py -c "import asyncio; from news.scheduler import resend_saved_swing_recommendations; print(asyncio.run(resend_saved_swing_recommendations('2026-06-18')))"
+# True
+py -c "import asyncio; from news.scheduler import resend_20h_recommendation_detail; print(asyncio.run(resend_20h_recommendation_detail('2026-06-18', only_code='005680')))"
+# True
+```
+
+**Handoff**
+- **Done**: 15시/20시 DM을 간결화했고, 20시 수급 부호 전환 알림을 추가했으며, 뉴스 0점 문구를 제거하고, 삼영전자 15시/20시 DM을 다시 보냈다.
+- **Not done**: 15시 수급 계산 원천 자체를 교체하지는 않았다. 이번 패치는 20시 재조회 비교와 표시 개선이다.
+- **Next top 3**: 다음 20시 DM에서 다른 종목 수급 전환 표시 확인 / 15시 수급 원천을 장중 추정으로 명시할지 결정 / 간결형 문구에서 빠진 정보가 있는지 운영 피드백 확인.
+
+---
+
+## 2026-06-19
+
 ### 뉴스 0점 기준 DM 정리와 시드 100% 배분/저유동성 매도 난이도 추가
 
 **변경 파일**

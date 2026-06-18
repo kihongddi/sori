@@ -23,6 +23,9 @@ def _sample_item():
         "volume_ratio20": 0.91,
         "trading_value": 2316000000,
         "execution_strength": 11.9,
+        "inv_foreign": 17000,
+        "inv_inst": 1000,
+        "inv_indiv": 0,
         "score_breakdown": {
             "news": 0.0,
             "news_count": 3,
@@ -71,7 +74,8 @@ def _sample_context():
         "minute_windows": [
             {"start": "15:00", "end": "15:10", "high": 14870, "high_time": "15:06", "low": 14650, "close": 14770, "volume": 10765},
         ],
-        "investor": {"foreign": -2585, "inst": 4818},
+        "investor": {"foreign": -2585, "inst": 4818, "indiv": 12093, "source": "ka10066"},
+        "investor_after": {"foreign": -2585, "inst": 4818, "indiv": 12093, "source": "ka10066"},
         "errors": [],
     }
 
@@ -85,17 +89,18 @@ def test_20h_detail_formats_actual_buy_and_next_day_levels():
         total=1,
     )
 
-    assert "[20:00 추천 상세 점검 1/1]" in text
+    assert "[20:00 점검 1/1]" in text
     assert "삼영전자" in text
-    assert "권장 시드: 100%" in text
-    assert "뉴스 반영: 점수 가산 0점" in text
-    assert "매도 난이도 D" in text
-    assert "큰 시드 금지" in text
-    assert "14,905.89원" in text
+    assert "시드 100%" in text
+    assert "뉴스: 가산 0점" not in text
+    assert "매도 D" in text
+    assert "10~20%씩 분할" in text
+    assert "매수: 14,905.89원" in text
     assert "1,182주" in text
     assert "+206원 / +1.40%" in text
+    assert "외국인 +→-" in text
     assert "위험 버킷에서 추천가보다 1% 이상 높게 잡혀" in text
-    assert "09:00 첫 체결/첫 1분봉 우선" in text
+    assert "09:00 첫 체결 우선" in text
     assert "orderId" not in text
 
 
@@ -106,13 +111,14 @@ def test_20h_summary_counts_confirmed_seed_and_slippage():
         rec_date_iso="2026-06-18",
     )
 
-    assert "추천 1종목: 메인 0 / 위험 1" in text
+    assert "추천 1종목(메인 0/위험 1)" in text
     assert "시드 100%" in text
-    assert "난이도 D" in text
-    assert "뉴스 반영: 점수 가산 0점" in text
-    assert "토스 매수 확인: 1/1" in text
-    assert "투입 시드 확인분: 17,618,760원" in text
-    assert "평균 추천가 대비 매수 차이: +1.40%" in text
+    assert "매도 D" in text
+    assert "뉴스: 가산 0점" not in text
+    assert "매수확인 1/1" in text
+    assert "투입 17,618,760원" in text
+    assert "평균 괴리 +1.40%" in text
+    assert "- 삼영전자\n  시드 100% / 매도 D\n  매수 14,905.89원\n  수급전환 외국인 +→-" in text
 
 
 def test_buy_snapshot_uses_only_post_recommendation_filled_buys():
@@ -197,9 +203,10 @@ def test_saved_15h_summary_shows_seed_and_news_zero_without_good_news_promo():
         rec_date_iso="2026-06-18",
     )
 
-    assert "시드 배분: 추천 종목끼리 합계 100%" in text
-    assert "삼영전자(005680): 100%" in text
-    assert "뉴스 반영: 점수 가산 0점" in text
+    assert "[15:00 추천]" in text
+    assert "삼영전자(005680)" in text
+    assert "시드 100%" in text
+    assert "뉴스: 가산 0점" not in text
     assert "뉴스 호재" not in text
 
 
