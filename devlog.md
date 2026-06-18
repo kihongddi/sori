@@ -4,6 +4,49 @@
 
 ## 2026-06-18
 
+### 종가베팅 비교 엔진 성능 최적화
+
+**변경 파일**
+- `stock/overnight_engine_compare.py` - 혼합형 선별에서 이미 계산된 `mixed_score`를 다시 계산하지 않도록 재사용. 다음 거래일 계산과 종목/추천일/시장/진입가 기준 평가 성과를 캐시해, 기존/새 엔진/혼합형/그리드가 같은 종목을 반복 평가할 때 가격창 조립을 다시 하지 않도록 최적화.
+- `tests/test_overnight_engine_compare.py` - 평가 성과 캐시가 내부 윈도우 캐시를 비운 뒤에도 재조회 없이 같은 결과를 돌려주는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 오늘 혼합형, 분산 보조 슬롯, 그리드 비교가 추가되면서 같은 후보를 여러 엔진과 여러 그리드 조합에서 반복 평가하는 구조가 됐다.
+- Toss/Kiwoom 분봉 조회 자체는 일부 캐시가 있었지만, 엔진별 행을 만들 때 같은 가격 성과 계산을 다시 조립하는 비용이 남아 있었다.
+- 최적화는 추천 판단 기준을 바꾸지 않고, 같은 종목·같은 날짜·같은 진입가의 평가 결과를 재사용하는 방식으로 제한했다.
+
+**리스크/롤백 포인트**
+- 평가 성과 캐시는 프로세스 메모리 안에서만 유지되며, 종목코드/추천일/시장/NXT-KRX/진입가가 달라지면 재사용하지 않는다.
+- 기준 변경이 아니라 계산 재사용 패치라 결과값은 동일해야 한다. 문제가 생기면 `_PICK_PERFORMANCE_CACHE`와 `_performance_for_pick()` 사용부를 제거하고 기존 `evaluate_pick()` 직접 계산 방식으로 되돌리면 된다.
+- 백테스트 smoke에서 Toss `429/403` 재시도 메시지는 여전히 보였다. 최적화는 중복 평가 조립을 줄인 것이며, 서로 다른 NXT 종목의 신규 캔들 조회 제한까지 없애지는 못한다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_overnight_engine_compare.py -q
+# 7 passed
+py -m py_compile stock/overnight_engine_compare.py tests/test_overnight_engine_compare.py archive/tools/overnight_engine_compare.py
+# OK
+py -m pytest -q
+# 149 passed
+py main.py --test
+# 테스트 완료
+py archive/tools/overnight_engine_compare.py --since 2026-06-16 --until 2026-06-18 --universe-size 30 --max-scan 20 --max-candidates 9 --out-dir data --checkpoint data/overnight_engine_compare_opt_smoke_checkpoint.json
+# JSON/MD 생성 완료, 기존 +1.4901% / 새 +1.9063% / 혼합형 +2.4557%
+git diff --check -- stock/overnight_engine_compare.py tests/test_overnight_engine_compare.py
+# OK
+```
+
+**Handoff**
+- **Done**: 혼합형 점수 재계산 제거, 다음 거래일 캐시, 평가 성과 캐시, 캐시 재사용 테스트, 전체 테스트 검증을 완료했다.
+- **Not done**: Toss API rate limit 자체를 낮추는 호출 간격/배치 제어는 이번 최적화 범위에서 제외했다.
+- **Next top 3**: Toss 캔들 호출 rate limit 완화 / 400일 v2 비교 재실행 / 운영 15시 추천에 혼합형 적용 여부 결정.
+
+---
+
+## 2026-06-18
+
 ### 혼합형 엔진 분산 보조 슬롯 추가
 
 **변경 파일**

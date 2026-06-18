@@ -78,8 +78,10 @@ MIXED_DIVERSIFICATION_MIN_VOLUME_RATIO = 0.3
 MIN_TRADING_VALUE = 5_000_000_000
 _ENTRY_PROXY_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
 _WINDOW_CACHE: dict[tuple[str, str, str], dict | None] = {}
+_PICK_PERFORMANCE_CACHE: dict[tuple[str, str, str, float], dict] = {}
 
 
+@lru_cache(maxsize=2048)
 def _next_market_day(d: date) -> date:
     cur = d + timedelta(days=1)
     while not is_market_day(datetime.combine(cur, datetime.min.time())):
@@ -264,9 +266,15 @@ def _prepare_mixed_row(row: dict, params: dict | None = None, *, rec_date: date 
     return item
 
 
+def _ensure_mixed_row(row: dict, params: dict | None = None, *, rec_date: date | None = None) -> dict:
+    if "mixed_score" in row and "mixed_market_tag" in row:
+        return row
+    return _prepare_mixed_row(row, params, rec_date=rec_date)
+
+
 def _mixed_main_decision(row: dict, params: dict | None = None, *, rec_date: date | None = None) -> tuple[bool, str, list[str]]:
     params = params or _mixed_default_params()
-    item = _prepare_mixed_row(row, params, rec_date=rec_date)
+    item = _ensure_mixed_row(row, params, rec_date=rec_date)
     market_tag = item.get("mixed_market_tag") or _market_tag_for_selection(item, rec_date)
     market_params = _mixed_market_params(params, market_tag)
     score_total = _score(item, "mixed_score")
@@ -854,6 +862,71 @@ def _strict_window_fallback_for_krx(code: str, eval_date: date) -> dict | None:
     }
 
 
+def _performance_for_pick(code: str, rec_date: date, market_tag: str, entry: float) -> dict:
+    eval_date = _next_market_day(rec_date)
+    cache_key = (code, rec_date.isoformat(), market_tag, round(float(entry), 6))
+    if cache_key in _PICK_PERFORMANCE_CACHE:
+        return dict(_PICK_PERFORMANCE_CACHE[cache_key])
+
+    window_key = (code, eval_date.isoformat(), market_tag)
+    if window_key in _WINDOW_CACHE:
+        window = _WINDOW_CACHE[window_key]
+    else:
+        if market_tag == "[NXT]":
+            window = _get_t1_intraday_window(code, eval_date, market_tag=market_tag)
+        else:
+            window = _strict_window_fallback_for_krx(code, eval_date)
+            if not window:
+                window = _get_t1_intraday_window(code, eval_date, market_tag=market_tag)
+        _WINDOW_CACHE[window_key] = window
+
+    if not window:
+        out = {
+            "status": "unavailable",
+            "reason": f"{market_tag} intraday sell window unavailable",
+            "eval_window": "08:00~08:10" if market_tag == "[NXT]" else "09:00~09:10",
+        }
+        _PICK_PERFORMANCE_CACHE[cache_key] = out
+        return dict(out)
+
+    sell_price = float(window.get("sell_window_high") or 0.0)
+    start_price = float(window.get("start_price") or 0.0)
+    window_high = float(window.get("window_high") or sell_price)
+    window_low = float(window.get("window_low") or sell_price)
+    if sell_price <= 0:
+        out = {"status": "unavailable", "reason": "bad_sell_window_price"}
+        _PICK_PERFORMANCE_CACHE[cache_key] = out
+        return dict(out)
+
+    return_pct = round((sell_price - entry) / entry * 100.0, 4)
+    open_return_pct = round((start_price - entry) / entry * 100.0, 4) if start_price > 0 else None
+    max_pct = round((window_high - entry) / entry * 100.0, 4)
+    min_pct = round((window_low - entry) / entry * 100.0, 4)
+    out = {
+        "status": "evaluated",
+        "eval_window": window.get("eval_window") or ("08:00~08:10" if market_tag == "[NXT]" else "09:00~09:10"),
+        "sell_price": sell_price,
+        "open_price": start_price or None,
+        "sell_hhmm": f"{int(window.get('sell_high_hh') or 0):02d}:{int(window.get('sell_high_mm') or 0):02d}",
+        "window_high": window_high,
+        "window_low": window_low,
+        "window_volume": float(window.get("window_volume") or 0.0),
+        "sell_window_volume": float(window.get("sell_window_volume") or 0.0),
+        "return_pct": return_pct,
+        "open_return_pct": open_return_pct,
+        "open_outcome": "승" if open_return_pct is not None and open_return_pct > 0 else "패" if open_return_pct is not None else "보류",
+        "max_pct": max_pct,
+        "min_pct": min_pct,
+        "outcome": "승" if return_pct > 0 else "패",
+        "hit_3pct": max_pct >= 3.0,
+        "hit_5pct": max_pct >= 5.0,
+        "touch_minus_5pct": min_pct <= -5.0,
+        "source_note": window.get("source_note") or "",
+    }
+    _PICK_PERFORMANCE_CACHE[cache_key] = out
+    return dict(out)
+
+
 def evaluate_pick(row: dict, rec_date: date) -> dict:
     code = _norm_stk_cd(str(row.get("stock_code") or ""))
     eval_date = _next_market_day(rec_date)
@@ -889,67 +962,7 @@ def evaluate_pick(row: dict, rec_date: date) -> dict:
         base.update({"status": "unavailable", "reason": "no_code_or_entry"})
         return base
 
-    if market_tag == "[NXT]":
-        window_key = (code, eval_date.isoformat(), market_tag)
-        if window_key in _WINDOW_CACHE:
-            window = _WINDOW_CACHE[window_key]
-        else:
-            window = _get_t1_intraday_window(code, eval_date, market_tag=market_tag)
-            _WINDOW_CACHE[window_key] = window
-    else:
-        window_key = (code, eval_date.isoformat(), market_tag)
-        if window_key in _WINDOW_CACHE:
-            window = _WINDOW_CACHE[window_key]
-        else:
-            window = _strict_window_fallback_for_krx(code, eval_date)
-            if not window:
-                window = _get_t1_intraday_window(code, eval_date, market_tag=market_tag)
-            _WINDOW_CACHE[window_key] = window
-    if not window:
-        base.update(
-            {
-                "status": "unavailable",
-                "reason": f"{market_tag} intraday sell window unavailable",
-                "eval_window": "08:00~08:10" if market_tag == "[NXT]" else "09:00~09:10",
-            }
-        )
-        return base
-
-    sell_price = float(window.get("sell_window_high") or 0.0)
-    start_price = float(window.get("start_price") or 0.0)
-    window_high = float(window.get("window_high") or sell_price)
-    window_low = float(window.get("window_low") or sell_price)
-    if sell_price <= 0:
-        base.update({"status": "unavailable", "reason": "bad_sell_window_price"})
-        return base
-
-    return_pct = round((sell_price - entry) / entry * 100.0, 4)
-    open_return_pct = round((start_price - entry) / entry * 100.0, 4) if start_price > 0 else None
-    max_pct = round((window_high - entry) / entry * 100.0, 4)
-    min_pct = round((window_low - entry) / entry * 100.0, 4)
-    base.update(
-        {
-            "status": "evaluated",
-            "eval_window": window.get("eval_window") or ("08:00~08:10" if market_tag == "[NXT]" else "09:00~09:10"),
-            "sell_price": sell_price,
-            "open_price": start_price or None,
-            "sell_hhmm": f"{int(window.get('sell_high_hh') or 0):02d}:{int(window.get('sell_high_mm') or 0):02d}",
-            "window_high": window_high,
-            "window_low": window_low,
-            "window_volume": float(window.get("window_volume") or 0.0),
-            "sell_window_volume": float(window.get("sell_window_volume") or 0.0),
-            "return_pct": return_pct,
-            "open_return_pct": open_return_pct,
-            "open_outcome": "승" if open_return_pct is not None and open_return_pct > 0 else "패" if open_return_pct is not None else "보류",
-            "max_pct": max_pct,
-            "min_pct": min_pct,
-            "outcome": "승" if return_pct > 0 else "패",
-            "hit_3pct": max_pct >= 3.0,
-            "hit_5pct": max_pct >= 5.0,
-            "touch_minus_5pct": min_pct <= -5.0,
-            "source_note": window.get("source_note") or "",
-        }
-    )
+    base.update(_performance_for_pick(code, rec_date, market_tag, entry))
     return base
 
 

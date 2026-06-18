@@ -1,3 +1,7 @@
+from datetime import date
+
+import stock.overnight_engine_compare as compare
+
 from stock.overnight_engine_compare import (
     mixed_grid_param_sets,
     render_overnight_engine_compare_markdown,
@@ -88,6 +92,42 @@ def test_mixed_engine_fills_diversification_slots_when_strict_pool_is_thin():
     assert by_code["000021"]["engine_reason"] == "mixed_diversification_fill"
     assert by_code["000022"]["engine_reason"] == "mixed_diversification_fill"
     assert "000023" not in by_code
+
+
+def test_evaluate_pick_reuses_performance_cache(monkeypatch):
+    compare._ENTRY_PROXY_CACHE.clear()
+    compare._WINDOW_CACHE.clear()
+    compare._PICK_PERFORMANCE_CACHE.clear()
+
+    calls = {"strict": 0}
+
+    def fake_strict_window(code, eval_date):
+        calls["strict"] += 1
+        return {
+            "start_price": 101.0,
+            "window_high": 105.0,
+            "window_low": 99.0,
+            "window_close": 103.0,
+            "sell_window_high": 105.0,
+            "window_volume": 1000,
+            "sell_high_hh": 9,
+            "sell_high_mm": 1,
+            "source_note": "test_window",
+            "eval_window": "09:00~09:10",
+        }
+
+    monkeypatch.setattr(compare, "_market_tag_for_row", lambda row, rec_date: "[KRX]")
+    monkeypatch.setattr(compare, "_strict_window_fallback_for_krx", fake_strict_window)
+
+    row = _row("000040", legacy=72, edge=66)
+    row["current_price"] = 100.0
+    first = compare.evaluate_pick(row, date(2026, 6, 16))
+    compare._WINDOW_CACHE.clear()
+    second = compare.evaluate_pick({**row, "engine": "mixed_grid:test"}, date(2026, 6, 16))
+
+    assert calls["strict"] == 1
+    assert first["status"] == "evaluated"
+    assert second["return_pct"] == 5.0
 
 
 def test_mixed_grid_param_sets_have_weight_and_threshold_variants():
