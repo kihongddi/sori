@@ -18,7 +18,6 @@ from datetime import time, datetime, timedelta
 from functools import lru_cache, partial
 from typing import Callable
 from telegram.ext import ContextTypes
-from news.ops_guardrails import build_ops_summary_text as _build_ops_summary_text
 from news.ops_guardrails import ops_inc as _ops_inc
 from news.realtime_alerts import REALTIME_INTERVAL_SECONDS, job_realtime_alerts
 from news.scheduler_state import is_month_end_kst as _is_month_end_kst
@@ -1306,8 +1305,423 @@ async def job_swing_recommendation_evening(context: ContextTypes.DEFAULT_TYPE):
         _record_job_run("job_swing_recommendation_evening")
 
 
+def _fmt_money(value, *, decimals: int = 0, fallback: str = "미확인") -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if v <= 0:
+        return fallback
+    if decimals:
+        return f"{v:,.{decimals}f}원"
+    return f"{v:,.0f}원"
+
+
+def _fmt_pct(value, *, fallback: str = "미확인") -> str:
+    try:
+        return f"{float(value):+.2f}%"
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _fmt_qty(value, *, fallback: str = "미확인") -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if v <= 0:
+        return fallback
+    if v.is_integer():
+        return f"{int(v):,}주"
+    return f"{v:,.2f}주"
+
+
+def _optional_float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_kst_datetime(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return _KST.localize(datetime.strptime(text, fmt))
+        except Exception:
+            pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = _KST.localize(dt)
+    return dt.astimezone(_KST)
+
+
+def _recommend_anchor_dt(item: dict, rec_date_iso: str) -> datetime:
+    dt = _parse_kst_datetime(item.get("snapshot_ts"))
+    if dt:
+        return dt
+    try:
+        base = datetime.fromisoformat(str(rec_date_iso)[:10])
+    except Exception:
+        base = datetime.now(tz=_KST)
+    return _KST.localize(base.replace(hour=15, minute=0, second=0, microsecond=0))
+
+
+def _daily_metrics_from_candles(rows: list[dict]) -> dict:
+    clean = []
+    for row in rows or []:
+        close = _optional_float(row.get("close"))
+        high = _optional_float(row.get("high"))
+        low = _optional_float(row.get("low"))
+        open_ = _optional_float(row.get("open"))
+        volume = _optional_float(row.get("volume")) or 0.0
+        if close is None or high is None or low is None or open_ is None:
+            continue
+        clean.append({"time": row.get("time"), "open": open_, "high": high, "low": low, "close": close, "volume": volume})
+    if not clean:
+        return {}
+    last = clean[-1]
+    prev = clean[-2] if len(clean) >= 2 else {}
+    prior = clean[:-1]
+
+    def _avg(values: list[float]) -> float | None:
+        return sum(values) / len(values) if values else None
+
+    closes = [float(x["close"]) for x in clean]
+    ma5 = _avg(closes[-5:]) if len(closes) >= 5 else None
+    ma20 = _avg(closes[-20:]) if len(closes) >= 20 else None
+    ma60 = _avg(closes[-60:]) if len(closes) >= 60 else None
+    avg5_vol = _avg([float(x["volume"]) for x in prior[-5:]])
+    avg20_vol = _avg([float(x["volume"]) for x in prior[-20:]])
+    high20 = max(float(x["high"]) for x in clean[-20:]) if clean else None
+    low20 = min(float(x["low"]) for x in clean[-20:]) if clean else None
+    day_range = last["high"] - last["low"]
+    close_pos = ((last["close"] - last["low"]) / day_range * 100.0) if day_range > 0 else None
+    prev_close = _optional_float(prev.get("close"))
+    day_change = ((last["close"] - prev_close) / prev_close * 100.0) if prev_close and prev_close > 0 else None
+    return {
+        "last": last,
+        "prev": prev,
+        "ma5": ma5,
+        "ma20": ma20,
+        "ma60": ma60,
+        "volume_ratio5": (last["volume"] / avg5_vol) if avg5_vol and avg5_vol > 0 else None,
+        "volume_ratio20": (last["volume"] / avg20_vol) if avg20_vol and avg20_vol > 0 else None,
+        "high20": high20,
+        "low20": low20,
+        "close_position_pct": close_pos,
+        "day_change_pct": day_change,
+        "upper_wick_pct": ((last["high"] - last["close"]) / last["close"] * 100.0) if last["close"] > 0 else None,
+        "lower_wick_pct": ((min(last["open"], last["close"]) - last["low"]) / last["close"] * 100.0) if last["close"] > 0 else None,
+    }
+
+
+def _minute_window_summary(rows: list[dict], start_hhmm: str, end_hhmm: str) -> dict:
+    start_i = int(start_hhmm.replace(":", ""))
+    end_i = int(end_hhmm.replace(":", ""))
+    win = []
+    for row in rows or []:
+        dt = _parse_kst_datetime(row.get("time"))
+        if not dt:
+            continue
+        hhmm_i = dt.hour * 100 + dt.minute
+        if start_i <= hhmm_i <= end_i:
+            high = _optional_float(row.get("high"))
+            low = _optional_float(row.get("low"))
+            close = _optional_float(row.get("close"))
+            volume = _optional_float(row.get("volume")) or 0.0
+            if high is None or low is None or close is None:
+                continue
+            win.append({"time": dt.strftime("%H:%M"), "high": high, "low": low, "close": close, "volume": volume})
+    if not win:
+        return {}
+    high_row = max(win, key=lambda x: x["high"])
+    return {
+        "start": start_hhmm,
+        "end": end_hhmm,
+        "high": high_row["high"],
+        "high_time": high_row["time"],
+        "low": min(x["low"] for x in win),
+        "close": win[-1]["close"],
+        "volume": sum(x["volume"] for x in win),
+    }
+
+
+def _buy_snapshot_from_orders(orders: list[dict], *, anchor_dt: datetime | None = None) -> dict:
+    selected = []
+    for order in orders or []:
+        if str(order.get("side") or "").upper() != "BUY":
+            continue
+        execution = order.get("execution") or {}
+        qty = _optional_float(execution.get("filledQuantity"))
+        avg = _optional_float(execution.get("averageFilledPrice"))
+        if not qty or qty <= 0 or not avg or avg <= 0:
+            continue
+        filled_at = _parse_kst_datetime(execution.get("filledAt") or order.get("filledAt") or order.get("orderedAt"))
+        if anchor_dt and filled_at and filled_at < anchor_dt:
+            continue
+        amount = _optional_float(execution.get("filledAmount")) or (qty * avg)
+        selected.append({"qty": qty, "avg": avg, "amount": amount, "filled_at": filled_at})
+    if not selected:
+        return {}
+    qty_sum = sum(x["qty"] for x in selected)
+    amount_sum = sum(x["amount"] for x in selected)
+    avg_price = amount_sum / qty_sum if qty_sum > 0 else 0.0
+    times = [x["filled_at"] for x in selected if x.get("filled_at")]
+    return {
+        "source": "toss_closed_orders",
+        "order_count": len(selected),
+        "qty": qty_sum,
+        "amount": amount_sum,
+        "avg_price": avg_price,
+        "first_at": min(times).strftime("%Y-%m-%d %H:%M") if times else "",
+        "last_at": max(times).strftime("%Y-%m-%d %H:%M") if times else "",
+    }
+
+
+def _build_20h_recommendation_context(item: dict, rec_date_iso: str) -> dict:
+    code = _display_stock_code(item.get("stock_code"))
+    ctx: dict = {
+        "code": code,
+        "market_tag": _market_tag(item.get("name", ""), code, item),
+        "errors": [],
+    }
+    anchor = _recommend_anchor_dt(item, rec_date_iso)
+    try:
+        from stock import toss_api as toss
+
+        if not toss.is_configured():
+            ctx["errors"].append("토스 API 키 미설정")
+            return ctx
+        try:
+            info = toss.get_stock_info(code)
+            ctx["stock_info"] = info
+            detail = info.get("koreanMarketDetail") if isinstance(info, dict) else {}
+            if isinstance(detail, dict) and detail.get("nxtSupported") is not None:
+                ctx["nxt_supported"] = bool(detail.get("nxtSupported"))
+        except Exception as e:
+            ctx["errors"].append(f"종목정보 조회 실패: {e}")
+        try:
+            price = toss.get_current_price(code)
+            ctx["current_price"] = _optional_float(price.get("price"))
+            ctx["current_price_at"] = price.get("timestamp")
+        except Exception as e:
+            ctx["errors"].append(f"현재가 조회 실패: {e}")
+        try:
+            candles = toss.get_candle_rows(code, interval="1d", count=80)
+            ctx["daily"] = _daily_metrics_from_candles(candles)
+        except Exception as e:
+            ctx["errors"].append(f"일봉 조회 실패: {e}")
+        try:
+            rows = toss.get_minute_chart_for_date(code, anchor.date())
+            ctx["minute_windows"] = [
+                _minute_window_summary(rows, "14:50", "15:00"),
+                _minute_window_summary(rows, "15:00", "15:10"),
+                _minute_window_summary(rows, "15:10", "15:20"),
+                _minute_window_summary(rows, "15:20", "15:30"),
+            ]
+            ctx["minute_windows"] = [x for x in ctx["minute_windows"] if x]
+        except Exception as e:
+            ctx["errors"].append(f"분봉 조회 실패: {e}")
+        try:
+            orders = toss.get_closed_orders(symbol=code, from_date=anchor.date(), to_date=anchor.date(), limit=100)
+            ctx["buy"] = _buy_snapshot_from_orders(orders, anchor_dt=anchor)
+        except Exception as e:
+            ctx["errors"].append(f"매수 주문 조회 실패: {e}")
+    except Exception as e:
+        ctx["errors"].append(f"토스 모듈 조회 실패: {e}")
+
+    try:
+        from stock.data import get_investor_trading_raw
+
+        ctx["investor"] = get_investor_trading_raw(code, days=1)
+    except Exception as e:
+        logger.debug("20h investor lookup failed (%s): %s", code, e)
+    return ctx
+
+
+def _buy_quality_text(recommend_price: float | None, buy: dict, bucket: str) -> str:
+    if not recommend_price or not buy:
+        return "실제 매수 미확인이라 진입 품질은 보류합니다."
+    avg = _optional_float(buy.get("avg_price"))
+    if not avg or avg <= 0:
+        return "실제 매수 미확인이라 진입 품질은 보류합니다."
+    diff_pct = (avg - recommend_price) / recommend_price * 100.0
+    if diff_pct <= 0:
+        return "추천가보다 유리하게 잡혀 진입 품질은 좋습니다."
+    if diff_pct <= 0.5:
+        return "추천가보다 조금 높지만 허용 가능한 진입입니다."
+    if diff_pct <= 1.0:
+        return "추천가보다 높게 잡혀 내일 초반 매도 기준을 빡빡하게 봐야 합니다."
+    if str(bucket or "").lower() == "risk":
+        return "위험 버킷에서 추천가보다 1% 이상 높게 잡혀 기대값이 꽤 깎였습니다."
+    return "추천가보다 1% 이상 높게 잡혀 내일 초반 본전 관리가 중요합니다."
+
+
+def _format_20h_recommendation_detail(item: dict, ctx: dict, *, rec_date_iso: str, index: int, total: int) -> str:
+    code = html.escape(str(ctx.get("code") or _display_stock_code(item.get("stock_code"))), quote=False)
+    name = html.escape(str(item.get("name") or code), quote=False)
+    market_tag = html.escape(str(ctx.get("market_tag") or _market_tag(item.get("name", ""), code, item)), quote=False)
+    bucket = str(item.get("bucket") or "").lower()
+    bucket_ko = "메인" if bucket == "main" else "위험"
+    recommend_price = _optional_float(item.get("entry_price_locked") or item.get("current_price") or item.get("close_price"))
+    current_price = (
+        _optional_float(ctx.get("current_price"))
+        or _optional_float((ctx.get("daily") or {}).get("last", {}).get("close"))
+        or _optional_float(item.get("close_price"))
+    )
+    rec_to_close = ((current_price - recommend_price) / recommend_price * 100.0) if recommend_price and current_price else None
+    score = _optional_float(item.get("screen_score")) or 0.0
+    legacy_score = _optional_float(item.get("legacy_screen_score"))
+    edge_score = _optional_float(item.get("overnight_edge_score"))
+    main_threshold = 66.0
+    daily = ctx.get("daily") or {}
+    buy = ctx.get("buy") or {}
+    buy_avg = _optional_float(buy.get("avg_price"))
+    buy_qty = _optional_float(buy.get("qty"))
+    buy_amount = _optional_float(buy.get("amount"))
+    buy_vs_rec_amount = (buy_avg - recommend_price) if buy_avg and recommend_price else None
+    buy_vs_rec_pct = (buy_vs_rec_amount / recommend_price * 100.0) if buy_vs_rec_amount is not None and recommend_price else None
+    breakeven = (buy_amount / (buy_qty * 0.998)) if buy_amount and buy_qty else None
+
+    axes = ((item.get("overnight_technical") or {}).get("axes") or {})
+    momentum = axes.get("momentum") or {}
+    volume_flow = axes.get("volume_flow") or {}
+    levels = (item.get("overnight_technical") or {}).get("levels") or {}
+    investor = ctx.get("investor") or {}
+    inv_foreign = _optional_float(investor.get("foreign") if investor else item.get("inv_foreign"))
+    inv_inst = _optional_float(investor.get("inst") if investor else item.get("inv_inst"))
+    inv_source = str(investor.get("source") or "").strip() if investor else ""
+    risk_warnings = [str(x) for x in (item.get("risk_warnings") or []) if x]
+
+    def _ma_gap_text(key: str) -> str:
+        ma = _optional_float(daily.get(key))
+        if not ma or not current_price:
+            return f"{key.upper()} {_fmt_money(ma)}"
+        gap = (current_price - ma) / ma * 100.0
+        return f"{key.upper()} {_fmt_money(ma)}({gap:+.2f}%)"
+
+    buy_line = "- 실제 매수: 미확인"
+    if buy_avg and buy_qty:
+        at = str(buy.get("last_at") or buy.get("first_at") or "").strip()
+        at_text = f" / {html.escape(at, quote=False)}" if at else ""
+        buy_line = (
+            f"- 실제 매수: {_fmt_money(buy_avg, decimals=2)} / {_fmt_qty(buy_qty)}"
+            f" / 총 {_fmt_money(buy_amount)}{at_text} (토스 공식 체결)"
+        )
+
+    buy_gap_line = "- 추천가 대비 매수: 미확인"
+    if buy_vs_rec_pct is not None:
+        buy_gap_line = f"- 추천가 대비 매수: {buy_vs_rec_amount:+,.0f}원 / {buy_vs_rec_pct:+.2f}%"
+
+    market_note = "NXT 가능" if ctx.get("nxt_supported") else "NXT 미지원"
+    if ctx.get("nxt_supported") is None:
+        market_note = "NXT 여부 미확인"
+    eval_window = "08:00 첫 체결/첫 1분봉 우선" if str(ctx.get("market_tag")) == "[NXT]" else "09:00 첫 체결/첫 1분봉 우선"
+    score_tail = f" | 기존 {legacy_score:.1f} / edge {edge_score:.1f}" if legacy_score is not None and edge_score is not None else ""
+
+    lines = [
+        f"🔎 <b>[20:00 추천 상세 점검 {index}/{total}] {market_tag} {name} ({code})</b>",
+        f"- 추천일: {html.escape(rec_date_iso, quote=False)} | 시장: {market_note}",
+        f"- 추천가: {_fmt_money(recommend_price)} | 현재/종가: {_fmt_money(current_price)} ({_fmt_pct(rec_to_close)})",
+        buy_line,
+        buy_gap_line,
+        f"- 엔진: {bucket_ko} | 새 점수 {score:.1f} / 메인 기준 {main_threshold:.0f}{score_tail}",
+        "",
+        "추천 근거",
+        (
+            f"1) 추세: 종가 기준 {_ma_gap_text('ma5')}, {_ma_gap_text('ma20')}, {_ma_gap_text('ma60')}."
+        ),
+        (
+            f"2) 모멘텀: RSI {_optional_float(item.get('rsi')) or _optional_float(momentum.get('rsi')) or 0:.2f}, "
+            f"MACD 히스토그램 {((momentum.get('macd') or {}).get('histogram') or 0):+.2f}."
+        ),
+        (
+            f"3) 거래량: 5일 평균 대비 {_optional_float(daily.get('volume_ratio5')) or _optional_float(volume_flow.get('volume_ratio5')) or 0:.2f}배, "
+            f"20일 평균 대비 {_optional_float(daily.get('volume_ratio20')) or _optional_float(item.get('volume_ratio20')) or 0:.2f}배."
+        ),
+        (
+            f"4) 수급{f'({inv_source})' if inv_source else ''}: 외국인 {inv_foreign:+,.0f}주 / 기관 {inv_inst:+,.0f}주."
+            if inv_foreign is not None and inv_inst is not None
+            else "4) 수급: 확인 가능한 최신 투자자 수급이 부족합니다."
+        ),
+    ]
+
+    if ctx.get("minute_windows"):
+        lines.extend(["", "15시 이후 흐름"])
+        for win in ctx["minute_windows"][:4]:
+            lines.append(
+                f"- {win['start']}~{win['end']}: 고가 {_fmt_money(win.get('high'))}({win.get('high_time')}) "
+                f"/ 저가 {_fmt_money(win.get('low'))} / 종가 {_fmt_money(win.get('close'))} / 거래량 {win.get('volume', 0):,.0f}주"
+            )
+
+    lines.extend(
+        [
+            "",
+            "리스크",
+            f"- {html.escape(' / '.join(risk_warnings[:3]) if risk_warnings else '특이 경고 없음', quote=False)}",
+            f"- 20일 고점 {_fmt_money(daily.get('high20') or levels.get('resistance_20d_high'))}이 위쪽 매물 기준입니다.",
+            f"- 종가 위치: 당일 범위 상단 {(_optional_float(daily.get('close_position_pct')) or 0):.1f}% 지점.",
+            "",
+            "내일 기준",
+            f"- 평가 기준: {eval_window}, 10분 고가는 놓친 기회 지표로만 봅니다.",
+            f"- 비용 포함 손익분기 추정: {_fmt_money(breakeven)}",
+            f"- 추천가 기준 +3%: {_fmt_money(levels.get('target_3pct') or (recommend_price * 1.03 if recommend_price else None))}",
+            f"- 추천가 기준 +5%: {_fmt_money(levels.get('target_5pct') or (recommend_price * 1.05 if recommend_price else None))}",
+            f"- 방어선: 추천가 기준 -5% {_fmt_money(levels.get('stop_5pct') or (recommend_price * 0.95 if recommend_price else None))}",
+            "",
+            f"판단: {_buy_quality_text(recommend_price, buy, bucket)}",
+        ]
+    )
+
+    if ctx.get("errors"):
+        lines.append(f"조회 메모: {html.escape(' / '.join(str(x)[:60] for x in ctx['errors'][:2]), quote=False)}")
+    return "\n".join(lines)
+
+
+def _format_20h_recommendation_summary(items: list[dict], contexts: list[dict], *, rec_date_iso: str) -> str:
+    total = len(items)
+    main = sum(1 for x in items if str(x.get("bucket") or "").lower() == "main")
+    risk = total - main
+    confirmed = 0
+    seed = 0.0
+    slippages = []
+    rows = []
+    for item, ctx in zip(items, contexts):
+        code = _display_stock_code(item.get("stock_code"))
+        name = str(item.get("name") or code)
+        rec = _optional_float(item.get("entry_price_locked") or item.get("current_price") or item.get("close_price"))
+        buy = ctx.get("buy") or {}
+        avg = _optional_float(buy.get("avg_price"))
+        qty = _optional_float(buy.get("qty"))
+        if avg and qty:
+            confirmed += 1
+            seed += avg * qty
+            if rec:
+                slippages.append((avg - rec) / rec * 100.0)
+            rows.append(f"- {html.escape(name, quote=False)}: 매수 {_fmt_money(avg, decimals=2)} / {_fmt_qty(qty)}")
+        else:
+            rows.append(f"- {html.escape(name, quote=False)}: 매수 미확인")
+    avg_slip = sum(slippages) / len(slippages) if slippages else None
+    lines = [
+        f"📌 <b>[20:00 추천 상세 점검 요약]</b> {html.escape(rec_date_iso, quote=False)}",
+        f"추천 {total}종목: 메인 {main} / 위험 {risk}",
+        f"토스 매수 확인: {confirmed}/{total}",
+        f"투입 시드 확인분: {_fmt_money(seed)}",
+        f"평균 추천가 대비 매수 차이: {_fmt_pct(avg_slip)}",
+        "",
+    ]
+    lines.extend(rows)
+    return "\n".join(lines)
+
+
 async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
-    """20:00 — 15시 추천 종목 재점검(이슈/언급 체크)"""
+    """20:00 — 15시 추천 종목 상세 점검(실제 매수/종가/내일 기준)."""
     now = datetime.now(tz=_KST)
     if now.weekday() not in _WEEKDAYS or not is_market_day(now):
         return
@@ -1319,64 +1733,21 @@ async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
         _record_job_run("job_close_issue_check")
         return
 
-    medium_kw = {"유상증자", "실적", "공시", "수주", "소송", "조사", "압수수색", "감사의견", "배임", "횡령", "신규계약", "정정"}
-    negative_kw = {"하향", "악재", "적자", "감소", "중단", "리콜", "제재", "불성실", "연체", "미수금", "환불", "취소", "급락"}
-    def _summarize_mentions(news_items: list[dict]) -> str:
-        if not news_items:
-            return ""
-        titles = [str(n.get("title", "")).strip() for n in news_items if n.get("title")]
-        if not titles:
-            return ""
-        top = titles[:2]
-        if len(top) == 1:
-            return f"요약: {top[0][:80]}"
-        return f"요약: {top[0][:46]} / {top[1][:46]}"
-
-    lines = [f"🌃 <b>[20:00 장마감 재점검]</b> 15시 추천 {len(items)}종목", ""]
-    issue_cnt = 0
-    neutral_cnt = 0
-    for idx, s in enumerate(items, 1):
-        if idx > 1:
-            lines.append("────────────────────")
-        name = s.get("name", "")
-        theme = s.get("theme", "")
-        news_items = await _run_sync(_get_news_after_1530, name, theme)
-        tagged = []
-        for n in news_items[:8]:
-            title = n.get("title", "")
-            body = n.get("body", "")
-            text = f"{title} {body}"
-            if any(k in text for k in medium_kw) or any(k in text for k in negative_kw):
-                tagged.append(title[:80])
-        status = "이슈 없음"
-        if tagged:
-            issue_cnt += 1
-            status = "이슈 감지"
-        elif news_items:
-            # 키워드 매칭은 없지만, 언급 증가 자체는 참고 신호로 분리 표기
-            status = "언급 증가(중립)"
-            neutral_cnt += 1
-        tag = _market_tag(name, s.get("stock_code", ""), s)
-        lines.append(f"• <b>{tag} {name}</b>({s.get('stock_code','')}) — {status} / 15:30 이후 언급 {len(news_items)}건")
-        if tagged:
-            for t in tagged[:2]:
-                lines.append(f"   - {t}")
-        elif news_items:
-            for n in news_items[:2]:
-                lines.append(f"   - {(n.get('title','') or '')[:80]}")
-        mention_summary = _summarize_mentions(news_items)
-        if mention_summary:
-            lines.append(f"   - {mention_summary}")
-
-    lines.append("")
-    lines.append(
-        f"요약: 이슈 감지 {issue_cnt}종목 / 언급 증가(중립) {neutral_cnt}종목 / 무이슈 {len(items)-issue_cnt-neutral_cnt}종목"
+    items = _dedupe_stocks_by_code(items)
+    contexts: list[dict] = []
+    ok = await _send_with_plain_fallback(
+        f"🌙 <b>[20:00 추천 상세 점검]</b> {html.escape(key, quote=False)} 15시 추천 {len(items)}종목을 실제 매수/종가 기준으로 다시 봅니다.",
+        label="20:00 recommendation detail start",
     )
-    await _run_sync(send_message, "\n".join(lines))
-    try:
-        await _run_sync(send_message, _build_ops_summary_text())
-    except Exception as _ops_e:
-        logger.warning("운영 가드레일 요약 전송 실패: %s", _ops_e)
+    for idx, item in enumerate(items, 1):
+        detail_context = await _run_sync(_build_20h_recommendation_context, item, key)
+        contexts.append(detail_context)
+        text = _format_20h_recommendation_detail(item, detail_context, rec_date_iso=key, index=idx, total=len(items))
+        ok = bool(await _send_with_plain_fallback(text, label=f"20:00 recommendation detail {idx}")) and ok
+    summary = _format_20h_recommendation_summary(items, contexts, rec_date_iso=key)
+    ok = bool(await _send_with_plain_fallback(summary, label="20:00 recommendation detail summary")) and ok
+    if not ok:
+        logger.warning("20:00 추천 상세 점검 텔레그램 전송 중 일부 실패")
     _record_job_run("job_close_issue_check")
 
 
@@ -1627,6 +1998,7 @@ def setup_jobs(application):
         "오버나이트추천",
         "야간시그널탐지",
         "장마감재점검",
+        "20시추천상세점검",
         "월말리포트",
         "공휴일업데이트",
         "휴장일안내",
@@ -1663,7 +2035,7 @@ def setup_jobs(application):
     job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
     job_queue.run_daily(job_swing_recommendation_evening, time=time(19, 30, tzinfo=_KST), days=_WEEKDAYS, name="야간시그널탐지")
-    job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="장마감재점검")
+    job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="20시추천상세점검")
     job_queue.run_daily(job_month_end_report,     time=time(20, 0,  tzinfo=_KST), days=tuple(range(7)), name="월말리포트")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
@@ -1679,7 +2051,7 @@ def setup_jobs(application):
     logger.info(" - 14:50 뉴스 다이제스트")
     logger.info(" - 15:00 오버나이트 스윙 추천 (모든 승인 종목)")
     logger.info(" - 19:30 야간 시그널 탐지 (뉴스/지표/수급 종합 점수)")
-    logger.info(" - 20:00 장마감 재점검 (15시 추천 종목 이슈 확인)")
+    logger.info(" - 20:00 추천 상세 점검 (실제 매수/종가/내일 기준)")
     logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
     logger.info(" - 08:00~20:00 실시간 알림 (쇼트스퀴즈만 유지, 2분간격)")
     logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")

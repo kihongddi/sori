@@ -31,7 +31,7 @@ _ALL_JOBS = [
     ("job_news_digest", time(14, 50), "뉴스 다이제스트"),
     ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
     ("job_swing_recommendation_evening", time(19, 30), "야간 추천"),
-    ("job_close_issue_check", time(20, 0), "장마감 재점검"),
+    ("job_close_issue_check", time(20, 0), "20시 추천 상세 점검"),
     ("job_holiday_notice", time(20, 0), "휴장 안내"),
 ]
 _JOBS = [job for job in _ALL_JOBS if job[0] not in _DISABLED_JOBS]

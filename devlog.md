@@ -4,6 +4,50 @@
 
 ## 2026-06-18
 
+### 20시 추천 상세 점검 DM 신규 전환
+
+**변경 파일**
+- `news/scheduler.py` - 기존 20:00 장마감 이슈/언급 재점검 메시지를 버리고, 15시 추천 종목별 실제 매수·종가·분봉·수급·내일 기준선 상세 점검 DM으로 교체.
+- `boot_catchup.py` - 놓친 스케줄 복구 설명을 `20시 추천 상세 점검`으로 변경.
+- `tests/test_20h_recommendation_detail.py` - 20시 상세 점검 메시지 포맷, 추천가 대비 실제 매수 차이, 주문 ID 비노출, 매수 체결 필터링 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 삼영전자에 대해 대화창에서 받은 수준의 상세 분석을 매일 20시에 DM으로 받고 싶다고 요청했다.
+- 기존 20시 장마감 재점검은 15:30 이후 뉴스 언급/이슈 감지만 짧게 확인해서, 실제 매수 단가가 추천가보다 얼마나 비싼지와 내일 장 시작 대응 기준을 알려주지 못했다.
+- 새 20시 DM은 토스 공식 체결의 실제 매수 평균가를 사용해 추천가 대비 진입 품질을 보여주고, 종가·15시 이후 분봉·MA/거래량/수급·내일 손익분기와 목표/방어선을 한 종목씩 따로 보낸다.
+
+**리스크/롤백 포인트**
+- 토스 `CLOSED` 주문 조회가 실패하면 실제 매수 줄은 `미확인`으로 표시되고, 추천가/종가/차트 기준 분석만 전송된다.
+- 20시 메시지가 기존보다 길어졌으므로 텔레그램 전송 실패 시 `_send_with_plain_fallback()` 경로로 실패를 숨기지 않게 했다.
+- 기존 장마감 이슈/언급 체크가 필요해지면 `job_close_issue_check()` 본문을 이전 뉴스 언급 체크 방식으로 되돌리거나, 별도 잡으로 분리하면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_20h_recommendation_detail.py tests/test_scheduler_swing_verdict.py -q
+# 13 passed
+py -m py_compile news/scheduler.py boot_catchup.py
+# OK
+py -m pytest -q
+# 144 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- news/scheduler.py boot_catchup.py tests/test_20h_recommendation_detail.py
+# OK
+git diff --check
+# 기존 무관 파일 data/backtest_compare_2025-01-01_2026-05-20.json 공백 문제로 실패
+```
+
+**Handoff**
+- **Done**: 20:00 잡을 새 추천 상세 점검 DM으로 전환했다. 종목별로 실제 매수 평균가, 추천가 대비 차이, 15시 이후 분봉, 수급, 내일 첫 체결/첫 1분봉 기준선과 손익분기/목표/방어선을 보낸다.
+- **Not done**: 기존 20시 뉴스 이슈/언급 체크는 별도 기능으로 보존하지 않았다. 사용자가 버리라고 했으므로 20시 기본 흐름에서는 제거했다.
+- **Next top 3**: 혼합형 엔진을 장 시작 즉시 매도 기준으로 재백테스트 / 20시 DM을 오늘 운영 봇에서 실제 수신 확인 / 실제 매수·매도 체결 누적 표본으로 진입 슬리피지 기준 재조정.
+
+---
+
+## 2026-06-18
+
 ### 종가베팅 엔진 400일 워크포워드 비교 보고서
 
 **변경 파일**
