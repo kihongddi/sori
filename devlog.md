@@ -4,6 +4,52 @@
 
 ## 2026-06-18
 
+### 종가베팅 엔진 400일 워크포워드 비교 보고서
+
+**변경 파일**
+- `stock/overnight_engine_compare.py` - 기존 엔진과 새 `overnight_edge_score` 엔진을 같은 후보군에서 비교하는 400일 워크포워드 러너 추가
+- `archive/tools/overnight_engine_compare.py` - 명령줄 실행 도구 추가
+- `tests/test_overnight_engine_compare.py` - 새 엔진/기존 엔진 선발 분기와 보고서 렌더링 테스트 추가
+- `stock/data.py` - 오래된 `as_of` 날짜도 필요한 만큼 일봉을 가져올 수 있도록 조회 범위 계산 보강
+- `docs/overnight_engine_compare_400d_2026-06-18.md` - 2025-05-14~2026-06-17 400일 비교 보고서 작성
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 요청한 대로 Toss API/NXT 평가창을 활용해 기존 추천 엔진과 새 종가베팅 기대값 엔진의 수익률을 비교해야 했다.
+- 2025-01-01 전체 구간은 과거 일봉 범위와 API 호출량 문제가 있어, 사용자 지시에 따라 우선 최근 400일 범위로 제한했다.
+- 같은 후보군에서 두 엔진이 각각 고른 종목만 비교해야 “엔진 차이”를 볼 수 있으므로, 저장 추천 JSON 재사용 방식이 아니라 후보군 재선별 비교 러너를 따로 만들었다.
+- 결과상 새 엔진은 -5% 터치율을 기존 16.56%에서 8.33%로 줄였지만 평균 수익률은 +2.33%에서 +1.60%로 낮아져, 현재 임계값이 너무 방어적이라는 결론을 보고서에 남겼다.
+
+**리스크/롤백 포인트**
+- `stock/data.py`의 `get_ohlcv_as_of()` 조회 범위 보강은 과거 워크포워드에는 필요하지만, 장기 구간 실행 시 데이터 호출량이 늘 수 있다. 문제 시 해당 함수의 `requested_days` 계산을 기존 `min(lookback + 250, 400)` 방식으로 되돌리면 된다.
+- `data/overnight_engine_compare_2025-05-14_2026-06-17.*` 원본 산출물은 로컬 data 폴더에만 남겼고, 커밋에는 요약 문서만 포함한다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m py_compile stock\data.py stock\overnight_engine_compare.py archive\tools\overnight_engine_compare.py tests\test_overnight_engine_compare.py
+# OK
+py -m pytest tests/test_overnight_engine_compare.py tests/test_stock_data_nxt.py tests/test_walkforward_daily_swing.py -q
+# 12 passed
+py archive/tools/overnight_engine_compare.py --since 2025-05-14 --until 2026-06-18 --universe-size 200 --max-scan 140 --max-candidates 45 --out-dir data --checkpoint data/overnight_engine_compare_2025-05-14_2026-06-18_checkpoint.json
+# 저장: data/overnight_engine_compare_2025-05-14_2026-06-17.json / .md
+# 기존 엔진: 767건 평가, 승률 83.18%, 평균 +2.329%, -5% 터치 16.56%
+# 새 엔진: 744건 평가, 승률 83.60%, 평균 +1.6038%, -5% 터치 8.33%
+py -m pytest -q
+# 141 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 400일 범위 기존 엔진 vs 새 종가베팅 기대값 엔진 비교 러너를 만들고 실행했다. 보고서상 새 엔진은 손실 방어는 좋아졌지만 큰 수익 꼬리를 지나치게 줄인 것으로 확인했다.
+- **Not done**: 2025-01-01부터 전체 구간 재실행은 이번 요청에서 보류했다. 기존 점수와 새 점수를 섞은 혼합형 엔진은 아직 구현하지 않았다.
+- **Next top 3**: 혼합형 최종 점수 테스트 / NXT와 KRX 임계값 분리 / -5% 터치율 10% 안팎을 유지하면서 평균 수익률 회복하는 파라미터 탐색.
+
+---
+
+## 2026-06-18
+
 ### 종가베팅 추천 알고리즘 실제 체결 기준 1차 보정
 
 **변경 파일**

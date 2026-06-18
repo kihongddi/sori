@@ -370,7 +370,14 @@ def get_ohlcv_as_of(code: str, as_of: date, *, lookback: int = 120) -> pd.DataFr
     walk-forward 시뮬에서 '그날 장 마감 시점'까지의 데이터만 쓰기 위함.
     """
     code6 = _norm_stk_cd(code)
-    df = get_ohlcv(code6, days=min(lookback + 250, 400))
+    today = datetime.now().date()
+    days_to_as_of = max(0, (today - as_of).days)
+    requested_days = max(lookback + 250, days_to_as_of + lookback + 45)
+    try:
+        max_days = max(400, int(os.environ.get("SORI_OHLCV_ASOF_MAX_DAYS", "900")))
+    except Exception:
+        max_days = 900
+    df = get_ohlcv(code6, days=min(requested_days, max_days))
     if df is None or df.empty:
         return pd.DataFrame()
 
