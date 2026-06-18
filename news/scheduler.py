@@ -281,6 +281,88 @@ def _extract_reject_reason(report: str) -> str:
     return f"{verdict_line}\n\n{reason_body}" if reason_body else verdict_line
 
 
+_PROMPT_LEAK_PATTERNS = (
+    "한자",
+    "漢字",
+    "chinese",
+    "english",
+    "do not",
+    "don't",
+    "system instruction",
+    "system prompt",
+    "as an ai",
+    "rules",
+    "rule:",
+    "must not",
+    "절대 사용",
+    "작성하세요",
+    "답변해",
+)
+
+
+def _strip_prompt_leak_lines(text: str) -> str:
+    """AI가 내부 작성 규칙을 본문에 섞어 보내는 경우 전송 전에 제거한다."""
+    kept: list[str] = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        lower = line.lower()
+        if any(token in lower for token in _PROMPT_LEAK_PATTERNS):
+            continue
+        kept.append(raw)
+    return "\n".join(kept).strip()
+
+
+def _compact_swing_report(raw_report: str) -> str:
+    """15시 추천 DM용 AI 리포트 압축. 내부 지시문 누출 줄은 제거한다."""
+    text = _strip_prompt_leak_lines(raw_report)
+    if not text:
+        return ""
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return text[:600]
+
+    verdict = re.sub(r"\s+", " ", lines[0])[:120]
+    points: list[str] = []
+    for ln in lines[1:]:
+        if ln.startswith(("1.", "2.", "3.", "4.", "##", "---")):
+            continue
+        clean = ln.lstrip("-• ").strip()
+        if not clean:
+            continue
+        clean = re.sub(r"\s+", " ", clean)
+        points.append(clean[:90])
+        if len(points) >= 3:
+            break
+
+    body = "\n".join(f"• {p}" for p in points) if points else "• 핵심 근거 요약 생성 실패"
+    return f"{verdict}\n{body}"
+
+
+def _compact_swing_reject_reason(raw_reason: str) -> str:
+    """15시 AI 보류 사유 압축. 내부 지시문 누출 줄은 제거한다."""
+    text = _strip_prompt_leak_lines(raw_reason)
+    if not text:
+        return "AI 보류 사유 요약 생성 실패"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return text[:500]
+    head = re.sub(r"\s+", " ", lines[0])[:120]
+    points: list[str] = []
+    for ln in lines[1:]:
+        clean = ln.lstrip("-• ").strip()
+        if not clean:
+            continue
+        clean = re.sub(r"\s+", " ", clean)
+        points.append(clean[:90])
+        if len(points) >= 3:
+            break
+    body = "\n".join(f"• {p}" for p in points) if points else "• 상세 사유 없음"
+    return f"{head}\n{body}"
+
+
 async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
     """
     매일 07:00 — 아침 뉴스 요약
@@ -815,52 +897,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 """
                 가독성 개선: 요약 우선 전송.
                 """
-                text = str(raw_report or "").strip()
-                if not text:
-                    return ""
-
-                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-                if not lines:
-                    return text[:600]
-
-                verdict = re.sub(r"\s+", " ", lines[0])[:120]
-                points: list[str] = []
-                for ln in lines[1:]:
-                    if ln.startswith(("1.", "2.", "3.", "4.", "##", "---")):
-                        continue
-                    clean = ln.lstrip("-• ").strip()
-                    if not clean:
-                        continue
-                    clean = re.sub(r"\s+", " ", clean)
-                    points.append(clean[:90])
-                    if len(points) >= 3:
-                        break
-
-                body = "\n".join(f"• {p}" for p in points) if points else "• 핵심 근거 요약 생성 실패"
-                return f"{verdict}\n{body}"
+                return _compact_swing_report(raw_report)
 
             def _compact_reject_reason(raw_reason: str) -> str:
                 """
                 보류 사유를 짧게 요약해 메시지 잘림 방지.
                 """
-                text = str(raw_reason or "").strip()
-                if not text:
-                    return "AI 보류 사유 요약 생성 실패"
-                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-                if not lines:
-                    return text[:500]
-                head = re.sub(r"\s+", " ", lines[0])[:120]
-                points: list[str] = []
-                for ln in lines[1:]:
-                    clean = ln.lstrip("-• ").strip()
-                    if not clean:
-                        continue
-                    clean = re.sub(r"\s+", " ", clean)
-                    points.append(clean[:90])
-                    if len(points) >= 3:
-                        break
-                body = "\n".join(f"• {p}" for p in points) if points else "• 상세 사유 없음"
-                return f"{head}\n{body}"
+                return _compact_swing_reject_reason(raw_reason)
 
             try:
                 # DM/AI/DB가 같은 숫자를 쓰도록: 당일 15:00 가격으로 고정 갱신

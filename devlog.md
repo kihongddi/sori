@@ -4,6 +4,52 @@
 
 ## 2026-06-18
 
+### 15시 AI 규칙 문구 누출 차단과 20시 상세 DM 재전송
+
+**변경 파일**
+- `news/scheduler.py` - 15시 추천 AI 리포트 압축 전에 내부 작성 규칙/프롬프트 누출 문장을 제거하는 필터 추가. 기존 중첩 압축 로직을 테스트 가능한 모듈 함수로 분리.
+- `stock/analyzer.py` - AI 시스템 프롬프트에서 눈에 띄는 `한자(漢字)` 금지 표현을 제거하고, 내부 작성 지침을 본문에 출력하지 말라는 문장으로 교체.
+- `tests/test_swing_prompt_leak_filter.py` - `Do not use Chinese characters`, `system instruction` 같은 문장이 AI 결과에 섞여도 15시 DM 압축 결과에서 제거되는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 15시 종목 추천 DM에 영어 내부 규칙 문구가 한 번 섞여 보였다는 사용자 제보가 있었다.
+- 원인은 AI에게 주는 내부 지시문이 모델 출력으로 새어 나온 가능성이 가장 높다. 특히 기존 프롬프트의 `한자(漢字)` 표현이 그대로 노출될 여지가 있었다.
+- 20시에는 새 `추천 상세 점검` DM이 와야 했지만, 운영 봇 프로세스가 오전 8시에 시작되어 오후 패치 전 코드를 메모리에 들고 있어 예전 `장마감 재점검` 메시지가 전송됐다.
+
+**리스크/롤백 포인트**
+- 누출 필터는 `한자`, `Chinese`, `Do not`, `system instruction` 등 내부 규칙성 문장을 줄 단위로 제거한다. 정상 분석 문장이 과하게 제거되면 `_PROMPT_LEAK_PATTERNS` 목록을 줄이면 된다.
+- 20시 상세 DM은 새 코드 경로로 수동 재전송했고, `start/detail/summary` 모두 전송 성공을 확인했다.
+- 향후 같은 현상을 막으려면 패치 후 운영 봇 재시작이 필요하다. 오전부터 떠 있던 구버전 봇 프로세스는 새 코드 커밋 후 재시작한다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_swing_prompt_leak_filter.py tests/test_20h_recommendation_detail.py tests/test_scheduler_swing_verdict.py -q
+# 15 passed
+py -m py_compile news/scheduler.py stock/analyzer.py tests/test_swing_prompt_leak_filter.py
+# OK
+py -m pytest -q
+# 151 passed
+py main.py --test
+# 테스트 완료
+py - <<'PY'
+# 20시 상세 점검 수동 재전송 스크립트 실행
+# start_ok True / detail_ok 1 True / summary_ok True
+PY
+git diff --check -- news/scheduler.py stock/analyzer.py tests/test_swing_prompt_leak_filter.py
+# OK
+```
+
+**Handoff**
+- **Done**: 15시 AI 규칙 문구 누출 필터, 프롬프트 문구 완화, 테스트 추가, 오늘 20시 상세 DM 수동 재전송을 완료했다.
+- **Not done**: 15시 추천 로직 자체나 종목 선별 기준은 변경하지 않았다.
+- **Next top 3**: 운영 봇 재시작 / 내일 15시 DM에 규칙 문구가 다시 섞이는지 확인 / 내일 20시 새 상세 DM이 자동으로 오는지 확인.
+
+---
+
+## 2026-06-18
+
 ### 종가베팅 비교 엔진 성능 최적화
 
 **변경 파일**
