@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from datetime import date, datetime, time as dt_time, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -46,6 +47,28 @@ NEW_MAIN_STRONG_MAX_DAILY_GAIN = 18.0
 NEW_MAIN_MIN_OVERNIGHT_SCORE = 60.0
 NEW_MAIN_MIN_VOLUME_RATIO = 1.0
 
+MIXED_MAX_RECOMMENDATIONS = 3
+MIXED_LEGACY_WEIGHT = 0.45
+MIXED_EDGE_WEIGHT = 0.55
+MIXED_MIN_RECOMMEND_SCORE_KRX = 48.0
+MIXED_MIN_RECOMMEND_SCORE_NXT = 46.0
+MIXED_MAIN_SCORE_THRESHOLD_KRX = 57.0
+MIXED_MAIN_SCORE_THRESHOLD_NXT = 54.0
+MIXED_MAIN_STRONG_SCORE_THRESHOLD_KRX = 65.0
+MIXED_MAIN_STRONG_SCORE_THRESHOLD_NXT = 64.0
+MIXED_MAIN_MAX_DAILY_GAIN_KRX = 14.0
+MIXED_MAIN_MAX_DAILY_GAIN_NXT = 18.0
+MIXED_MAIN_STRONG_MAX_DAILY_GAIN_KRX = 18.0
+MIXED_MAIN_STRONG_MAX_DAILY_GAIN_NXT = 24.0
+MIXED_MIN_EDGE_FOR_MAIN_KRX = 50.0
+MIXED_MIN_EDGE_FOR_MAIN_NXT = 48.0
+MIXED_DAY_GAIN_PENALTY_AFTER_KRX = 10.0
+MIXED_DAY_GAIN_PENALTY_AFTER_NXT = 16.0
+MIXED_DAY_GAIN_PENALTY_PER_PCT_KRX = 1.2
+MIXED_DAY_GAIN_PENALTY_PER_PCT_NXT = 0.8
+MIXED_MAIN_MIN_VOLUME_RATIO_KRX = 0.9
+MIXED_MAIN_MIN_VOLUME_RATIO_NXT = 0.7
+
 MIN_TRADING_VALUE = 5_000_000_000
 _ENTRY_PROXY_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
 _WINDOW_CACHE: dict[tuple[str, str, str], dict | None] = {}
@@ -78,6 +101,10 @@ def _score(row: dict, field: str) -> float:
             raw = row.get("overnight_edge_score")
             if raw is None:
                 raw = (row.get("score_breakdown") or {}).get("overnight_edge", {}).get("total")
+        elif field == "mixed_score":
+            raw = row.get("mixed_score")
+            if raw is None:
+                raw = row.get("mixed_raw_score")
         else:
             raw = row.get(field)
         return float(raw or 0.0)
@@ -131,6 +158,175 @@ def _bad_news(row: dict) -> bool:
             "파산",
         )
     )
+
+
+@lru_cache(maxsize=4096)
+def _cached_is_nxt_eligible(code: str) -> bool:
+    try:
+        return bool(is_nxt_eligible(_norm_stk_cd(code)))
+    except Exception:
+        return False
+
+
+def _market_tag_for_selection(row: dict, rec_date: date | None = None) -> str:
+    if rec_date and rec_date < NXT_LAUNCH_DATE:
+        return "[KRX]"
+    hours = row.get("trading_hours") if isinstance(row.get("trading_hours"), dict) else {}
+    if "nxt" in hours:
+        return "[NXT]" if bool(hours.get("nxt")) else "[KRX]"
+    code = _norm_stk_cd(str(row.get("stock_code") or ""))
+    if code and _cached_is_nxt_eligible(code):
+        return "[NXT]"
+    return "[KRX]"
+
+
+def _mixed_default_params() -> dict:
+    return {
+        "legacy_weight": MIXED_LEGACY_WEIGHT,
+        "edge_weight": MIXED_EDGE_WEIGHT,
+        "krx": {
+            "min_recommend_score": MIXED_MIN_RECOMMEND_SCORE_KRX,
+            "main_score_threshold": MIXED_MAIN_SCORE_THRESHOLD_KRX,
+            "main_strong_score_threshold": MIXED_MAIN_STRONG_SCORE_THRESHOLD_KRX,
+            "main_max_daily_gain": MIXED_MAIN_MAX_DAILY_GAIN_KRX,
+            "main_strong_max_daily_gain": MIXED_MAIN_STRONG_MAX_DAILY_GAIN_KRX,
+            "min_edge_for_main": MIXED_MIN_EDGE_FOR_MAIN_KRX,
+            "day_gain_penalty_after": MIXED_DAY_GAIN_PENALTY_AFTER_KRX,
+            "day_gain_penalty_per_pct": MIXED_DAY_GAIN_PENALTY_PER_PCT_KRX,
+            "main_min_volume_ratio": MIXED_MAIN_MIN_VOLUME_RATIO_KRX,
+        },
+        "nxt": {
+            "min_recommend_score": MIXED_MIN_RECOMMEND_SCORE_NXT,
+            "main_score_threshold": MIXED_MAIN_SCORE_THRESHOLD_NXT,
+            "main_strong_score_threshold": MIXED_MAIN_STRONG_SCORE_THRESHOLD_NXT,
+            "main_max_daily_gain": MIXED_MAIN_MAX_DAILY_GAIN_NXT,
+            "main_strong_max_daily_gain": MIXED_MAIN_STRONG_MAX_DAILY_GAIN_NXT,
+            "min_edge_for_main": MIXED_MIN_EDGE_FOR_MAIN_NXT,
+            "day_gain_penalty_after": MIXED_DAY_GAIN_PENALTY_AFTER_NXT,
+            "day_gain_penalty_per_pct": MIXED_DAY_GAIN_PENALTY_PER_PCT_NXT,
+            "main_min_volume_ratio": MIXED_MAIN_MIN_VOLUME_RATIO_NXT,
+        },
+    }
+
+
+def _mixed_market_params(params: dict, market_tag: str) -> dict:
+    key = "nxt" if market_tag == "[NXT]" else "krx"
+    merged = _mixed_default_params()[key]
+    merged.update((params or {}).get(key) or {})
+    return merged
+
+
+def _mixed_raw_score(row: dict, params: dict | None = None) -> float:
+    params = params or _mixed_default_params()
+    legacy_w = float(params.get("legacy_weight", MIXED_LEGACY_WEIGHT))
+    edge_w = float(params.get("edge_weight", MIXED_EDGE_WEIGHT))
+    total_w = legacy_w + edge_w
+    if total_w <= 0:
+        legacy_w, edge_w, total_w = MIXED_LEGACY_WEIGHT, MIXED_EDGE_WEIGHT, 1.0
+    legacy = _score(row, "legacy_screen_score")
+    edge = _score(row, "overnight_edge_score")
+    return (legacy * legacy_w + edge * edge_w) / total_w
+
+
+def _mixed_day_gain_penalty(row: dict, params: dict | None = None, *, rec_date: date | None = None) -> float:
+    market_tag = _market_tag_for_selection(row, rec_date)
+    market_params = _mixed_market_params(params or {}, market_tag)
+    stock_gain = float(row.get("stock_diff") or 0.0)
+    after = float(market_params.get("day_gain_penalty_after", 999.0))
+    per_pct = float(market_params.get("day_gain_penalty_per_pct", 0.0))
+    return max(0.0, stock_gain - after) * per_pct
+
+
+def _prepare_mixed_row(row: dict, params: dict | None = None, *, rec_date: date | None = None) -> dict:
+    params = params or _mixed_default_params()
+    item = dict(row)
+    market_tag = _market_tag_for_selection(item, rec_date)
+    raw = _mixed_raw_score(item, params)
+    penalty = _mixed_day_gain_penalty(item, params, rec_date=rec_date)
+    item["mixed_market_tag"] = market_tag
+    item["mixed_raw_score"] = round(raw, 4)
+    item["mixed_day_gain_penalty"] = round(penalty, 4)
+    item["mixed_score"] = round(raw - penalty, 4)
+    return item
+
+
+def _mixed_main_decision(row: dict, params: dict | None = None, *, rec_date: date | None = None) -> tuple[bool, str, list[str]]:
+    params = params or _mixed_default_params()
+    item = _prepare_mixed_row(row, params, rec_date=rec_date)
+    market_tag = item.get("mixed_market_tag") or _market_tag_for_selection(item, rec_date)
+    market_params = _mixed_market_params(params, market_tag)
+    score_total = _score(item, "mixed_score")
+    edge_score = _score(item, "overnight_edge_score")
+    stock_gain = float(item.get("stock_diff") or 0.0)
+    above_ma5 = bool(item.get("above_ma5", True))
+    overnight_verdict = str(item.get("overnight_verdict") or "")
+    overnight_score = float(item.get("overnight_score") or 0.0)
+    volume_ratio = float(item.get("volume_ratio20") or 0.0)
+
+    base_ok = (
+        score_total >= float(market_params.get("main_score_threshold", MIXED_MAIN_SCORE_THRESHOLD_KRX))
+        and edge_score >= float(market_params.get("min_edge_for_main", MIXED_MIN_EDGE_FOR_MAIN_KRX))
+        and stock_gain <= float(market_params.get("main_max_daily_gain", MIXED_MAIN_MAX_DAILY_GAIN_KRX))
+        and volume_ratio >= float(market_params.get("main_min_volume_ratio", MIXED_MAIN_MIN_VOLUME_RATIO_KRX))
+        and above_ma5
+        and not any(token in overnight_verdict for token in ("위험", "보류", "데이터"))
+        and overnight_score >= OLD_MAIN_MIN_OVERNIGHT_SCORE
+    )
+    if base_ok:
+        return True, "mixed_basic", [
+            f"mixed {score_total:.1f}",
+            f"legacy {_score(item, 'legacy_screen_score'):.1f}",
+            f"edge {edge_score:.1f}",
+            f"{market_tag} profile",
+        ]
+
+    warnings = [str(x) for x in (item.get("risk_warnings") or []) if str(x).strip()]
+    trading_value = int(item.get("trading_value") or 0)
+    inv_foreign = int(item.get("inv_foreign") or 0)
+    inv_inst = int(item.get("inv_inst") or 0)
+
+    blockers: list[str] = []
+    if bool(item.get("is_sanghan")) or any("?곹븳媛 援ш컙" in w for w in warnings):
+        blockers.append("?곹븳媛 援ш컙")
+    if not above_ma5:
+        blockers.append("5?쇱꽑 ?댄깉")
+    if trading_value < MIN_TRADING_VALUE:
+        blockers.append(f"嫄곕옒?湲?遺議?({trading_value // 100_000_000}??")
+    if volume_ratio < float(market_params.get("main_min_volume_ratio", MIXED_MAIN_MIN_VOLUME_RATIO_KRX)):
+        blockers.append(f"嫄곕옒??遺議?({volume_ratio:.2g}諛?)")
+    if inv_foreign < 0 and inv_inst < 0:
+        blockers.append("?몄씤+湲곌? ?숈떆留ㅻ룄")
+    if _bad_news(item):
+        blockers.append("?낆옱 ?댁뒪")
+    if "데이터" in overnight_verdict:
+        blockers.append("기술 데이터 부족")
+
+    strong_ok = (
+        not blockers
+        and score_total >= float(market_params.get("main_strong_score_threshold", MIXED_MAIN_STRONG_SCORE_THRESHOLD_KRX))
+        and edge_score >= float(market_params.get("min_edge_for_main", MIXED_MIN_EDGE_FOR_MAIN_KRX))
+        and stock_gain <= float(market_params.get("main_strong_max_daily_gain", MIXED_MAIN_STRONG_MAX_DAILY_GAIN_KRX))
+        and overnight_score >= OLD_MAIN_MIN_OVERNIGHT_SCORE
+    )
+    if strong_ok:
+        return True, "mixed_strong", [
+            f"mixed {score_total:.1f}",
+            f"day gain {stock_gain:+.1f}%",
+            f"edge {edge_score:.1f}",
+            f"{market_tag} profile",
+        ]
+
+    notes: list[str] = []
+    if score_total < float(market_params.get("main_score_threshold", MIXED_MAIN_SCORE_THRESHOLD_KRX)):
+        notes.append(f"혼합 메인 점수 미달 ({score_total:.1f}점)")
+    if edge_score < float(market_params.get("min_edge_for_main", MIXED_MIN_EDGE_FOR_MAIN_KRX)):
+        notes.append(f"종가베팅 방어 점수 미달 ({edge_score:.1f}점)")
+    if stock_gain > float(market_params.get("main_strong_max_daily_gain", MIXED_MAIN_STRONG_MAX_DAILY_GAIN_KRX)):
+        notes.append(f"{market_tag} 당일 +{stock_gain:.1f}% 급등")
+    if item.get("mixed_day_gain_penalty"):
+        notes.append(f"당일 상승 감점 -{float(item.get('mixed_day_gain_penalty') or 0):.1f}")
+    notes.extend(blockers)
+    return False, "mixed_risk", list(dict.fromkeys(notes))
 
 
 def _old_main_decision(row: dict) -> tuple[bool, str, list[str]]:
@@ -421,6 +617,94 @@ def select_new_engine(rows: list[dict]) -> list[dict]:
     return out
 
 
+def select_mixed_engine(
+    rows: list[dict],
+    *,
+    rec_date: date | None = None,
+    params: dict | None = None,
+    engine: str = "mixed",
+    label: str = "혼합형 엔진",
+) -> list[dict]:
+    params = params or _mixed_default_params()
+    main_pool: list[dict] = []
+    risk_pool: list[dict] = []
+    for row in rows:
+        item = _prepare_mixed_row(row, params, rec_date=rec_date)
+        market_tag = item.get("mixed_market_tag") or _market_tag_for_selection(item, rec_date)
+        market_params = _mixed_market_params(params, market_tag)
+        if _score(item, "mixed_score") < float(market_params.get("min_recommend_score", MIXED_MIN_RECOMMEND_SCORE_KRX)):
+            continue
+        ok, reason, notes = _mixed_main_decision(item, params, rec_date=rec_date)
+        item["engine_bucket"] = "main" if ok else "risk"
+        item["engine_reason"] = reason
+        item["engine_notes"] = notes
+        if ok:
+            main_pool.append(item)
+        else:
+            risk_pool.append(item)
+
+    main_pool.sort(key=lambda x: _score(x, "mixed_score"), reverse=True)
+    risk_pool.sort(key=lambda x: _score(x, "mixed_score"), reverse=True)
+
+    selected = _select_with_theme_diversify_by_score(
+        main_pool,
+        min(1, MIXED_MAX_RECOMMENDATIONS) if main_pool else 0,
+        "mixed_score",
+    )
+    remaining = max(0, MIXED_MAX_RECOMMENDATIONS - len(selected))
+    selected += _select_with_theme_diversify_by_score(risk_pool, remaining, "mixed_score")
+
+    if len(selected) < MIXED_MAX_RECOMMENDATIONS:
+        used = {(_norm_stk_cd(x.get("stock_code")), str(x.get("name") or "")) for x in selected}
+        fill_pool = [
+            x
+            for x in (main_pool + risk_pool)
+            if (_norm_stk_cd(x.get("stock_code")), str(x.get("name") or "")) not in used
+        ]
+        fill_pool.sort(key=lambda x: _score(x, "mixed_score"), reverse=True)
+        selected += _select_with_theme_diversify_by_score(
+            fill_pool,
+            MIXED_MAX_RECOMMENDATIONS - len(selected),
+            "mixed_score",
+        )
+
+    out = []
+    for item in selected[:MIXED_MAX_RECOMMENDATIONS]:
+        row = dict(item)
+        row["engine"] = engine
+        row["engine_label"] = label
+        row["selection_score_type"] = "mixed_score"
+        row["selection_score"] = round(_score(row, "mixed_score"), 4)
+        row["mixed_params"] = {
+            "legacy_weight": params.get("legacy_weight"),
+            "edge_weight": params.get("edge_weight"),
+            "profile": "nxt" if row.get("mixed_market_tag") == "[NXT]" else "krx",
+        }
+        out.append(row)
+    return out
+
+
+def mixed_grid_param_sets() -> list[dict]:
+    """Small grid for preserving legacy upside while keeping overnight-edge risk filters."""
+    out: list[dict] = []
+    for legacy_weight, edge_weight in ((0.35, 0.65), (0.45, 0.55), (0.55, 0.45)):
+        for penalty_profile, krx_penalty, nxt_penalty in (
+            ("soft", 0.8, 0.5),
+            ("base", MIXED_DAY_GAIN_PENALTY_PER_PCT_KRX, MIXED_DAY_GAIN_PENALTY_PER_PCT_NXT),
+        ):
+            base = _mixed_default_params()
+            base["legacy_weight"] = legacy_weight
+            base["edge_weight"] = edge_weight
+            base["grid_id"] = (
+                f"lw{int(legacy_weight * 100)}_ew{int(edge_weight * 100)}_"
+                f"{penalty_profile}"
+            )
+            base["krx"]["day_gain_penalty_per_pct"] = krx_penalty
+            base["nxt"]["day_gain_penalty_per_pct"] = nxt_penalty
+            out.append(base)
+    return out
+
+
 def _market_tag_for_row(row: dict, rec_date: date) -> str:
     code = _norm_stk_cd(str(row.get("stock_code") or ""))
     if rec_date < NXT_LAUNCH_DATE:
@@ -428,11 +712,8 @@ def _market_tag_for_row(row: dict, rec_date: date) -> str:
     hours = row.get("trading_hours") if isinstance(row.get("trading_hours"), dict) else {}
     if bool(hours.get("nxt")):
         return "[NXT]"
-    try:
-        if code and is_nxt_eligible(code):
-            return "[NXT]"
-    except Exception:
-        pass
+    if code and _cached_is_nxt_eligible(code):
+        return "[NXT]"
     return "[KRX]"
 
 
@@ -546,6 +827,7 @@ def evaluate_pick(row: dict, rec_date: date) -> dict:
         return base
 
     sell_price = float(window.get("sell_window_high") or 0.0)
+    start_price = float(window.get("start_price") or 0.0)
     window_high = float(window.get("window_high") or sell_price)
     window_low = float(window.get("window_low") or sell_price)
     if sell_price <= 0:
@@ -553,6 +835,7 @@ def evaluate_pick(row: dict, rec_date: date) -> dict:
         return base
 
     return_pct = round((sell_price - entry) / entry * 100.0, 4)
+    open_return_pct = round((start_price - entry) / entry * 100.0, 4) if start_price > 0 else None
     max_pct = round((window_high - entry) / entry * 100.0, 4)
     min_pct = round((window_low - entry) / entry * 100.0, 4)
     base.update(
@@ -560,12 +843,15 @@ def evaluate_pick(row: dict, rec_date: date) -> dict:
             "status": "evaluated",
             "eval_window": window.get("eval_window") or ("08:00~08:10" if market_tag == "[NXT]" else "09:00~09:10"),
             "sell_price": sell_price,
+            "open_price": start_price or None,
             "sell_hhmm": f"{int(window.get('sell_high_hh') or 0):02d}:{int(window.get('sell_high_mm') or 0):02d}",
             "window_high": window_high,
             "window_low": window_low,
             "window_volume": float(window.get("window_volume") or 0.0),
             "sell_window_volume": float(window.get("sell_window_volume") or 0.0),
             "return_pct": return_pct,
+            "open_return_pct": open_return_pct,
+            "open_outcome": "승" if open_return_pct is not None and open_return_pct > 0 else "패" if open_return_pct is not None else "보류",
             "max_pct": max_pct,
             "min_pct": min_pct,
             "outcome": "승" if return_pct > 0 else "패",
@@ -590,7 +876,10 @@ def _engine_stats(rows: list[dict]) -> dict:
             "loss_count": 0,
             "win_rate_pct": 0.0,
             "avg_return_pct": 0.0,
+            "avg_open_return_pct": 0.0,
             "median_return_pct": 0.0,
+            "open_win_rate_pct": 0.0,
+            "open_evaluated_count": 0,
             "cumulative_simple_return_pct": 0.0,
             "hit_3pct_rate_pct": 0.0,
             "hit_5pct_rate_pct": 0.0,
@@ -602,10 +891,13 @@ def _engine_stats(rows: list[dict]) -> dict:
             "entry_fallback_count": 0,
         }
     returns = sorted(float(r.get("return_pct") or 0.0) for r in evaluated)
+    open_returns = sorted(float(r.get("open_return_pct")) for r in evaluated if r.get("open_return_pct") is not None)
     mid = len(returns) // 2
     median = returns[mid] if len(returns) % 2 else (returns[mid - 1] + returns[mid]) / 2.0
     wins = sum(1 for r in evaluated if r.get("outcome") == "승")
+    open_wins = sum(1 for r in evaluated if r.get("open_return_pct") is not None and float(r.get("open_return_pct") or 0.0) > 0)
     n = len(evaluated)
+    open_n = len(open_returns)
     return {
         "pick_count": len(rows),
         "evaluated_count": n,
@@ -614,7 +906,10 @@ def _engine_stats(rows: list[dict]) -> dict:
         "loss_count": n - wins,
         "win_rate_pct": round(wins / n * 100.0, 2),
         "avg_return_pct": round(sum(returns) / n, 4),
+        "avg_open_return_pct": round(sum(open_returns) / open_n, 4) if open_n else 0.0,
         "median_return_pct": round(median, 4),
+        "open_win_rate_pct": round(open_wins / open_n * 100.0, 2) if open_n else 0.0,
+        "open_evaluated_count": open_n,
         "cumulative_simple_return_pct": round(sum(returns), 4),
         "hit_3pct_rate_pct": round(sum(1 for r in evaluated if r.get("hit_3pct")) / n * 100.0, 2),
         "hit_5pct_rate_pct": round(sum(1 for r in evaluated if r.get("hit_5pct")) / n * 100.0, 2),
@@ -634,17 +929,78 @@ def _group_stats(rows: list[dict], key: str) -> dict:
     return {k: _engine_stats(v) for k, v in sorted(out.items())}
 
 
-def _load_checkpoint(path: Path) -> tuple[list[dict], list[dict], set[str]]:
+def _grid_objective(stats: dict, legacy_stats: dict, new_stats: dict) -> dict:
+    legacy_hit3 = float(legacy_stats.get("hit_3pct_rate_pct") or 0.0)
+    legacy_avg = float(legacy_stats.get("avg_return_pct") or 0.0)
+    new_touch = float(new_stats.get("touch_minus_5pct_rate_pct") or 0.0)
+    avg_return = float(stats.get("avg_return_pct") or 0.0)
+    open_avg = float(stats.get("avg_open_return_pct") or 0.0)
+    hit3 = float(stats.get("hit_3pct_rate_pct") or 0.0)
+    touch5 = float(stats.get("touch_minus_5pct_rate_pct") or 0.0)
+    win_rate = float(stats.get("win_rate_pct") or 0.0)
+    defense_limit = max(10.0, new_touch + 2.0)
+    tail_retention = (hit3 / legacy_hit3 * 100.0) if legacy_hit3 > 0 else 0.0
+    avg_retention = (avg_return / legacy_avg * 100.0) if legacy_avg > 0 else 0.0
+    defense_ok = touch5 <= defense_limit
+    objective = (
+        avg_return * 100.0
+        + open_avg * 35.0
+        + win_rate * 0.25
+        + hit3 * 0.55
+        - touch5 * 1.4
+        + (20.0 if defense_ok else -20.0)
+    )
+    return {
+        "objective": round(objective, 4),
+        "defense_limit_pct": round(defense_limit, 2),
+        "defense_ok": defense_ok,
+        "tail_retention_pct": round(tail_retention, 2),
+        "avg_retention_pct": round(avg_retention, 2),
+    }
+
+
+def _rank_grid_search(grid_rows_by_id: dict[str, list[dict]], grid_params_by_id: dict[str, dict], legacy_rows: list[dict], new_rows: list[dict]) -> list[dict]:
+    legacy_stats = _engine_stats(legacy_rows)
+    new_stats = _engine_stats(new_rows)
+    ranked: list[dict] = []
+    for grid_id, rows in sorted(grid_rows_by_id.items()):
+        stats = _engine_stats(rows)
+        objective = _grid_objective(stats, legacy_stats, new_stats)
+        params = grid_params_by_id.get(grid_id) or {}
+        ranked.append(
+            {
+                "grid_id": grid_id,
+                "params": {
+                    "legacy_weight": params.get("legacy_weight"),
+                    "edge_weight": params.get("edge_weight"),
+                    "krx": params.get("krx"),
+                    "nxt": params.get("nxt"),
+                },
+                "stats": stats,
+                **objective,
+            }
+        )
+    ranked.sort(key=lambda x: (bool(x.get("defense_ok")), float(x.get("objective") or 0.0)), reverse=True)
+    return ranked
+
+
+def _load_checkpoint(path: Path) -> tuple[list[dict], list[dict], dict[str, list[dict]], set[str]]:
     if not path.exists():
-        return [], [], set()
+        return [], [], {}, set()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return [], [], set()
+        return [], [], {}, set()
+    if data.get("format_version") != "overnight_engine_compare_v2":
+        return [], [], {}, set()
     per_day = list(data.get("per_day") or [])
     rows = list(data.get("rows") or [])
+    grid_rows_by_id = {
+        str(k): list(v or [])
+        for k, v in (data.get("grid_rows_by_id") or {}).items()
+    }
     done = {str(x.get("date")) for x in per_day if x.get("date")}
-    return per_day, rows, done
+    return per_day, rows, grid_rows_by_id, done
 
 
 def _write_checkpoint(path: Path, payload: dict) -> None:
@@ -670,9 +1026,14 @@ def run_overnight_engine_compare(
     checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
     per_day: list[dict] = []
     rows: list[dict] = []
+    grid_param_sets = mixed_grid_param_sets()
+    grid_params_by_id = {str(p.get("grid_id")): p for p in grid_param_sets}
+    grid_rows_by_id: dict[str, list[dict]] = {str(p.get("grid_id")): [] for p in grid_param_sets}
     completed_dates: set[str] = set()
     if checkpoint_path:
-        per_day, rows, completed_dates = _load_checkpoint(checkpoint_path)
+        per_day, rows, loaded_grid_rows, completed_dates = _load_checkpoint(checkpoint_path)
+        for grid_id, loaded_rows in loaded_grid_rows.items():
+            grid_rows_by_id.setdefault(grid_id, []).extend(loaded_rows)
         if completed_dates and progress_callback:
             progress_callback(f"resume checkpoint: {len(completed_dates)} days, {len(rows)} evaluated picks")
 
@@ -727,8 +1088,22 @@ def run_overnight_engine_compare(
                 )
                 old_selected = select_legacy_engine(pool)
                 new_selected = select_new_engine(pool)
-                for pick in old_selected + new_selected:
+                mixed_selected = select_mixed_engine(pool, rec_date=rec_date)
+                for pick in old_selected + new_selected + mixed_selected:
                     day_rows.append(evaluate_pick(pick, rec_date))
+                grid_day_counts: dict[str, int] = {}
+                for grid_params in grid_param_sets:
+                    grid_id = str(grid_params.get("grid_id"))
+                    grid_selected = select_mixed_engine(
+                        pool,
+                        rec_date=rec_date,
+                        params=grid_params,
+                        engine=f"mixed_grid:{grid_id}",
+                        label=f"혼합형 그리드 {grid_id}",
+                    )
+                    grid_evaluated = [evaluate_pick(pick, rec_date) for pick in grid_selected]
+                    grid_rows_by_id.setdefault(grid_id, []).extend(grid_evaluated)
+                    grid_day_counts[grid_id] = len(grid_selected)
                 rows.extend(day_rows)
                 day_meta = {
                     "date": rec_date.isoformat(),
@@ -737,6 +1112,8 @@ def run_overnight_engine_compare(
                     "pool_count": len(pool),
                     "legacy_selected": len(old_selected),
                     "new_selected": len(new_selected),
+                    "mixed_selected": len(mixed_selected),
+                    "grid_selected_counts": grid_day_counts,
                     "evaluated_rows": sum(1 for r in day_rows if r.get("status") == "evaluated"),
                     "unavailable_rows": sum(1 for r in day_rows if r.get("status") != "evaluated"),
                     "bucket_counts": {
@@ -758,6 +1135,7 @@ def run_overnight_engine_compare(
                     "pool_count": 0,
                     "legacy_selected": 0,
                     "new_selected": 0,
+                    "mixed_selected": 0,
                     "evaluated_rows": 0,
                     "unavailable_rows": 0,
                     "note": "no momentum candidates",
@@ -770,9 +1148,11 @@ def run_overnight_engine_compare(
                     {
                         "since": since.isoformat(),
                         "until": effective_until.isoformat(),
+                        "format_version": "overnight_engine_compare_v2",
                         "updated_at": datetime.now().isoformat(timespec="seconds"),
                         "per_day": per_day,
                         "rows": rows,
+                        "grid_rows_by_id": grid_rows_by_id,
                     },
                 )
             if progress_callback:
@@ -791,46 +1171,54 @@ def run_overnight_engine_compare(
 
     legacy_rows = [r for r in rows if r.get("engine") == "legacy"]
     new_rows = [r for r in rows if r.get("engine") == "new"]
+    mixed_rows = [r for r in rows if r.get("engine") == "mixed"]
+    legacy_stats = _engine_stats(legacy_rows)
+    new_stats = _engine_stats(new_rows)
+    mixed_stats = _engine_stats(mixed_rows)
+    grid_search = _rank_grid_search(grid_rows_by_id, grid_params_by_id, legacy_rows, new_rows)
     payload = {
-        "format_version": "overnight_engine_compare_v1",
+        "format_version": "overnight_engine_compare_v2",
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "runtime_sec": round(time.time() - started, 2),
         "since": since.isoformat(),
         "requested_until": until.isoformat(),
         "until": effective_until.isoformat(),
         "data_rules": {
-            "candidate_rule": "Daily momentum candidates from the same universe; both engines select from the same enriched pool.",
+            "candidate_rule": "Daily momentum candidates from the same universe; legacy, current-new, and mixed engines select from the same enriched pool.",
             "entry_proxy": "NXT uses latest 1m price up to 20:00 when available, otherwise close fallback is flagged. KRX uses close proxy.",
             "exit_proxy": "NXT evaluates 08:00~08:10 sell-window high with Toss/Kiwoom minute data. KRX evaluates 09:00~09:10 sell-window high with strict intraday data first. Missing intraday windows stay unavailable.",
+            "open_return": "open_return_pct uses the first candle/open price in the evaluation window. It is reported separately from the 10-minute sell-window high.",
+            "mixed_score": "Default mixed score = legacy_screen_score 45% + overnight_edge_score 55%, then market-specific day-gain penalty is applied.",
             "nxt_launch_date": NXT_LAUNCH_DATE.isoformat(),
         },
         "settings": {
             "universe_size": universe_size,
             "max_scan": max_scan,
             "max_candidates": max_candidates,
+            "mixed_default_params": _mixed_default_params(),
+            "mixed_grid_count": len(grid_param_sets),
         },
         "summary": {
-            "legacy": _engine_stats(legacy_rows),
-            "new": _engine_stats(new_rows),
-            "delta_avg_return_pct": round(
-                _engine_stats(new_rows).get("avg_return_pct", 0.0)
-                - _engine_stats(legacy_rows).get("avg_return_pct", 0.0),
-                4,
-            ),
-            "delta_win_rate_pct": round(
-                _engine_stats(new_rows).get("win_rate_pct", 0.0)
-                - _engine_stats(legacy_rows).get("win_rate_pct", 0.0),
-                4,
-            ),
+            "legacy": legacy_stats,
+            "new": new_stats,
+            "mixed": mixed_stats,
+            "delta_new_vs_legacy_avg_return_pct": round(new_stats.get("avg_return_pct", 0.0) - legacy_stats.get("avg_return_pct", 0.0), 4),
+            "delta_new_vs_legacy_win_rate_pct": round(new_stats.get("win_rate_pct", 0.0) - legacy_stats.get("win_rate_pct", 0.0), 4),
+            "delta_mixed_vs_legacy_avg_return_pct": round(mixed_stats.get("avg_return_pct", 0.0) - legacy_stats.get("avg_return_pct", 0.0), 4),
+            "delta_mixed_vs_new_avg_return_pct": round(mixed_stats.get("avg_return_pct", 0.0) - new_stats.get("avg_return_pct", 0.0), 4),
+            "delta_mixed_vs_legacy_open_return_pct": round(mixed_stats.get("avg_open_return_pct", 0.0) - legacy_stats.get("avg_open_return_pct", 0.0), 4),
         },
         "by_market": {
             "legacy": _group_stats(legacy_rows, "market_tag"),
             "new": _group_stats(new_rows, "market_tag"),
+            "mixed": _group_stats(mixed_rows, "market_tag"),
         },
         "by_bucket": {
             "legacy": _group_stats(legacy_rows, "engine_bucket"),
             "new": _group_stats(new_rows, "engine_bucket"),
+            "mixed": _group_stats(mixed_rows, "engine_bucket"),
         },
+        "grid_search": grid_search,
         "per_day": per_day,
         "rows": rows,
     }
@@ -849,6 +1237,7 @@ def _stats_row(label: str, stats: dict) -> str:
         f"| {label} | {stats.get('pick_count', 0)} | {stats.get('evaluated_count', 0)} | "
         f"{stats.get('unavailable_count', 0)} | {stats.get('win_count', 0)} / {stats.get('loss_count', 0)} | "
         f"{stats.get('win_rate_pct', 0)}% | {_fmt_pct(stats.get('avg_return_pct', 0))} | "
+        f"{_fmt_pct(stats.get('avg_open_return_pct', 0))} | {stats.get('open_win_rate_pct', 0)}% | "
         f"{_fmt_pct(stats.get('median_return_pct', 0))} | {_fmt_pct(stats.get('cumulative_simple_return_pct', 0))} | "
         f"{stats.get('hit_3pct_rate_pct', 0)}% | {stats.get('touch_minus_5pct_rate_pct', 0)}% |"
     )
@@ -857,8 +1246,22 @@ def _stats_row(label: str, stats: dict) -> str:
 def render_overnight_engine_compare_markdown(payload: dict) -> str:
     legacy = (payload.get("summary") or {}).get("legacy") or {}
     new = (payload.get("summary") or {}).get("new") or {}
-    delta_avg = (payload.get("summary") or {}).get("delta_avg_return_pct", 0.0)
-    delta_wr = (payload.get("summary") or {}).get("delta_win_rate_pct", 0.0)
+    mixed = (payload.get("summary") or {}).get("mixed") or {}
+    delta_new_avg = (payload.get("summary") or {}).get("delta_new_vs_legacy_avg_return_pct", 0.0)
+    delta_mixed_avg = (payload.get("summary") or {}).get("delta_mixed_vs_legacy_avg_return_pct", 0.0)
+    delta_mixed_new_avg = (payload.get("summary") or {}).get("delta_mixed_vs_new_avg_return_pct", 0.0)
+    delta_mixed_open = (payload.get("summary") or {}).get("delta_mixed_vs_legacy_open_return_pct", 0.0)
+    grid_top = list(payload.get("grid_search") or [])[:5]
+    engine_labels = (
+        ("legacy", "기존 엔진"),
+        ("new", "현재 새 엔진"),
+        ("mixed", "혼합형 엔진"),
+    )
+    table_header = (
+        "| 엔진 | 추천 | 평가 | 데이터 없음 | 승/패 | 승률 | 10분고가 평균 | "
+        "첫가격 평균 | 첫가격 승률 | 중앙값 | 단순합 | +3%도달 | -5%터치 |"
+    )
+    table_sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
 
     lines = [
         "# SORI 종가베팅 엔진 비교 보고서",
@@ -868,30 +1271,34 @@ def render_overnight_engine_compare_markdown(payload: dict) -> str:
         f"- 후보군: 시총 유니버스 {payload.get('settings', {}).get('universe_size')}개 중 "
         f"일별 최대 {payload.get('settings', {}).get('max_scan')}개 스캔, 모멘텀 후보 최대 "
         f"{payload.get('settings', {}).get('max_candidates')}개",
-        "- NXT 기준: 2025-03-04 이후 NXT 가능 종목은 08:00~08:10 매도창으로 평가",
+        "- 비교 엔진: 기존 엔진 / 현재 새 엔진 / 혼합형 엔진",
+        "- 혼합형 기본식: 기존 점수 45% + 종가베팅 기대값 55%, 이후 NXT/KRX별 당일상승률 감점",
+        "- 평가 기준: 10분 고가 성과와 첫 체결/첫 1분봉 성과를 분리 표기",
         "",
         "## 결론 요약",
         "",
-        f"- 새 엔진 평균 수익률 변화: **{_fmt_pct(delta_avg)}p**",
-        f"- 새 엔진 승률 변화: **{_fmt_pct(delta_wr)}p**",
-        f"- 새 엔진 미평가/데이터 없음: {new.get('unavailable_count', 0)}건",
+        f"- 현재 새 엔진 평균 수익률 변화: **{_fmt_pct(delta_new_avg)}p** vs 기존",
+        f"- 혼합형 평균 수익률 변화: **{_fmt_pct(delta_mixed_avg)}p** vs 기존 / **{_fmt_pct(delta_mixed_new_avg)}p** vs 현재 새 엔진",
+        f"- 혼합형 첫가격 평균 변화: **{_fmt_pct(delta_mixed_open)}p** vs 기존",
+        f"- 혼합형 -5% 터치: {mixed.get('touch_minus_5pct_rate_pct', 0)}% / 현재 새 엔진 {new.get('touch_minus_5pct_rate_pct', 0)}% / 기존 {legacy.get('touch_minus_5pct_rate_pct', 0)}%",
         "",
         "## 전체 비교",
         "",
-        "| 엔진 | 추천 | 평가 | 데이터 없음 | 승/패 | 승률 | 평균 | 중앙값 | 단순합 | +3%도달 | -5%터치 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        table_header,
+        table_sep,
         _stats_row("기존 엔진", legacy),
-        _stats_row("종가베팅 기대값 엔진", new),
+        _stats_row("현재 새 엔진", new),
+        _stats_row("혼합형 엔진", mixed),
         "",
         "## 시장별",
         "",
     ]
     by_market = payload.get("by_market") or {}
-    for engine_key, label in (("legacy", "기존 엔진"), ("new", "종가베팅 기대값 엔진")):
+    for engine_key, label in engine_labels:
         lines.append(f"### {label}")
         lines.append("")
-        lines.append("| 시장 | 추천 | 평가 | 데이터 없음 | 승/패 | 승률 | 평균 | 중앙값 | 단순합 | +3%도달 | -5%터치 |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append(table_header.replace("엔진", "시장"))
+        lines.append(table_sep)
         for market, stats in (by_market.get(engine_key) or {}).items():
             lines.append(_stats_row(market, stats))
         lines.append("")
@@ -903,14 +1310,35 @@ def render_overnight_engine_compare_markdown(payload: dict) -> str:
         ]
     )
     by_bucket = payload.get("by_bucket") or {}
-    for engine_key, label in (("legacy", "기존 엔진"), ("new", "종가베팅 기대값 엔진")):
+    for engine_key, label in engine_labels:
         lines.append(f"### {label}")
         lines.append("")
-        lines.append("| 버킷 | 추천 | 평가 | 데이터 없음 | 승/패 | 승률 | 평균 | 중앙값 | 단순합 | +3%도달 | -5%터치 |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append(table_header.replace("엔진", "버킷"))
+        lines.append(table_sep)
         for bucket, stats in (by_bucket.get(engine_key) or {}).items():
             lines.append(_stats_row(bucket, stats))
         lines.append("")
+
+    lines.extend(
+        [
+            "## 혼합형 그리드 탐색 Top 5",
+            "",
+            "| 순위 | grid_id | 목적점수 | 평균 | 첫가격 평균 | +3%도달 | -5%터치 | 꼬리보존 | 방어통과 |",
+            "|---:|---|---:|---:|---:|---:|---:|---:|---|",
+        ]
+    )
+    if grid_top:
+        for i, row in enumerate(grid_top, 1):
+            stats = row.get("stats") or {}
+            lines.append(
+                f"| {i} | {row.get('grid_id')} | {row.get('objective')} | "
+                f"{_fmt_pct(stats.get('avg_return_pct', 0))} | {_fmt_pct(stats.get('avg_open_return_pct', 0))} | "
+                f"{stats.get('hit_3pct_rate_pct', 0)}% | {stats.get('touch_minus_5pct_rate_pct', 0)}% | "
+                f"{row.get('tail_retention_pct', 0)}% | {'OK' if row.get('defense_ok') else 'NO'} |"
+            )
+    else:
+        lines.append("| - | 데이터 없음 | 0 | 0.00% | 0.00% | 0% | 0% | 0% | NO |")
+    lines.append("")
 
     lines.extend(
         [
@@ -925,10 +1353,11 @@ def render_overnight_engine_compare_markdown(payload: dict) -> str:
             "",
             "## 해석 주의",
             "",
-            "- 이 보고서는 자동 주문 실행 성적이 아니라, 같은 과거 후보군에서 두 엔진이 고른 종목의 다음 거래일 초반 매도창 성적 비교입니다.",
+            "- 이 보고서는 자동 주문 실행 성적이 아니라, 같은 과거 후보군에서 각 엔진이 고른 종목의 다음 거래일 초반 성적 비교입니다.",
+            "- 10분고가 평균은 기존 SORI 평가 기준이고, 첫가격 평균은 사용자의 장 시작 즉시 매도 습관을 보기 위한 별도 지표입니다.",
             "- NXT 19:55~20:00 매수가를 못 찾은 경우는 종가 fallback으로 평가하되, `entry_fallback_count`에 따로 남깁니다.",
             "- 분봉 매도창이 없으면 일봉 고가로 대체하지 않고 데이터 없음으로 남깁니다.",
-            "- 2025-03-04 이전은 NXT 출범 전이므로 KRX 평가창만 사용합니다.",
+            "- 그리드 Top 5는 운영 적용 확정값이 아니라, 다음 파라미터 후보를 좁히기 위한 탐색 결과입니다.",
             "",
         ]
     )

@@ -4,6 +4,49 @@
 
 ## 2026-06-18
 
+### 혼합형 종가베팅 엔진과 그리드 비교 추가
+
+**변경 파일**
+- `stock/overnight_engine_compare.py` - 기존 엔진, 현재 새 엔진, 혼합형 엔진을 동시에 비교하도록 확장. 혼합형은 기존 점수 45% + 종가베팅 기대값 55%를 기본으로 쓰고, NXT/KRX별 추천 기준·메인 기준·당일 상승 감점을 따로 적용한다.
+- `archive/tools/overnight_engine_compare.py` - CLI 결과에 혼합형 평균 수익률과 최상위 그리드 조합을 출력하도록 보강.
+- `tests/test_overnight_engine_compare.py` - 혼합형 선별, NXT 전용 완화 기준, 그리드 조합, 3엔진 보고서 렌더링 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 사용자가 요청한 다음 패치 방향은 새 엔진의 -5% 방어력은 살리되, 기존 엔진이 잡던 큰 수익 구간을 너무 잘라내지 않는 혼합형 검증이다.
+- NXT 종목은 19:55 이후 매수와 08:00 매도라는 운영 흐름이 KRX와 다르므로 같은 당일 상승률 감점과 같은 메인 기준을 쓰면 실제 매매 방식과 어긋날 수 있다.
+- 앞으로 `/report`와 백테스트 판단을 손볼 때, 기존 엔진/새 엔진/혼합형 엔진을 같은 후보군에서 나란히 비교해야 어느 쪽이 실제 종가베팅에 맞는지 더 정확히 볼 수 있다.
+
+**리스크/롤백 포인트**
+- 혼합형 기본값은 아직 운영 추천 엔진에 바로 연결하지 않았다. 비교 도구와 테스트에 먼저 넣었으므로, 문제가 생기면 `select_mixed_engine()` 사용부만 제거하면 기존/새 엔진 비교로 되돌릴 수 있다.
+- Toss 캔들 조회가 짧은 구간 테스트에서도 rate limit을 몇 번 반환했다. 긴 기간 전체 재실행은 가능하지만 시간이 오래 걸릴 수 있으므로 checkpoint를 유지해야 한다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_overnight_engine_compare.py -q
+# 5 passed
+py -m py_compile stock/overnight_engine_compare.py archive/tools/overnight_engine_compare.py tests/test_overnight_engine_compare.py
+# OK
+py -m pytest -q
+# 147 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- stock/overnight_engine_compare.py archive/tools/overnight_engine_compare.py tests/test_overnight_engine_compare.py
+# OK
+py archive/tools/overnight_engine_compare.py --since 2026-06-16 --until 2026-06-18 --universe-size 30 --max-scan 20 --max-candidates 9 --out-dir data --checkpoint data/overnight_engine_compare_smoke_v2c_checkpoint.json
+# 기존 평균 +1.4901% / 새 엔진 +1.9063% / 혼합형 +2.5282%, best grid lw35_ew65_base
+```
+
+**Handoff**
+- **Done**: 혼합형 엔진 기본 점수식, NXT/KRX별 기준, 6개 그리드 탐색, 3엔진 비교 보고서, 첫가격 기준 보조 승률/수익률 집계를 추가했다.
+- **Not done**: 혼합형을 실제 15시 추천 엔진의 기본값으로 전환하지는 않았다. 이번 패치는 비교와 검증 기반을 넣는 단계다.
+- **Next top 3**: 400일 전체 구간을 새 v2 비교기로 재실행 / 혼합형 Top grid를 15시 추천 후보 선별에 연결할지 결정 / `/report`에도 3엔진 비교 요약을 노출할지 결정.
+
+---
+
+## 2026-06-18
+
 ### 20시 추천 상세 점검 DM 신규 전환
 
 **변경 파일**

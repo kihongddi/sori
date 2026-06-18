@@ -62,8 +62,17 @@ def main() -> int:
     print(f"MD:   {md_path}")
     legacy = payload.get("summary", {}).get("legacy", {})
     new = payload.get("summary", {}).get("new", {})
+    mixed = payload.get("summary", {}).get("mixed", {})
+    best_grid = (payload.get("grid_search") or [{}])[0]
     print(f"Legacy avg: {legacy.get('avg_return_pct')}% / win {legacy.get('win_rate_pct')}%")
     print(f"New avg:    {new.get('avg_return_pct')}% / win {new.get('win_rate_pct')}%")
+    print(f"Mixed avg:  {mixed.get('avg_return_pct')}% / win {mixed.get('win_rate_pct')}%")
+    if best_grid:
+        print(
+            "Best grid:  "
+            f"{best_grid.get('grid_id')} avg {best_grid.get('stats', {}).get('avg_return_pct')}% "
+            f"touch-5 {best_grid.get('stats', {}).get('touch_minus_5pct_rate_pct')}%"
+        )
     return 0
 
 
