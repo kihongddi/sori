@@ -73,6 +73,23 @@ def test_mixed_engine_uses_looser_nxt_day_gain_profile():
     assert by_code["000010"]["engine_bucket"] == "risk"
 
 
+def test_mixed_engine_fills_diversification_slots_when_strict_pool_is_thin():
+    rows = [
+        _row("000020", legacy=72, edge=66, theme="A"),
+        _row("000021", legacy=46, edge=45, theme="B"),
+        _row("000022", legacy=45, edge=44, theme="C"),
+        _row("000023", legacy=34, edge=24, theme="D"),
+    ]
+
+    selected = select_mixed_engine(rows)
+    by_code = {x["stock_code"]: x for x in selected}
+
+    assert len(selected) == 3
+    assert by_code["000021"]["engine_reason"] == "mixed_diversification_fill"
+    assert by_code["000022"]["engine_reason"] == "mixed_diversification_fill"
+    assert "000023" not in by_code
+
+
 def test_mixed_grid_param_sets_have_weight_and_threshold_variants():
     grid = mixed_grid_param_sets()
 
@@ -123,3 +140,4 @@ def test_render_overnight_engine_compare_markdown_smoke():
     assert "현재 새 엔진" in md
     assert "혼합형 엔진" in md
     assert "혼합형 그리드 탐색 Top 5" in md
+    assert "0~1종목일" in md

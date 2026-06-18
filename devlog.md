@@ -4,6 +4,47 @@
 
 ## 2026-06-18
 
+### 혼합형 엔진 분산 보조 슬롯 추가
+
+**변경 파일**
+- `stock/overnight_engine_compare.py` - 혼합형 엔진이 엄격 기준으로 3종목을 못 채우면, 치명적 위험이 없는 차선 후보를 `mixed_diversification_fill` 보조 슬롯으로 채우도록 보강. 일별 평균 추천 수와 0~1종목 추천일 비율도 비교 통계와 그리드 목적점수에 추가.
+- `tests/test_overnight_engine_compare.py` - 혼합형 엔진이 엄격 후보가 부족한 날에도 분산 보조 후보로 3종목을 채우는지 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 최근 짧은 v2 비교 구간에서 혼합형 엔진이 1종목만 추천하는 날이 많아, 사용자가 원하는 리스크 분산과 맞지 않았다.
+- 단순히 수익률만 높은 조합을 고르면 1종목 집중 매매가 생길 수 있으므로, 그리드 탐색 점수에도 `평균 추천 수`와 `0~1종목 추천일 비율`을 반영해야 한다.
+- 단, 사용자가 명시한 대로 0종목 보류 정책은 적용하지 않았다. 후보가 정말 하나만 남으면 1종목이라도 추천하는 흐름을 유지한다.
+
+**리스크/롤백 포인트**
+- 보조 슬롯은 품질 기준을 낮추는 대신 악재 뉴스, 5일선 이탈, 거래대금 부족, 데이터 부족 등 하드 위험은 계속 제외한다.
+- 최근 12일 smoke에서는 혼합형 1종목 이하 날짜가 50.0%에서 16.67%로 줄었지만, 일부 날짜는 후보 품질 자체가 너무 낮아 완전히 제거되지는 않았다.
+- 보조 슬롯이 수익률을 과도하게 깎으면 `MIXED_DIVERSIFICATION_*` 상수를 높이거나 `select_mixed_engine()`의 보조 슬롯 사용부를 제거하면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -m pytest tests/test_overnight_engine_compare.py -q
+# 6 passed
+py -m py_compile stock/overnight_engine_compare.py tests/test_overnight_engine_compare.py archive/tools/overnight_engine_compare.py
+# OK
+py -m pytest -q
+# 148 passed
+py main.py --test
+# 테스트 완료
+git diff --check -- stock/overnight_engine_compare.py tests/test_overnight_engine_compare.py
+# OK
+```
+
+**Handoff**
+- **Done**: 혼합형 분산 보조 슬롯, 일별 추천 수 통계, 그리드 분산 패널티, 관련 테스트를 추가했다.
+- **Not done**: 실제 15시 운영 추천 엔진을 혼합형으로 전환하지는 않았다. 0종목 보류 정책도 사용자 지시에 따라 적용하지 않았다.
+- **Next top 3**: 400일 v2 비교 재실행 / 혼합형 보조 슬롯 수익률 영향 확인 / 운영 15시 추천에 혼합형을 연결할지 결정.
+
+---
+
+## 2026-06-18
+
 ### 혼합형 종가베팅 엔진과 그리드 비교 추가
 
 **변경 파일**
