@@ -4,6 +4,46 @@
 
 ## 2026-06-19
 
+### 저유동성 종목 추천 재진입 차단
+
+**변경 파일**
+- `stock/screener.py` - 15시 2-way 추천에서 초고위험 후보를 추천 후보군에 다시 섞지 않도록 변경. 거래대금 부족, 거래량 미달, 나쁜 뉴스, 추세 훼손 등 hard block 사유가 있으면 점수가 높아도 메인/위험 추천으로 채우지 않는다.
+- `tests/test_screener_overnight_tier.py` - 삼영전자처럼 거래대금과 거래량이 부족하지만 점수만 높게 잡힌 후보가 위험 추천 슬롯으로 들어오지 않는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 삼영전자 케이스에서 `거래대금 부족`과 `거래량 미달` 경고가 붙었는데도 2-way 추천 모드가 빈 자리를 채우면서 초고위험 후보를 위험 추천으로 다시 올릴 수 있었다.
+- 사용자는 다음날 팔 수 있는지가 중요하므로, 유동성이 얇은 종목은 "주의"가 아니라 "추천 제외"로 처리해야 한다.
+- 추천 개수를 억지로 3개 채우는 것보다, 팔기 어려운 종목을 애초에 보내지 않는 쪽이 현재 운영 목표에 맞다.
+
+**리스크/롤백 포인트**
+- 추천 종목 수가 줄어들 수 있다. 특히 장중 후보 전체가 얇은 날에는 15시 추천이 0~1개만 나갈 수 있다.
+- 초고위험 후보를 다시 추천에 포함해야 하는 실험이 필요하면 `stock/screener.py`의 2-way `all_pool` 구성을 이전처럼 `main_pool + high_risk_pool + ultra_high_risk_pool`로 되돌리면 된다.
+- legacy 백테스트/옵티마이저 경로는 기존처럼 별도 옵션으로 초고위험 후보를 분석할 수 있게 유지했다.
+
+**검증**
+```powershell
+py -m pytest tests/test_screener_overnight_tier.py -q
+# 8 passed
+py -m pytest tests/test_screener_overnight_tier.py tests/test_20h_recommendation_detail.py tests/test_filter_audit.py -q
+# 17 passed
+py -m py_compile stock\screener.py tests\test_screener_overnight_tier.py
+# OK
+py -m pytest -q
+# 157 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 15시 2-way 추천에서 초고위험 후보 재진입을 차단했고, 저유동성 후보가 위험 추천으로도 저장되지 않는 테스트를 추가했다.
+- **Not done**: 이미 저장/전송된 2026-06-18 삼영전자 추천 기록은 삭제하지 않았다. 실제 보유분 매도 판단이나 주문 실행도 연결하지 않았다.
+- **Next top 3**: 추천 전 최소 거래대금 기준 상향 검토 / 20시 상세 DM에서 저유동성 보유분의 분할 매도 안내 더 구체화 / 실제 체결내역 기반으로 "추천 후 매수했는지"와 "팔 수 있었는지" 자동 복기.
+
+---
+
+## 2026-06-19
+
 ### 15시/20시 DM 간결화와 수급 부호 전환 알림
 
 **변경 파일**

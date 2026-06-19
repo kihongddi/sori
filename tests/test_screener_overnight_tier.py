@@ -129,6 +129,40 @@ def test_no_main_does_not_promote_fatal_technical_data_gap(monkeypatch):
     assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
 
 
+def test_two_way_blocks_thin_liquidity_from_risk_recommendations(monkeypatch):
+    """Thin-liquidity hard blocks must not refill the risk recommendation slots."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr(
+        "stock.screener.score_stock",
+        lambda s, texts, adaptive=None: {"total": 90.0},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="005680",
+        name="Samyoung Electronics",
+        overnight_verdict="OK",
+        overnight_score=92.0,
+        stock_diff=6.0,
+        trading_value=2_300_000_000,
+        volume_ratio20=0.5,
+        execution_strength=150,
+    )
+    buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert buckets["risk"] == []
+    assert buckets["filter_audit"]["pool_counts"]["strict_blocked"] == 1
+    assert buckets["filter_audit"]["pool_counts"]["two_way_risk"] == 0
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 0
+
+
 def test_two_way_main_uses_optimized_policy(monkeypatch):
     """종가베팅 점수, +14% 이하, MA5 위, 기술엔진 정상인 종목은 main."""
 

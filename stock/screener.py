@@ -1048,7 +1048,9 @@ def screen_stocks(
     ultra_high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
 
     if str(bucket_mode or "two_way").lower() == "two_way":
-        all_pool = main_pool + high_risk_pool + ultra_high_risk_pool
+        # Ultra-high-risk rows are hard blocks: thin liquidity, bad news,
+        # broken trend, or other reasons that should never refill an empty slot.
+        all_pool = main_pool + high_risk_pool
         two_way_main_pool: list[dict] = []
         risk_pool: list[dict] = []
         for item in all_pool:
