@@ -20,9 +20,11 @@ _KST = pytz.timezone("Asia/Seoul")
 _STATE_PATH = Path("data/job_state.json")
 _WEEKDAYS = (0, 1, 2, 3, 4)
 
-# Archived on 2026-06-09: the morning news report is kept in scheduler.py but
-# excluded from boot/missed catch-up until the user wants it back.
-_DISABLED_JOBS = {"job_morning_review"}
+# Archived jobs are excluded from boot/missed catch-up until the user wants them back.
+_DISABLED_JOBS = {
+    "job_morning_review",
+    "job_swing_recommendation_evening",
+}
 
 # (job_name, scheduled_time, 설명)
 _ALL_JOBS = [

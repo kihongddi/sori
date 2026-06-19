@@ -4,6 +4,49 @@
 
 ## 2026-06-19
 
+### 19:30 야간 시그널 DM 비활성화와 아카이브 이동
+
+**변경 파일**
+- `news/scheduler.py` - 19:30 `야간시그널탐지` 잡 등록을 제거하고, active scheduler에서 야간 시그널 함수/보조 함수를 삭제. 재시작 시 기존 동일 이름 잡은 cleanup 목록으로 제거하되 새로 등록하지 않도록 유지.
+- `boot_catchup.py` - `job_swing_recommendation_evening`을 `_DISABLED_JOBS`에 추가해 부팅 시 놓친 작업 복구로도 19:30 DM이 전송되지 않게 차단.
+- `archive/disabled/evening_signal_job.py` - 기존 19:30 야간 시그널 구현을 운영 코드 밖 아카이브 파일로 보관.
+- `archive/disabled/README.md` - 19:30 evening signal scan을 disabled 목록으로 옮기고 복원 절차 기록.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 19:30 DM은 사용자가 보지 않고, 현재 매매 흐름에서는 15:00 추천과 20:00 상세 점검이 더 중요하다.
+- 이름이 `야간 시그널`이라 실제 추천처럼 보일 수 있지만, 구현상 별도 테마 레이더라 운영 알림을 늘리는 쪽이었다.
+- 사용자가 명시적으로 "이제 보내지 말고 py도 아카이브에 넣어"라고 요청했다.
+
+**리스크/롤백 포인트**
+- 19:30 이후 새 테마/뉴스 감지용 참고 알림은 더 이상 오지 않는다.
+- 20:00 추천 상세 점검과 15:00 오버나이트 추천은 그대로 유지된다.
+- 복원하려면 `archive/disabled/evening_signal_job.py`의 job을 `news/scheduler.py`로 되돌리고 `setup_jobs()`에 다시 등록한 뒤, `boot_catchup.py`의 `_DISABLED_JOBS`에서 `job_swing_recommendation_evening`을 제거하면 된다.
+- `setup_jobs()`의 `job_names`에는 `야간시그널탐지`를 남겨 재시작 시 기존에 떠 있던 잡을 제거하게 했다.
+
+**검증**
+```powershell
+py -m py_compile news\scheduler.py boot_catchup.py archive\disabled\evening_signal_job.py
+# OK
+py -m pytest tests/test_20h_recommendation_detail.py tests/test_filter_audit.py tests/test_scheduler_swing_verdict.py -q
+# 19 passed
+py -m pytest -q
+# 159 passed
+py main.py --test
+# 테스트 완료
+py -c "<dummy job queue로 setup_jobs(app) 호출>"
+# daily_jobs=['정오피드백', '뉴스다이제스트', '오버나이트추천', '20시추천상세점검', '월말리포트', '공휴일업데이트', '휴장일안내'], has_evening=False
+```
+
+**Handoff**
+- **Done**: 19:30 DM 전송 경로를 스케줄/부팅 catch-up 양쪽에서 차단했고, 구현 py는 `archive/disabled`로 이동했다.
+- **Not done**: 과거 `data/job_state.json`의 19:30 실행 기록은 삭제하지 않았다. 20:00 상세 점검은 유지했다.
+- **Next top 3**: 다음 재시작 후 job 등록 로그에서 19:30 비활성화 문구 확인 / 20:00 상세 점검 DM만 정상 수신되는지 확인 / 필요하면 아카이브 README의 disabled 목록을 더 정리.
+
+---
+
+## 2026-06-19
+
 ### 유동성 차단과 2종목 분산 기준 분리
 
 **변경 파일**
