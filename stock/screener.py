@@ -49,16 +49,22 @@ _KSTZ = ZoneInfo("Asia/Seoul")
 
 logger = logging.getLogger("sori.stock.screener")
 
-MIN_TRADING_VALUE   = 5_000_000_000    # 50억 이상 (유동성 필터)
+MIN_TRADING_VALUE   = 5_000_000_000    # 50억 이상 (메인 유동성 필터)
+HARD_MIN_TRADING_VALUE = int(os.getenv("SCREENER_HARD_MIN_TRADING_VALUE", "3000000000"))
 SANGHAN_THRESHOLD   = 29.0             # 상한가 → 전면 제외
 MIN_CATCHUP_GAP     = 3.0             # 테마-종목 최소 gap (메인 조건)
 MIN_VOLUME_RATIO    = float(os.getenv("SCREENER_MIN_VOLUME_RATIO", "1.5"))
+HARD_MIN_VOLUME_RATIO = float(os.getenv("SCREENER_HARD_MIN_VOLUME_RATIO", "0.7"))
 MAX_RSI_MAIN        = 75.0             # RSI 이 이상 → 고위험 분류
 HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위험 분류
 TWO_WAY_MAX_RECOMMENDATIONS = 3        # 하루 최대 3종목. 조건이 부족하면 억지로 채우지 않는다.
+TWO_WAY_MIN_RECOMMENDATIONS = int(os.getenv("SCREENER_TWO_WAY_MIN_RECOMMENDATIONS", "2"))
 TWO_WAY_MIN_MAIN = 0                   # 메인 강제 승격 금지: 없으면 쉬어간다.
 TWO_WAY_MAIN_SCORE_THRESHOLD = 66.0    # 종가베팅 기대값 점수 기준
 TWO_WAY_MIN_RECOMMEND_SCORE = 52.0
+TWO_WAY_DIVERSIFICATION_MIN_SCORE = float(os.getenv("SCREENER_DIVERSIFICATION_MIN_SCORE", "45.0"))
+TWO_WAY_DIVERSIFICATION_MIN_OVERNIGHT_SCORE = float(os.getenv("SCREENER_DIVERSIFICATION_MIN_OVERNIGHT_SCORE", "50.0"))
+TWO_WAY_DIVERSIFICATION_MAX_DAILY_GAIN = float(os.getenv("SCREENER_DIVERSIFICATION_MAX_DAILY_GAIN", "18.0"))
 TWO_WAY_MAIN_MAX_DAILY_GAIN = 14.0
 TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD = 74.0
 TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN = 18.0
@@ -208,22 +214,23 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
     above_ma5 = bool(stock.get("above_ma5", True))
     overnight_verdict = str(stock.get("overnight_verdict") or "")
     overnight_score = float(stock.get("overnight_score") or 0.0)
-
-    base_ok = (
-        score_total >= TWO_WAY_MAIN_SCORE_THRESHOLD
-        and stock_gain <= TWO_WAY_MAIN_MAX_DAILY_GAIN
-        and above_ma5
-        and overnight_verdict in ("종가 진입 적합", "조건부 진입", "양호")
-        and overnight_score >= TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE
-    )
-    if base_ok:
-        return True, "basic", ["기본 메인 기준 통과"]
-
     warnings = [str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()]
     trading_value = int(stock.get("trading_value") or 0)
     volume_ratio = float(stock.get("volume_ratio20") or 0.0)
     inv_foreign = int(stock.get("inv_foreign") or 0)
     inv_inst = int(stock.get("inv_inst") or 0)
+
+    base_ok = (
+        score_total >= TWO_WAY_MAIN_SCORE_THRESHOLD
+        and stock_gain <= TWO_WAY_MAIN_MAX_DAILY_GAIN
+        and above_ma5
+        and trading_value >= int(min_trading_value or 0)
+        and volume_ratio >= TWO_WAY_MAIN_MIN_VOLUME_RATIO
+        and overnight_verdict in ("종가 진입 적합", "조건부 진입", "양호")
+        and overnight_score >= TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE
+    )
+    if base_ok:
+        return True, "basic", ["기본 메인 기준 통과"]
 
     blockers: list[str] = []
     if bool(stock.get("is_sanghan")) or any("상한가 구간" in w for w in warnings):
@@ -267,6 +274,30 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
         notes.append(f"기술엔진 점수 부족 ({overnight_score:.0f}점)")
     notes.extend(blockers)
     return False, "risk", list(dict.fromkeys(notes))
+
+
+def _two_way_diversification_fill_ok(stock: dict) -> tuple[bool, list[str]]:
+    """
+    Decide whether a below-standard score can still fill the daily diversification floor.
+
+    This path is deliberately narrower than the regular risk bucket: hard-blocked rows never
+    reach it, and weak technical verdicts do not get rescued just to hit a count.
+    """
+    score_total = float(stock.get("screen_score") or stock.get("overnight_edge_score") or 0.0)
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    overnight_verdict = str(stock.get("overnight_verdict") or "")
+    overnight_score = float(stock.get("overnight_score") or 0.0)
+
+    blockers: list[str] = []
+    if score_total < TWO_WAY_DIVERSIFICATION_MIN_SCORE:
+        blockers.append(f"분산 보강 점수 미달 ({score_total:.1f}점)")
+    if stock_gain > TWO_WAY_DIVERSIFICATION_MAX_DAILY_GAIN:
+        blockers.append(f"분산 보강 당일 급등 ({stock_gain:+.1f}%)")
+    if overnight_score < TWO_WAY_DIVERSIFICATION_MIN_OVERNIGHT_SCORE:
+        blockers.append(f"분산 보강 기술점수 부족 ({overnight_score:.0f}점)")
+    if overnight_verdict in ("위험", "보류", "데이터 부족"):
+        blockers.append(f"분산 보강 기술판정 제외 ({overnight_verdict})")
+    return not blockers, blockers
 
 
 def _stock_identity(stock: dict) -> tuple[str, str]:
@@ -998,13 +1029,18 @@ def screen_stocks(
         warnings = []
         ultra_reasons = []
 
-        # 기존 하드 제외 조건은 이제 "초고위험"으로 승격
+        # 진짜 매도 불능에 가까운 수준만 hard block으로 두고,
+        # 애매한 유동성은 위험 추천에서 작은 비중으로 다룬다.
         if e["is_sanghan"]:
             ultra_reasons.append(f"상한가 구간 ({stock_diff:+.1f}%)")
-        if tv < min_trading_value:
+        if tv < HARD_MIN_TRADING_VALUE:
             ultra_reasons.append(f"거래대금 부족 ({tv//100_000_000}억)")
-        if vr < MIN_VOLUME_RATIO:
+        elif tv < min_trading_value:
+            warnings.append(f"거래대금 얇음 ({tv//100_000_000}억)")
+        if vr < HARD_MIN_VOLUME_RATIO:
             ultra_reasons.append(f"거래량 미달 (20일평균 {vr}배)")
+        elif vr < MIN_VOLUME_RATIO:
+            warnings.append(f"거래량 약함 (20일평균 {vr}배)")
         inv_f = e.get("inv_foreign", 0)
         inv_i = e.get("inv_inst", 0)
         if inv_f < 0 and inv_i < 0:
@@ -1053,6 +1089,7 @@ def screen_stocks(
         all_pool = main_pool + high_risk_pool
         two_way_main_pool: list[dict] = []
         risk_pool: list[dict] = []
+        reserve_pool: list[dict] = []
         for item in all_pool:
             s = dict(item)
             risk_notes = list(s.get("risk_warnings") or [])
@@ -1060,10 +1097,22 @@ def screen_stocks(
             stock_gain = float(s.get("stock_diff") or 0.0)
             overnight_verdict = str(s.get("overnight_verdict") or "")
             if score_total < TWO_WAY_MIN_RECOMMEND_SCORE:
+                reserve_ok, reserve_notes = _two_way_diversification_fill_ok(s)
+                if reserve_ok:
+                    s["bucket"] = "risk"
+                    s["two_way_bucket"] = "risk"
+                    s["diversification_fill"] = True
+                    s["main_selection_reason"] = "diversification_fill"
+                    risk_notes.append(f"분산 보강 후보: 기본 점수 미달 ({score_total:.1f}점)")
+                    s["risk_warnings"] = list(dict.fromkeys(str(x) for x in risk_notes if str(x).strip()))
+                    reserve_pool.append(s)
+                    continue
                 filtered_out.append(
                     {
                         "name": s.get("name", ""),
-                        "reason": f"종가베팅 기대값 부족 ({score_total:.1f}점)",
+                        "reason": "; ".join(
+                            [f"종가베팅 기대값 부족 ({score_total:.1f}점)"] + reserve_notes
+                        ),
                     }
                 )
                 continue
@@ -1091,6 +1140,7 @@ def screen_stocks(
 
         two_way_main_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
         risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
+        reserve_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
 
         main_selected = select_with_theme_diversify(
             two_way_main_pool,
@@ -1098,6 +1148,19 @@ def screen_stocks(
         )
         remaining = max(0, TWO_WAY_MAX_RECOMMENDATIONS - len(main_selected))
         risk_selected = select_with_theme_diversify(risk_pool, remaining)
+
+        min_recommendations = min(TWO_WAY_MIN_RECOMMENDATIONS, TWO_WAY_MAX_RECOMMENDATIONS)
+        if len(main_selected) + len(risk_selected) < min_recommendations and reserve_pool:
+            used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
+            reserve_fill_pool = [
+                s for s in reserve_pool
+                if (s.get("stock_code"), s.get("name")) not in used
+            ]
+            reserve_fill = select_with_theme_diversify(
+                reserve_fill_pool,
+                min_recommendations - len(main_selected) - len(risk_selected),
+            )
+            risk_selected.extend(reserve_fill)
 
         if len(main_selected) + len(risk_selected) < TWO_WAY_MAX_RECOMMENDATIONS:
             used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
@@ -1130,14 +1193,18 @@ def screen_stocks(
             warning_pool=high_risk_pool,
             blocked_pool=ultra_high_risk_pool,
             two_way_main_pool=two_way_main_pool,
-            risk_pool=risk_pool,
+            risk_pool=risk_pool + reserve_pool,
             main_selected=main_selected,
             risk_selected=risk_selected,
             filtered_out=filtered_out,
             thresholds={
                 "max_recommendations": TWO_WAY_MAX_RECOMMENDATIONS,
+                "min_recommendations": TWO_WAY_MIN_RECOMMENDATIONS,
                 "min_main": TWO_WAY_MIN_MAIN,
                 "min_recommend_score": TWO_WAY_MIN_RECOMMEND_SCORE,
+                "diversification_min_score": TWO_WAY_DIVERSIFICATION_MIN_SCORE,
+                "diversification_min_overnight_score": TWO_WAY_DIVERSIFICATION_MIN_OVERNIGHT_SCORE,
+                "diversification_max_daily_gain": TWO_WAY_DIVERSIFICATION_MAX_DAILY_GAIN,
                 "main_score_threshold": TWO_WAY_MAIN_SCORE_THRESHOLD,
                 "main_max_daily_gain": TWO_WAY_MAIN_MAX_DAILY_GAIN,
                 "main_strong_score_threshold": TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD,
@@ -1146,7 +1213,9 @@ def screen_stocks(
                 "main_min_volume_ratio": TWO_WAY_MAIN_MIN_VOLUME_RATIO,
                 "main_fallback": "disabled",
                 "min_trading_value": min_trading_value,
+                "hard_min_trading_value": HARD_MIN_TRADING_VALUE,
                 "min_volume_ratio": MIN_VOLUME_RATIO,
+                "hard_min_volume_ratio": HARD_MIN_VOLUME_RATIO,
                 "max_rsi_main": MAX_RSI_MAIN,
             },
         )

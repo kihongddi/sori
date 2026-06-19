@@ -163,6 +163,85 @@ def test_two_way_blocks_thin_liquidity_from_risk_recommendations(monkeypatch):
     assert buckets["filter_audit"]["selected_counts"]["total"] == 0
 
 
+def test_two_way_keeps_moderate_liquidity_as_small_risk_recommendation(monkeypatch):
+    """Moderate liquidity is not main-grade, but it can remain as a small risk pick."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 90.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 70.0, "components": {}, "notes": []},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="000777",
+        name="Moderate Liquidity",
+        overnight_verdict="양호",
+        overnight_score=75.0,
+        stock_diff=6.0,
+        trading_value=4_000_000_000,
+        volume_ratio20=0.9,
+        execution_strength=120,
+    )
+    buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) == 1
+    assert buckets["risk"][0]["bucket"] == "risk"
+    assert any("거래대금 얇음" in x for x in buckets["risk"][0]["risk_warnings"])
+    assert any("거래량 약함" in x for x in buckets["risk"][0]["risk_warnings"])
+    assert buckets["filter_audit"]["pool_counts"]["strict_blocked"] == 0
+
+
+def test_two_way_uses_safe_reserve_to_reach_two_daily_picks(monkeypatch):
+    """If only one regular pick exists, a safe reserve can fill the second slot."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    def fake_edge(stock):
+        total = 70.0 if stock["stock_code"] == "000001" else 48.0
+        return {"total": total, "components": {}, "notes": []}
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 41.0})
+    monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
+
+    regular = _minimal_candidate(
+        stock_code="000001",
+        name="Regular Pick",
+        overnight_verdict="양호",
+        overnight_score=75.0,
+        stock_diff=6.0,
+        execution_strength=120,
+    )
+    reserve = _minimal_candidate(
+        stock_code="000002",
+        name="Reserve Pick",
+        overnight_verdict="양호",
+        overnight_score=55.0,
+        stock_diff=5.0,
+        trading_value=4_000_000_000,
+        volume_ratio20=0.9,
+        execution_strength=90,
+    )
+    buckets = screen_stocks([regular, reserve], main_top_n=5, high_risk_top_n=3)
+
+    selected = buckets["main"] + buckets["risk"]
+    assert len(selected) == 2
+    assert any(x.get("diversification_fill") for x in selected)
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 2
+
+
 def test_two_way_main_uses_optimized_policy(monkeypatch):
     """종가베팅 점수, +14% 이하, MA5 위, 기술엔진 정상인 종목은 main."""
 
