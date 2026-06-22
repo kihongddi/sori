@@ -2,6 +2,45 @@
 
 ---
 
+## 2026-06-22
+
+### 15시 추천 재전송 시장 태그 복구와 한글 깨짐 차단
+
+**변경 파일**
+- `news/scheduler.py` - 저장 추천 재전송의 종목명 앞에 실제 NXT 대상 여부를 다시 판별한 `[KRX]`/`[NXT]` 태그를 표시하고, 재전송 시 불필요한 안내문을 셸에서 전달하지 않도록 정리.
+- `tests/test_scheduler_swing_verdict.py` - NXT 종목이 저장 추천 DM에서 `[NXT]`로 표시되는 회귀 테스트 추가.
+- `tests/test_20h_recommendation_detail.py` - KRX 종목이 저장 추천 DM에서 `[KRX]`로 표시되는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-22 긴급 재선정 DM은 저장 추천 요약 경로를 사용했는데, 이 양식에 시장 태그가 빠져 사용자가 실제 매수 가능 시간을 구분할 수 없었다.
+- 긴급 실행용 PowerShell 표준입력에 한글 안내문을 직접 넣으면서 일부 문자가 `????`로 변환됐다.
+- 시장 구분은 저장된 오래된 태그를 그대로 믿지 않고 종목코드의 현재 NXT 대상 여부를 우선 판별하는 기존 `_market_tag()`를 재사용했다.
+
+**리스크/롤백 포인트**
+- 이 변경은 저장 추천 재전송 문구에만 영향을 주며 추천 선정, 점수, 시드 배분, 주문 기능은 변경하지 않는다.
+- NXT 대상 조회가 실패하면 기존 안전 기본값에 따라 `[KRX]`로 표시될 수 있다.
+- 롤백은 `news/scheduler.py`의 `market_tag` 출력과 두 테스트의 시장 태그 검증만 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m pytest -q tests/test_scheduler_swing_verdict.py tests/test_20h_recommendation_detail.py
+# 18 passed
+py -X utf8 -m pytest -q
+# 159 passed
+py -X utf8 main.py --test
+# 테스트 완료
+py -X utf8 -c "import asyncio; from news.scheduler import resend_saved_swing_recommendations; print(asyncio.run(resend_saved_swing_recommendations('2026-06-22')))"
+# True, 텔레그램 재전송 성공
+```
+
+**Handoff**
+- **Done**: 2026-06-22 긴급 추천 3종목을 `[KRX]`/`[NXT]` 태그와 정상 한글로 재전송했고, 재전송 양식과 회귀 테스트를 수정했다.
+- **Not done**: 15시 정상 필터가 0종목을 만든 근본 기준값은 이번 긴급 표시 복구에서 변경하지 않았다. 자동 주문도 연결하지 않았다.
+- **Next top 3**: 0종목 발생 시 비유동성 hard block을 유지한 최소 1종목 보장 규칙 설계 / 다음 15시 정상 DM의 시장 태그 확인 / 20시 상세 DM과 시장 태그 일치 여부 확인.
+
+---
+
 ## 2026-06-19
 
 ### 19:30 야간 시그널 DM 비활성화와 아카이브 이동

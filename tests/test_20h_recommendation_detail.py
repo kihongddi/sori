@@ -197,13 +197,17 @@ def test_seed_allocation_sums_to_100_and_penalizes_thin_liquidity():
     assert rows[1]["profile"]["grade"] in {"C", "D"}
 
 
-def test_saved_15h_summary_shows_seed_and_news_zero_without_good_news_promo():
+def test_saved_15h_summary_shows_market_seed_and_news_zero_without_good_news_promo(monkeypatch):
+    import news.scheduler as scheduler
+
+    monkeypatch.setattr(scheduler, "_is_nxt_code", lambda code: False)
     text = _format_saved_swing_recommendations_summary(
         [_sample_item()],
         rec_date_iso="2026-06-18",
     )
 
     assert "[15:00 추천]" in text
+    assert "[KRX]" in text
     assert "삼영전자(005680)" in text
     assert "시드 100%" in text
     assert "뉴스: 가산 0점" not in text

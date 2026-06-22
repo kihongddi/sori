@@ -410,6 +410,10 @@ def _format_saved_swing_recommendations_summary(
         name = html.escape(str(item.get("name") or "?"), quote=False)
         code = html.escape(_display_stock_code(item.get("stock_code")), quote=False)
         bucket = "메인" if str(item.get("bucket") or "").lower() == "main" else "위험"
+        market_tag = html.escape(
+            _market_tag(str(item.get("name") or ""), str(item.get("stock_code") or ""), item),
+            quote=False,
+        )
         theme = html.escape(str(item.get("theme") or ""), quote=False)
         price = int(_to_float(item.get("current_price") or item.get("entry_price_locked")))
         score = _to_float(item.get("screen_score"))
@@ -425,7 +429,7 @@ def _format_saved_swing_recommendations_summary(
 
         lines.extend(
             [
-                f"{i}. <b>[{bucket}] {name}({code})</b>" + (f" / {theme}" if theme else ""),
+                f"{i}. <b>[{bucket}] {market_tag} {name}({code})</b>" + (f" / {theme}" if theme else ""),
                 f"- 시드 {_fmt_seed_pct(row.get('pct'))} / 매도 {profile['grade']}({profile['label']})",
                 f"- 기준가 {price:,}원 / 점수 {score:.1f}",
                 f"- 유동성 {tv}, 거래량 {volume_ratio:.2f}배, 체결강도 {profile.get('execution_strength', 0):.1f}",
@@ -452,7 +456,6 @@ async def resend_saved_swing_recommendations(rec_date_iso: str | None = None) ->
     text = _format_saved_swing_recommendations_summary(
         items,
         rec_date_iso=rec_date_iso,
-        notice="저장된 승인 추천을 UTF-8 안전 경로로 다시 보냅니다.",
     )
     return await _send_with_plain_fallback(text, label="15:00 saved recommendation resend")
 

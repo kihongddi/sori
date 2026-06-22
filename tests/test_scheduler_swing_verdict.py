@@ -89,7 +89,10 @@ def test_market_tag_overrides_stale_krx_payload_when_code_is_nxt(monkeypatch):
     ) == "[NXT]"
 
 
-def test_saved_swing_recommendation_summary_keeps_names_and_escapes_html():
+def test_saved_swing_recommendation_summary_keeps_market_tag_names_and_escapes_html(monkeypatch):
+    import news.scheduler as scheduler
+
+    monkeypatch.setattr(scheduler, "_is_nxt_code", lambda code: True)
     text = _format_saved_swing_recommendations_summary(
         [
             {
@@ -116,6 +119,7 @@ def test_saved_swing_recommendation_summary_keeps_names_and_escapes_html():
     assert "녹십자" in text
     assert "006280" in text
     assert "메인" in text
+    assert "[NXT]" in text
     assert "신약&lt;개발&gt;" in text
     assert "확인 &lt;필요&gt;" in text
     assert "?" not in text
