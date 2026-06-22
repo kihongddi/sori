@@ -4,6 +4,44 @@
 
 ## 2026-06-22
 
+### 긴급 재선정 필터를 15시 추천 기본값으로 전환
+
+**변경 파일**
+- `stock/screener.py` - 2-way 추천 최소점수 기본값을 52점에서 18점으로 낮추고 `SCREENER_TWO_WAY_MIN_RECOMMEND_SCORE` 환경변수로 조정 가능하게 변경. 최소 2종목, 최대 3종목과 기존 hard block은 유지.
+- `tests/test_screener_overnight_tier.py` - 기본 18점 확인, 18점 후보의 위험 추천 유지, 18점 미만 제외, 저유동성·5일선 이탈 후보 차단을 각각 검증하도록 테스트 보강.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-06-19와 2026-06-22에 정상 최소점수 52점 때문에 추천이 0종목이 됐고, 두 날 모두 운영 중 18점으로 임시 완화해 재선정해야 했다.
+- 사용자는 현금으로 비워두기보다 유동성·추세 강제 제외를 통과한 위험 후보에도 시드를 분산하는 운영 방식을 선택했다.
+- 임시 실행과 다음날 정상 실행의 기준이 달라 같은 문제가 반복되지 않도록 오늘 재선정 기준을 코드 기본값으로 올렸다.
+
+**리스크/롤백 포인트**
+- 18~51.9점 후보가 위험 추천으로 더 자주 포함되어 추천 빈도와 위험 종목 비중이 늘어난다.
+- 거래대금 30억원 미만, 거래량 20일 평균 0.7배 미만, 5일선 이탈, 상한가 구간 등 기존 hard block은 그대로라 해당 후보는 점수가 높아도 제외된다.
+- 이전 기준으로 롤백하려면 `.env`에 `SCREENER_TWO_WAY_MIN_RECOMMEND_SCORE=52.0`을 설정하거나 코드 기본값을 52.0으로 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m pytest -q tests/test_screener_overnight_tier.py
+# 12 passed
+py -X utf8 -c "import stock.screener as s; print(s.TWO_WAY_MIN_RECOMMEND_SCORE, s.TWO_WAY_MIN_RECOMMENDATIONS, s.HARD_MIN_TRADING_VALUE, s.HARD_MIN_VOLUME_RATIO)"
+# 18.0 2 3000000000 0.7
+py -X utf8 -m pytest -q
+# 161 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 2026-06-22 긴급 재선정의 18점 기준을 기본 필터로 전환하고, 약한 후보 허용과 hard block 유지 테스트를 추가했다.
+- **Not done**: 점수 18점 기준의 장기 백테스트 재실행과 실제 수익률 재조정은 이번 요청 범위에 포함하지 않았다. 자동 주문도 연결하지 않았다.
+- **Next top 3**: 다음 15시 정상 실행에서 2~3종목 수신 확인 / 위험 후보 시드 합계 100% 확인 / 1주일 운영 후 18~51.9점 후보 성과를 별도 집계.
+
+---
+
+## 2026-06-22
+
 ### 15시 추천 재전송 시장 태그 복구와 한글 깨짐 차단
 
 **변경 파일**

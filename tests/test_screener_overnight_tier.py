@@ -1,6 +1,6 @@
 """스크리너: 실제 종가베팅 점수 중심 추천."""
 
-from stock.screener import _attach_entry_guidance, screen_stocks
+from stock.screener import TWO_WAY_MIN_RECOMMEND_SCORE, _attach_entry_guidance, screen_stocks
 
 
 def _minimal_candidate(**extra):
@@ -27,8 +27,12 @@ def _minimal_candidate(**extra):
     return base
 
 
-def test_overnight_verdict_weak_score_is_not_forced_into_recommendation(monkeypatch):
-    """오버나이트 위험이면서 종가베팅 점수가 약하면 3종목을 채우려고 추천하지 않는다."""
+def test_default_min_recommend_score_matches_emergency_reselection_filter():
+    assert TWO_WAY_MIN_RECOMMEND_SCORE == 18.0
+
+
+def test_overnight_verdict_below_floor_is_not_forced_into_recommendation(monkeypatch):
+    """완화한 기본 문턱보다도 낮은 종목은 추천 수를 채우려고 넣지 않는다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -41,6 +45,10 @@ def test_overnight_verdict_weak_score_is_not_forced_into_recommendation(monkeypa
         "stock.screener.score_stock",
         lambda s, texts, adaptive=None: {"total": 45.0},
     )
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 17.9, "components": {}, "notes": []},
+    )
 
     buckets = screen_stocks([_minimal_candidate()], main_top_n=5, high_risk_top_n=3)
     assert len(buckets["ultra_high_risk"]) == 0
@@ -50,6 +58,29 @@ def test_overnight_verdict_weak_score_is_not_forced_into_recommendation(monkeypa
     assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
     assert buckets["filter_audit"]["pool_counts"]["two_way_risk"] == 0
     assert buckets["filter_audit"]["reason_counts"]["combined"]["종가베팅 기대값 부족"] == 1
+
+
+def test_default_floor_keeps_non_blocked_candidate_as_risk(monkeypatch):
+    """오늘 긴급 재선정처럼 18점 이상인 비차단 후보는 위험 추천으로 남긴다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 30.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 18.0, "components": {}, "notes": []},
+    )
+
+    buckets = screen_stocks([_minimal_candidate()], main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) == 1
+    assert buckets["risk"][0]["bucket"] == "risk"
 
 
 def test_overnight_verdict_danger_cannot_be_main_by_legacy_score(monkeypatch):
@@ -215,6 +246,7 @@ def test_two_way_uses_safe_reserve_to_reach_two_daily_picks(monkeypatch):
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 41.0})
     monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
+    monkeypatch.setattr("stock.screener.TWO_WAY_MIN_RECOMMEND_SCORE", 52.0)
 
     regular = _minimal_candidate(
         stock_code="000001",
@@ -266,8 +298,8 @@ def test_two_way_main_uses_optimized_policy(monkeypatch):
     assert buckets["filter_audit"]["selected_counts"]["main"] == 1
 
 
-def test_does_not_force_fill_three_slots(monkeypatch):
-    """조건 미달 후보가 섞여도 하루 3종목을 억지로 채우지 않는다."""
+def test_does_not_fill_slots_with_hard_blocked_candidates(monkeypatch):
+    """점수 문턱을 낮춰도 강제 제외 후보로 추천 칸을 채우지 않는다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -289,8 +321,20 @@ def test_does_not_force_fill_three_slots(monkeypatch):
         stock_diff=7.0,
         execution_strength=130,
     )
-    bad_1 = _minimal_candidate(stock_code="000002", name="위험테마", overnight_verdict="위험", overnight_score=35.0)
-    bad_2 = _minimal_candidate(stock_code="000003", name="과열테마", overnight_verdict="보류", overnight_score=42.0, stock_diff=28.0)
+    bad_1 = _minimal_candidate(
+        stock_code="000002",
+        name="저유동성",
+        overnight_verdict="위험",
+        overnight_score=35.0,
+        trading_value=2_000_000_000,
+    )
+    bad_2 = _minimal_candidate(
+        stock_code="000003",
+        name="5일선이탈",
+        overnight_verdict="보류",
+        overnight_score=42.0,
+        above_ma5=False,
+    )
 
     buckets = screen_stocks([good, bad_1, bad_2], main_top_n=5, high_risk_top_n=3)
 
