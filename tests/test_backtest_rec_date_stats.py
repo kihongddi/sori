@@ -70,7 +70,7 @@ def test_get_outcome_stats_by_rec_date_range_counts(monkeypatch):
     assert out["by_bucket"]["risk"]["stop_touches"] == 1
 
 
-def test_result_outcome_does_not_liquidate_on_stop_touch():
+def test_result_outcome_keeps_plain_backtest_return_rule():
     assert bt._result_outcome(6.31, 1) == "승"
     assert bt._result_outcome(-1.0, 1) == "패"
 
@@ -734,6 +734,161 @@ def test_feedback_actual_return_uses_official_buy_price(monkeypatch):
     assert out["actual_return_pct"] == -4.55
     assert out["outcome"] == "패"
     assert out["buy_vs_recommend_pct"] == 10.0
+
+
+def test_feedback_marks_loss_when_stop_touched_before_actual_sell(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10000,
+            "executed_at": "2026-06-12T19:00:00+09:00",
+        },
+    )
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10200,
+            "executed_at": "2026-06-15T08:10:00+09:00",
+        },
+    )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {
+            "rec_date": "2026-06-12",
+            "eval_date": "2026-06-15",
+            "code": "000001",
+            "entry": 10000,
+            "t1_marks": 10600,
+            "return_pct": 6.0,
+            "hit_stop": 1,
+            "low_hh": 8,
+            "low_mm": 5,
+        }
+    )
+
+    assert out["actual_return_pct"] == 2.0
+    assert out["stop_touched_before_sell"] is True
+    assert out["outcome"] == "패"
+
+
+def test_feedback_keeps_win_when_actual_sell_precedes_stop_touch(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10000,
+            "executed_at": "2026-06-12T19:00:00+09:00",
+        },
+    )
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10200,
+            "executed_at": "2026-06-15T08:01:00+09:00",
+        },
+    )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {
+            "rec_date": "2026-06-12",
+            "eval_date": "2026-06-15",
+            "code": "000001",
+            "entry": 10000,
+            "t1_marks": 10600,
+            "return_pct": 6.0,
+            "hit_stop": 1,
+            "low_hh": 8,
+            "low_mm": 5,
+        }
+    )
+
+    assert out["actual_return_pct"] == 2.0
+    assert out["stop_touched_before_sell"] is False
+    assert out["outcome"] == "승"
+
+
+def test_feedback_marks_loss_when_stop_touched_without_sell(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10000,
+            "executed_at": "2026-06-12T19:00:00+09:00",
+        },
+    )
+    monkeypatch.setattr(trade_review, "get_sell_execution_for_recommendation", lambda rec_date, code: None)
+
+    out = bt._attach_sell_execution_to_feedback(
+        {
+            "rec_date": "2026-06-12",
+            "eval_date": "2026-06-15",
+            "code": "000001",
+            "entry": 10000,
+            "t1_marks": 10600,
+            "return_pct": 6.0,
+            "hit_stop": 1,
+            "t1_low_hhmm": "08:05",
+        }
+    )
+
+    assert out["actual_sell_price"] is None
+    assert out["return_pct"] is None
+    assert out["stop_touched_before_sell"] is True
+    assert out["outcome"] == "패"
+    assert out["sell_status"] == "매도 전 -5% 터치 / 실제 매도 미확인"
+
+
+def test_feedback_ignores_sell_before_latest_buy(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10000,
+            "executed_at": "2026-06-12T19:25:40+09:00",
+        },
+    )
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 10,
+            "price": 10200,
+            "executed_at": "2026-06-12T19:25:00+09:00",
+        },
+    )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {"rec_date": "2026-06-12", "code": "000001", "entry": 10000, "t1_marks": 10600}
+    )
+
+    assert out["actual_buy_price"] == 10000
+    assert out["actual_sell_price"] is None
+    assert out["outcome"] == "보류"
+    assert out["sell_status"] == "매도 미확인 / 채점 보류"
 
 
 def test_feedback_with_sell_but_missing_buy_is_held_for_manual_check(monkeypatch):

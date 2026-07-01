@@ -344,6 +344,58 @@ def test_does_not_fill_slots_with_hard_blocked_candidates(monkeypatch):
     assert buckets["filter_audit"]["selected_counts"]["total"] == 1
 
 
+def test_no_main_day_pauses_when_all_risk_picks_are_overheated(monkeypatch):
+    """메인 없이 위험 후보가 전부 당일 과열이면 추천을 쉬어간다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    def fake_edge(stock):
+        return {"total": float(stock["edge"]), "components": {}, "notes": []}
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 41.0})
+    monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
+
+    candidates = [
+        _minimal_candidate(
+            stock_code="029460",
+            name="KC",
+            edge=47.9,
+            stock_diff=15.88,
+            overnight_verdict="조건부 진입",
+            overnight_score=67.0,
+        ),
+        _minimal_candidate(
+            stock_code="095610",
+            name="TES",
+            edge=35.7,
+            stock_diff=14.64,
+            overnight_verdict="위험",
+            overnight_score=74.0,
+        ),
+        _minimal_candidate(
+            stock_code="025320",
+            name="Synopex",
+            edge=29.9,
+            stock_diff=15.16,
+            overnight_verdict="위험",
+            overnight_score=60.0,
+            rsi=76.2,
+        ),
+    ]
+
+    buckets = screen_stocks(candidates, main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert buckets["risk"] == []
+    assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 0
+
+
 def test_screen_stocks_prefers_ka10063_intraday_investor_cache(monkeypatch):
     """15:00 추천용 스크리너는 장마감후 ka10066보다 장중 ka10063 수급을 먼저 쓴다."""
 

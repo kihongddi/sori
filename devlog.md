@@ -2,6 +2,58 @@
 
 ---
 
+## 2026-07-01
+
+### 실제 매도 전 -5% 터치 패 처리와 과열 위험 추천 차단
+
+**변경 파일**
+- `stock/backtest.py` - T+1 저가 시각을 저장하고, 실제 매도 전에 -5% 손절선이 먼저 터치되면 실제 매도가 플러스여도 패로 처리. 실제 매도 기록이 없더라도 매수 후 -5% 터치가 확인되면 패로 표시.
+- `stock/screener.py` - 메인 추천이 0개이고 남은 위험 후보가 전부 당일 과열/추격 위험이면 위험 추천도 비우도록 차단.
+- `tests/test_backtest_rec_date_stats.py` - 매도 전 손절 터치, 손절 전 매도, 매도 미확인 손절 터치, 재매수 전 낡은 매도 기록 무시를 검증.
+- `tests/test_screener_overnight_tier.py` - 2026-06-30처럼 메인 없이 과열 위험 후보만 남는 날 추천을 쉬는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 복기에서는 평가구간 최저가가 -5%를 찍어도 나중에 실제 매도가 플러스면 승으로 보일 수 있었다.
+- 사용자 기준은 “목표수익 미달 후 -5% 터치”가 아니라 “내 실제 매도 전에 -5%가 먼저 터치되면 패”이므로 손절선과 실제 매도 시각의 앞뒤 관계를 봐야 한다.
+- 2026-06-30 추천은 메인 종목이 없고 위험 후보 3개가 모두 당일 급등/과열 성격이라, 이런 날은 억지로 위험 추천을 내지 않는 편이 운영 원칙에 맞다.
+
+**리스크/롤백 포인트**
+- 분봉 저가 시각은 분 단위라, 실제 매도와 같은 분에 -5%가 찍히면 보수적으로 패로 처리한다.
+- 실제로는 -5% 전에 팔았지만 체결 기록이 DB에 없으면 패로 보일 수 있다. 이 경우 체결 기록을 먼저 가져오거나 수동 입력으로 보정해야 한다.
+- 메인 0개 + 전부 과열 위험 후보인 날은 추천이 0개가 될 수 있다. 다시 위험 후보를 허용하려면 `stock/screener.py`의 no-main pause 조건을 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\backtest.py stock\screener.py tests\test_backtest_rec_date_stats.py tests\test_screener_overnight_tier.py
+# 통과
+py -X utf8 -m pytest -q tests/test_backtest_rec_date_stats.py tests/test_screener_overnight_tier.py
+# 38 passed
+py -X utf8 -m pytest -q tests/test_20h_recommendation_detail.py tests/test_filter_audit.py
+# 9 passed
+py -X utf8 -m pytest -q
+# 166 passed
+py -X utf8 main.py --test
+# 테스트 완료
+@'
+from stock.backtest import reprice_evaluated_recommendations, get_evaluated_feedback_results_for_rec_date
+print(reprice_evaluated_recommendations(rec_date_eq="2026-06-30"))
+for r in get_evaluated_feedback_results_for_rec_date("2026-06-30"):
+    print(r["name"], r["hit_stop"], r["t1_low_hhmm"], r["stop_touched_before_sell"], r["outcome"])
+'@ | py -X utf8 -
+# 3
+# 케이씨 1 09:09 True 패
+# 테스 0 09:09 False 보류
+# 시노펙스 1 09:09 True 패
+```
+
+**Handoff**
+- **Done**: 실제 매도 전 -5% 터치 기준으로 복기 결과를 패 처리하고, 매도 기록이 없는 상태에서도 손절 터치가 확인되면 패로 표시하도록 바꿨다. 메인 없이 과열 위험 후보만 남는 추천도 차단했다.
+- **Not done**: 키움/토스 체결내역 자동 수집 자체는 이번 변경 범위가 아니며, 자동 주문 연결도 하지 않았다.
+- **Next top 3**: 오늘 실제 매도 체결내역을 DB에 반영해 복기 재확인 / 15시 추천에서 no-main pause 알림 문구 추가 여부 결정 / 과열 위험 후보 차단 기준을 1주일 결과로 재검토.
+
+---
+
 ## 2026-06-22
 
 ### 긴급 재선정 필터를 15시 추천 기본값으로 전환

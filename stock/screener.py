@@ -300,6 +300,27 @@ def _two_way_diversification_fill_ok(stock: dict) -> tuple[bool, list[str]]:
     return not blockers, blockers
 
 
+def _risk_candidate_requires_no_main_pause(stock: dict) -> bool:
+    """Return True when a risk pick is too hot to recommend on a no-main day."""
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    rsi = float(stock.get("rsi") or 0.0)
+    overnight_verdict = str(stock.get("overnight_verdict") or "")
+    discipline = stock.get("discipline_json") or {}
+    flags = discipline.get("flags") if isinstance(discipline, dict) else {}
+    if not isinstance(flags, dict):
+        flags = {}
+
+    if stock_gain >= HIGH_DAILY_GAIN:
+        return True
+    if stock_gain >= TWO_WAY_MAIN_MAX_DAILY_GAIN and overnight_verdict in ("위험", "보류"):
+        return True
+    if stock_gain >= 10.0 and rsi > MAX_RSI_MAIN:
+        return True
+    if stock_gain >= TWO_WAY_MAIN_MAX_DAILY_GAIN and bool(flags.get("chasing_risk")):
+        return True
+    return False
+
+
 def _stock_identity(stock: dict) -> tuple[str, str]:
     return (str(stock.get("stock_code") or ""), str(stock.get("name") or ""))
 
@@ -1179,6 +1200,20 @@ def screen_stocks(
                 else:
                     risk_selected.append(item)
 
+        if not main_selected and risk_selected and all(_risk_candidate_requires_no_main_pause(s) for s in risk_selected):
+            for item in risk_selected:
+                filtered_out.append(
+                    {
+                        "name": item.get("name", ""),
+                        "reason": "메인 0개 + 위험 후보 전부 과열/추격 위험",
+                    }
+                )
+            logger.info(
+                "two-way no-main pause: all selected risk picks are overheated (%d)",
+                len(risk_selected),
+            )
+            risk_selected = []
+
         logger.info(
             "-- two-way selected main=%d risk=%d pool_main=%d pool_risk=%d --",
             len(main_selected),
@@ -1212,6 +1247,7 @@ def screen_stocks(
                 "main_min_overnight_score": TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE,
                 "main_min_volume_ratio": TWO_WAY_MAIN_MIN_VOLUME_RATIO,
                 "main_fallback": "disabled",
+                "no_main_all_hot_pause": True,
                 "min_trading_value": min_trading_value,
                 "hard_min_trading_value": HARD_MIN_TRADING_VALUE,
                 "min_volume_ratio": MIN_VOLUME_RATIO,

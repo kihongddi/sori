@@ -132,6 +132,7 @@ def _ensure_tables():
             ("t1_eval_window", "TEXT"),
             ("t1_window_volume", "REAL"),
             ("t1_sell_window_volume", "REAL"),
+            ("t1_low_hhmm", "TEXT"),
             ("ai_verdict", "TEXT"),
             ("ai_hold_reason", "TEXT"),
         ):
@@ -181,6 +182,7 @@ class Recommendation(Base):
     t1_eval_window = Column(Text)
     t1_window_volume = Column(Float)
     t1_sell_window_volume = Column(Float)
+    t1_low_hhmm = Column(Text)
     t1_return_pct = Column(Float)
     t1_max_pct = Column(Float)
     t1_hit_target1 = Column(Integer)
@@ -594,6 +596,11 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
     )
     t1m = f"참고: {rec.t1_marks_method}" if rec.t1_marks_method else "T+1 (DB)"
     code_disp = _norm_stk_cd(str(rec.stock_code or "")) or str(rec.stock_code or "")
+    eval_date_s = ""
+    try:
+        eval_date_s = _next_weekday(date.fromisoformat(str(rec.rec_date)[:10])).isoformat()
+    except Exception:
+        eval_date_s = ""
     result = {
         "code": code_disp,
         "name": rec.stock_name,
@@ -627,16 +634,91 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         "discipline_json": json.loads(rec.discipline_json) if rec.discipline_json else {},
         "stock_diff": rec.stock_diff,
         "rec_date": rec.rec_date,
+        "eval_date": eval_date_s,
         "market_tag": _market_tag_from_trading_hours_json(
             rec.trading_hours_json, rec.stock_code
         ),
         "eval_window": rec.t1_eval_window,
         "window_volume": rec.t1_window_volume,
         "sell_window_volume": rec.t1_sell_window_volume,
+        "t1_low_hhmm": (rec.t1_low_hhmm or "").strip(),
         "ai_verdict": rec.ai_verdict or "approved",
         "ai_hold_reason": rec.ai_hold_reason or "",
     }
     return _attach_sell_execution_to_feedback(result)
+
+
+def _parse_kst_datetime(value: object) -> datetime | None:
+    text_value = str(value or "").strip()
+    if not text_value:
+        return None
+    try:
+        dt = datetime.fromisoformat(text_value.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        try:
+            return _KST.localize(dt)
+        except Exception:
+            return dt.replace(tzinfo=_KST)
+    return dt.astimezone(_KST)
+
+
+def _eval_hhmm_to_kst(eval_date_value: object, hhmm_value: object) -> datetime | None:
+    eval_date_s = str(eval_date_value or "").strip()[:10]
+    hhmm_s = str(hhmm_value or "").strip()
+    if not eval_date_s or not hhmm_s:
+        return None
+    m = re.match(r"^(\d{1,2}):?(\d{2})$", hhmm_s)
+    if not m:
+        return None
+    try:
+        d = date.fromisoformat(eval_date_s)
+        hh = int(m.group(1))
+        mm = int(m.group(2))
+        return _KST.localize(datetime.combine(d, datetime.min.time()).replace(hour=hh, minute=mm))
+    except Exception:
+        return None
+
+
+def _stop_touch_hhmm(result: dict) -> str:
+    low_hhmm = str(result.get("t1_low_hhmm") or "").strip()
+    if low_hhmm:
+        return low_hhmm
+    low_hh = result.get("low_hh")
+    low_mm = result.get("low_mm")
+    if low_hh is not None and low_mm is not None:
+        try:
+            return f"{int(low_hh):02d}:{int(low_mm):02d}"
+        except Exception:
+            return ""
+    return ""
+
+
+def _stop_touched_before_actual_sell(result: dict, sell_execution: dict | None) -> bool:
+    if not result.get("hit_stop"):
+        return False
+    low_hhmm = _stop_touch_hhmm(result)
+    stop_dt = _eval_hhmm_to_kst(result.get("eval_date"), low_hhmm)
+    if not stop_dt:
+        return False
+    if not sell_execution:
+        return True
+    sell_dt = _parse_kst_datetime(sell_execution.get("executed_at"))
+    if not sell_dt:
+        return False
+    # With minute candles, a same-minute stop touch is treated as before/same as the sell.
+    return stop_dt <= sell_dt
+
+
+def _set_stop_before_sell_loss(out: dict, sell_seen: bool) -> None:
+    low_hhmm = _stop_touch_hhmm(out)
+    out["stop_touched_before_sell"] = True
+    out["outcome"] = "패"
+    if sell_seen:
+        out["stop_touch_vs_sell_note"] = f"-5% 터치 {low_hhmm or '시각 미상'}가 실제 매도보다 먼저 발생"
+    else:
+        out["stop_touch_vs_sell_note"] = f"-5% 터치 {low_hhmm or '시각 미상'} 전 실제 매도 기록 없음"
 
 
 def _attach_sell_execution_to_feedback(result: dict) -> dict:
@@ -661,6 +743,8 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_return_pct"] = None
     out["high_miss_pct"] = None
     out["high_miss_amount"] = None
+    out["stop_touched_before_sell"] = False
+    out["stop_touch_vs_sell_note"] = ""
 
     try:
         from stock.trade_review import (
@@ -681,6 +765,12 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         buy_execution = None
         execution = None
 
+    if buy_execution and execution:
+        buy_dt = _parse_kst_datetime(buy_execution.get("executed_at"))
+        sell_dt = _parse_kst_datetime(execution.get("executed_at"))
+        if buy_dt and sell_dt and sell_dt < buy_dt:
+            execution = None
+
     if buy_execution:
         buy_price = _optional_float(buy_execution.get("price")) or 0.0
         buy_source = str(buy_execution.get("source") or "")
@@ -695,8 +785,12 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
 
     if not execution:
         out["return_pct"] = None
-        out["outcome"] = "보류"
-        out["sell_status"] = "매도 미확인 / 채점 보류"
+        if buy_execution and _stop_touched_before_actual_sell(out, None):
+            _set_stop_before_sell_loss(out, sell_seen=False)
+            out["sell_status"] = "매도 전 -5% 터치 / 실제 매도 미확인"
+        else:
+            out["outcome"] = "보류"
+            out["sell_status"] = "매도 미확인 / 채점 보류"
         return out
 
     sell_price = _optional_float(execution.get("price")) or 0.0
@@ -715,7 +809,12 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_sell_at"] = str(execution.get("executed_at") or "")
     out["actual_return_pct"] = actual_return
     out["return_pct"] = actual_return
-    out["outcome"] = _result_outcome(actual_return, out.get("hit_stop"))
+    stop_before_sell = _stop_touched_before_actual_sell(out, execution)
+    if stop_before_sell:
+        _set_stop_before_sell_loss(out, sell_seen=True)
+    else:
+        out["stop_touched_before_sell"] = False
+        out["outcome"] = _result_outcome(actual_return, 0)
     out["sell_status"] = source_label
     if not buy_execution:
         out["return_pct"] = None
@@ -1267,6 +1366,8 @@ def reprice_evaluated_recommendations(
             rec.t1_eval_window = out.get("eval_window")
             rec.t1_window_volume = out.get("window_volume")
             rec.t1_sell_window_volume = out.get("sell_window_volume")
+            if out.get("low_hh") is not None and out.get("low_mm") is not None:
+                rec.t1_low_hhmm = f"{int(out['low_hh']):02d}:{int(out['low_mm']):02d}"
             rec.t1_return_pct = out["t1_return"]
             rec.t1_max_pct = out["t1_max"]
             rec.t1_hit_target1 = out["hit_t1"]
@@ -1334,6 +1435,8 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                 rec.t1_eval_window = out.get("eval_window")
                 rec.t1_window_volume = out.get("window_volume")
                 rec.t1_sell_window_volume = out.get("sell_window_volume")
+                if out.get("low_hh") is not None and out.get("low_mm") is not None:
+                    rec.t1_low_hhmm = f"{int(out['low_hh']):02d}:{int(out['low_mm']):02d}"
                 rec.t1_return_pct = out["t1_return"]
                 rec.t1_max_pct = out["t1_max"]
                 rec.t1_hit_target1 = out["hit_t1"]
@@ -1393,6 +1496,11 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                     "high_mm": out.get("high_mm"),
                     "low_hh": out.get("low_hh"),
                     "low_mm": out.get("low_mm"),
+                    "t1_low_hhmm": (
+                        f"{int(out['low_hh']):02d}:{int(out['low_mm']):02d}"
+                        if out.get("low_hh") is not None and out.get("low_mm") is not None
+                        else ""
+                    ),
                 }
                 attached = _attach_sell_execution_to_feedback(result)
                 results.append(attached)
@@ -2008,6 +2116,11 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             if r.get("high_miss_pct") is not None
             else "- 고가 대비 차이: 보류"
         )
+        stop_order_line = (
+            f"- 손절 순서: {_html(r.get('stop_touch_vs_sell_note'))}"
+            if r.get("stop_touched_before_sell")
+            else ""
+        )
         lines = [
             f"{icon} <b>[{title} {idx}] {tag} {name} ({code})</b>",
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
@@ -2018,6 +2131,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             trace_line,
             manual_hint,
             f"- 실제 수익률: {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
+            stop_order_line,
             diff_line,
             "",
             "<b>차트 복기</b>",
@@ -2301,7 +2415,7 @@ def _build_actual_trade_report(
 
     lines = [
         f"📊 <b>{_html(title)}</b>\n",
-        "기준: 승패/수익률은 실제 매수·매도 체결가 기준. 매수 또는 매도 체결이 없으면 보류.\n",
+        "기준: 승패/수익률은 실제 매수·매도 체결가 기준. 실제 매도 전 -5% 터치가 있으면 패.\n",
         "참고: 고가/+3%/-5%는 추천 평가구간 기준 보조 지표입니다.\n",
         f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
         f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
@@ -2336,9 +2450,10 @@ def _build_actual_trade_report(
             parts.append(f"매도 {sell:,.0f}" if sell is not None else "매도 미확인")
             trade_line = " / ".join(parts)
         high_line = f" | 평가고가 {high:,.0f}" if high is not None else ""
+        stop_line = " | 매도 전 -5% 터치" if r.get("stop_touched_before_sell") else ""
         lines.append(
             f"  {icon} {rec_date} {_html(tag)} {market_tag} {name} | "
-            f"{trade_line}{high_line} [{_html(outcome)}]"
+            f"{trade_line}{high_line}{stop_line} [{_html(outcome)}]"
         )
         if outcome == "보류":
             lines.append(f"     - 보류 사유: {_html(_actual_report_missing_reason(r))}")
