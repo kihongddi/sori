@@ -1606,7 +1606,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
     # 결과 데이터를 텍스트로 정리
     stock_details = []
     for r in results:
-        outcome = r.get("outcome") or _result_outcome(r.get("return_pct"), r.get("hit_stop"))
+        outcome = _feedback_outcome(r)
         icon = {"승": "O", "패": "X"}.get(outcome, "X")
         warnings = r.get("risk_warnings", [])
         warnings_str = ", ".join(warnings) if warnings else "없음"
@@ -1620,9 +1620,21 @@ def generate_learning_report(results: list[dict]) -> str | None:
         mk = r.get("t1_marks", r.get("t1_open")) or 0
         hh = (r.get("t1_marks_hhmm") or "").strip()
         hh_s = f" [{hh} 봉]" if hh else ""
+        actual_return = _optional_float(r.get("actual_return_pct"))
+        actual_return_s = f"{actual_return:+.2f}%" if actual_return is not None else "보류"
+        actual_buy = _optional_float(r.get("actual_buy_price"))
+        actual_sell = _optional_float(r.get("actual_sell_price"))
+        actual_trade_s = (
+            f"실제매수 {actual_buy:,.0f} → 실제매도 {actual_sell:,.0f}"
+            if actual_buy is not None and actual_sell is not None
+            else "실제 매도 미확인"
+            if actual_buy is not None
+            else "실제 매수/매도 미확인"
+        )
         stock_details.append(
             f"[{icon}] {r.get('market_tag','[KRX]')} {r['name']} ({r['theme']}) [{r['bucket']}]\n"
-            f"  진입가(=시작가) {r['entry']:,.0f} | 기준가{hh_s} {mk:,.0f} ({(r.get('return_pct') or 0):+.2f}%) [{outcome}]\n"
+            f"  추천 기준가 {r['entry']:,.0f} | {actual_trade_s} | 실제수익률 {actual_return_s} [{outcome}]\n"
+            f"  참고 고가{hh_s} {mk:,.0f} ({(r.get('potential_return_pct') or r.get('return_pct') or 0):+.2f}%)\n"
             f"  T+1 09:00~10:00 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
             f"  스크리너: score={screen_score}, RSI={rsi}, "
             f"거래량배율={volume_ratio}, catch-up gap={catchup_gap}\n"
@@ -1634,10 +1646,13 @@ def generate_learning_report(results: list[dict]) -> str | None:
         )
 
     total = len(results)
-    wins = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
-    losses = total - wins
+    wins = sum(1 for r in results if _feedback_outcome(r) == "승")
+    losses = sum(1 for r in results if _feedback_outcome(r) == "패")
+    holds = sum(1 for r in results if _feedback_outcome(r) == "보류")
+    scored = wins + losses
     stop_touches = sum(1 for r in results if r.get("hit_stop"))
-    avg_ret = sum((r.get("return_pct") or 0) for r in results) / total
+    actual_returns = _feedback_actual_returns(results)
+    avg_ret = sum(actual_returns) / len(actual_returns) if actual_returns else 0.0
 
     # 최근 학습 보고서 가져와서 AI에게 같이 줌 (연속 학습)
     prev_lessons = get_recent_learnings(days=7)
@@ -1645,11 +1660,12 @@ def generate_learning_report(results: list[dict]) -> str | None:
     if prev_lessons:
         prev_context = f"\n\n## 최근 7일간 학습 교훈 (누적)\n{prev_lessons}\n"
 
-    prompt = f"""아래는 어제 SORI 오버나이트 스윙 추천의 T+1 백테스트 결과이다.
-(수익률은 다음날 09:00~09:10 최고가 기준이며, +3%/-5% 터치는 09:00~10:00 구간 참고 지표다.)
+    win_rate_s = f"{wins/scored*100:.0f}%" if scored else "0%"
+    prompt = f"""아래는 어제 SORI 오버나이트 스윙 추천의 실제 매매 복기 결과이다.
+승패와 수익률은 실제 매수·매도 체결가 기준이다. 실제 매도 전 -5% 터치가 있으면 패로 본다. +3%/-5% 터치는 09:00~10:00 구간 참고 지표다.
 
 ## 성적 요약
-전체 {total}건 | 승 {wins} | 패 {losses} | 승률 {wins/total*100:.0f}% | 평균수익률 {avg_ret:+.2f}% | -5% 터치 {stop_touches}건
+전체 {total}건 | 승 {wins} | 패 {losses} | 보류 {holds} | 승률 {win_rate_s} | 평균 실제수익률 {avg_ret:+.2f}% | -5% 터치 {stop_touches}건
 
 ## 종목별 상세 (스크리너 데이터 포함)
 {chr(10).join(stock_details)}
@@ -1673,7 +1689,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
 - 마크다운 표를 쓰지 마라. `|---|---|` 같은 표 구분선을 절대 쓰지 마라.
 - `**굵게**`, `## 제목` 같은 마크다운 문법을 쓰지 마라.
 - `청산`이라는 단어를 쓰지 마라. -5%는 승패가 아니라 `-5% 터치 리스크`라고만 표현해라.
-- 화면에 보이는 결과가 승이면, -5% 터치가 있어도 승으로 설명해라.
+- 화면에 보이는 결과가 패 또는 보류이면, 참고 고가가 플러스여도 승으로 설명하지 마라.
 - `미기록` 값은 실제 0으로 해석하지 말고 분석 근거에서 제외해라.
 - 수급 숫자는 금액이 아니라 수량이다. 외국인/기관/개인 수급에 `원`을 붙이지 마라."""
 
@@ -1724,7 +1740,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
             existing.wins = wins
             existing.losses = losses
             existing.avg_return = round(avg_ret, 2)
-            existing.win_rate = round(wins / total * 100, 1)
+            existing.win_rate = round(wins / scored * 100, 1) if scored else 0.0
             existing.report_text = report
             existing.key_lessons = key_lessons
             existing.created_at = datetime.now().isoformat()
@@ -1735,7 +1751,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
                 wins=wins,
                 losses=losses,
                 avg_return=round(avg_ret, 2),
-                win_rate=round(wins / total * 100, 1),
+                win_rate=round(wins / scored * 100, 1) if scored else 0.0,
                 report_text=report,
                 key_lessons=key_lessons,
                 created_at=datetime.now().isoformat(),
@@ -1753,7 +1769,7 @@ def generate_learning_report(results: list[dict]) -> str | None:
         "학습 보고서 생성 완료 (%s): %d건, 승률 %.0f%%",
         yesterday,
         total,
-        wins / total * 100,
+        (wins / scored * 100) if scored else 0.0,
     )
     return report
 
@@ -1847,6 +1863,26 @@ def _bucket_label(bucket: str | None) -> str:
     }.get(_canonical_bucket(bucket), _canonical_bucket(bucket) or "기타")
 
 
+def _feedback_outcome(row: dict) -> str:
+    """12:00 feedback outcome must follow attached actual-trade judgment."""
+    outcome = str((row or {}).get("outcome") or "").strip()
+    if outcome in ("승", "패", "보류"):
+        return outcome
+    actual_return = _optional_float((row or {}).get("actual_return_pct"))
+    if actual_return is not None:
+        return _result_outcome(actual_return, 0)
+    return "보류"
+
+
+def _feedback_actual_returns(rows: list[dict]) -> list[float]:
+    values: list[float] = []
+    for row in rows or []:
+        v = _optional_float(row.get("actual_return_pct"))
+        if v is not None:
+            values.append(float(v))
+    return values
+
+
 def _bucket_outcome_counts(items: list[dict]) -> list[str]:
     buckets = ["main", "risk"]
     lines: list[str] = []
@@ -1854,10 +1890,12 @@ def _bucket_outcome_counts(items: list[dict]) -> list[str]:
         rows = [r for r in items if _canonical_bucket(r.get("bucket")) == b]
         if not rows:
             continue
-        wins = sum(1 for r in rows if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
-        losses = len(rows) - wins
+        wins = sum(1 for r in rows if _feedback_outcome(r) == "승")
+        losses = sum(1 for r in rows if _feedback_outcome(r) == "패")
+        holds = sum(1 for r in rows if _feedback_outcome(r) == "보류")
         stop_touches = sum(1 for r in rows if r.get("hit_stop"))
-        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패 / -5%터치 {stop_touches}건")
+        hold_text = f"/{holds}보류" if holds else ""
+        lines.append(f"- {_bucket_label(b)}: {wins}승/{losses}패{hold_text} / -5%터치 {stop_touches}건")
     return lines
 
 
@@ -1918,21 +1956,23 @@ def build_feedback_detail_report(results: list[dict]) -> str:
     results = sorted([dict(x) for x in results], key=_bucket_sort_key)
 
     total = len(results)
-    wins = sum(1 for r in results if _result_outcome(r.get("return_pct"), r.get("hit_stop")) == "승")
-    losses = total - wins
+    wins = sum(1 for r in results if _feedback_outcome(r) == "승")
+    losses = sum(1 for r in results if _feedback_outcome(r) == "패")
+    holds = sum(1 for r in results if _feedback_outcome(r) == "보류")
     stop_touches = sum(1 for r in results if r.get("hit_stop"))
-    avg_ret = sum((r.get("return_pct") or 0) for r in results) / total if total else 0.0
+    actual_returns = _feedback_actual_returns(results)
+    avg_ret = sum(actual_returns) / len(actual_returns) if actual_returns else 0.0
     lines = [
         "🧾 <b>[12:00 종목별 상세 피드백]</b>",
-        f"요약: 전체 {total}건 | 승 {wins}건 | 패 {losses}건 | 평균 {avg_ret:+.2f}% | -5% 터치 {stop_touches}건",
+        f"요약: 전체 {total}건 | 승 {wins}건 | 패 {losses}건 | 보류 {holds}건 | 평균 실제 {avg_ret:+.2f}% | -5% 터치 {stop_touches}건",
     ]
     bucket_lines = _bucket_outcome_counts(results)
     if bucket_lines:
         lines.append("버킷별 성과:")
         lines.extend(bucket_lines)
     for i, r in enumerate(results, 1):
-        pnl = r.get("return_pct")
-        pnl = float(pnl) if pnl is not None else 0.0
+        pnl = _optional_float(r.get("actual_return_pct"))
+        ref_pnl = _optional_float(r.get("potential_return_pct") or r.get("return_pct"))
         bucket = r.get("bucket", "main")
         bucket_label = _html(_bucket_label(bucket))
         theme = _html(r.get("theme", ""))
@@ -1941,7 +1981,7 @@ def build_feedback_detail_report(results: list[dict]) -> str:
         issues_str = _html(", ".join(str(x) for x in issues[:4]) if issues else "없음")
         warnings_str = _html(", ".join(str(x) for x in warnings[:4]) if warnings else "없음")
         discipline_summary = _html(str(r.get("discipline_summary") or "").strip())
-        outcome = r.get("outcome") or _result_outcome(r.get("return_pct"), r.get("hit_stop"))
+        outcome = _feedback_outcome(r)
         pnl_icon = {"승": "✅", "패": "❌"}.get(outcome, "❌")
 
         lines.append(
@@ -1955,7 +1995,7 @@ def build_feedback_detail_report(results: list[dict]) -> str:
             f"저가 {_optional_float(r.get('t1_low')) or 0:,.0f} / 종가 {_optional_float(r.get('t1_close')) or 0:,.0f}"
         )
         lines.append(
-            f"- 성과: 기준가 수익률 {pnl:+.2f}% | 판정 {outcome} | 장중최대 {_optional_float(r.get('max_pct')) or 0:+.2f}% | 장중최저 {_optional_float(r.get('min_pct')) or 0:+.2f}%"
+            f"- 성과: 실제 수익률 {_fmt_pct(pnl)} | 판정 {outcome} | 참고 고가수익률 {_fmt_pct(ref_pnl)} | 장중최대 {_optional_float(r.get('max_pct')) or 0:+.2f}% | 장중최저 {_optional_float(r.get('min_pct')) or 0:+.2f}%"
         )
         lines.append(
             f"- 조건체크: +3% {'도달' if r.get('hit_target1') else '미달'} / "

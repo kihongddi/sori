@@ -4,6 +4,59 @@
 
 ## 2026-07-01
 
+### 정오 피드백 승패를 실제 매도 기준으로 통일
+
+**변경 파일**
+- `stock/backtest.py` - 정오 종목별 상세/학습 리포트/버킷 요약이 참고 고가 수익률로 승패를 다시 계산하지 않고, 실제 매수·매도 체결 기준으로 붙은 `outcome`만 사용하도록 수정.
+- `tests/test_backtest_rec_date_stats.py` - 참고 고가 기준으로는 전부 플러스여도 실제 판정이 1승/2패면 리포트가 1승/2패로 나오는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-07-01 정오 이후 텔레그램 피드백에서 사용자는 실제로 테스만 익절했고 나머지는 정리하지 못했는데, 일부 리포트가 평가구간 고가/기준가 수익률을 다시 승패로 세어 `3승`처럼 보일 수 있었다.
+- 정오 피드백의 기준은 백테스트 고가가 아니라 실제 매도 체결이다. 실제 매도 전 -5% 터치 또는 매도 미확인 손절 터치는 패로 남아야 하고, 실제 매도가 확인된 종목만 실제 수익률로 승패를 세야 한다.
+- 현재 코드 기준 2026-06-30 추천은 케이씨 패, 테스 승(+1.90%), 시노펙스 패로 재현된다.
+
+**리스크/롤백 포인트**
+- 실제 매도 기록이 늦게 들어오면 리포트가 처음엔 패/보류로 보였다가 이후 재전송 시 바뀔 수 있다.
+- 학습 리포트 평균 수익률은 실제 매도 수익률이 있는 종목만 평균에 반영한다. 매도 미확인 손절 패는 승패에는 들어가지만 평균 실제수익률에는 가격이 없어 빠진다.
+- 롤백하려면 `stock/backtest.py`의 `_feedback_outcome()` 적용과 테스트 추가분을 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# 통과
+py -X utf8 -m pytest -q tests/test_backtest_rec_date_stats.py
+# 27 passed
+py -X utf8 -m pytest -q tests/test_toss_order_tracker.py tests/test_trade_review.py tests/test_20h_recommendation_detail.py
+# 20 passed
+@'
+from stock.backtest import get_evaluated_feedback_results_for_rec_date, build_feedback_summary_report, build_feedback_detail_report
+rows = get_evaluated_feedback_results_for_rec_date("2026-06-30")
+print(build_feedback_summary_report(rows).splitlines()[1])
+print(build_feedback_detail_report(rows).splitlines()[1])
+for r in rows:
+    print(r.get("name"), r.get("outcome"), r.get("actual_return_pct"), r.get("sell_status"))
+'@ | py -X utf8 -
+# 승 1 / 패 2 / 보류 0
+# 요약: 전체 3건 | 승 1건 | 패 2건 | 보류 0건 | 평균 실제 +1.90% | -5% 터치 2건
+# 케이씨 패 None 매도 전 -5% 터치 / 실제 매도 미확인
+# 테스 승 1.9 토스 공식 체결
+# 시노펙스 패 None 매도 전 -5% 터치 / 실제 매도 미확인
+py -X utf8 -m pytest -q
+# 170 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 정오 피드백/학습 리포트의 승패 집계를 실제 체결 기반 outcome으로 통일했고, 2026-06-30 추천 결과가 1승/2패로 재현됨을 확인했다.
+- **Not done**: 운영 중인 봇 프로세스 재시작은 사용자가 직접 `/restart` 하거나 운영 방식 확인 후 진행해야 한다. 자동 주문 연결은 하지 않았다.
+- **Next top 3**: 봇 재시작 후 정오 피드백 재전송 확인 / 매도 체결 수집 지연 시 보류·패 표기 정책 문구 보강 / `/report`와 정오 피드백 문구 일치 여부 점검.
+
+---
+
+## 2026-07-01
+
 ### 급등 추격 후보 후순위화와 15% 차단
 
 **변경 파일**

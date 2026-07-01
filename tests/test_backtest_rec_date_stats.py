@@ -115,6 +115,141 @@ def test_clean_learning_report_fixes_flow_unit_wording():
     assert " 원" not in out
 
 
+def test_feedback_detail_report_counts_actual_outcomes_not_reference_highs():
+    text = bt.build_feedback_detail_report(
+        [
+            {
+                "code": "000001",
+                "name": "손절종목",
+                "market_tag": "[KRX]",
+                "bucket": "risk",
+                "theme": "테마",
+                "entry": 10000,
+                "t1_marks": 10600,
+                "t1_high": 10600,
+                "t1_low": 9400,
+                "t1_close": 9500,
+                "return_pct": None,
+                "potential_return_pct": 6.0,
+                "actual_return_pct": None,
+                "outcome": "패",
+                "max_pct": 6.0,
+                "min_pct": -6.0,
+                "hit_target1": 1,
+                "hit_target2": 1,
+                "hit_stop": 1,
+                "screen_score": 80,
+                "rsi": 60,
+                "volume_ratio": 2.0,
+                "catchup_gap": 1.2,
+                "inv_foreign": 0,
+                "inv_inst": 0,
+                "inv_indiv": 0,
+                "stock_diff": 5.0,
+                "news_issues": [],
+                "risk_warnings": [],
+                "discipline_summary": "",
+            },
+            {
+                "code": "000002",
+                "name": "익절종목",
+                "market_tag": "[KRX]",
+                "bucket": "risk",
+                "theme": "테마",
+                "entry": 10000,
+                "t1_marks": 10400,
+                "t1_high": 10400,
+                "t1_low": 9900,
+                "t1_close": 10100,
+                "return_pct": 1.5,
+                "potential_return_pct": 4.0,
+                "actual_return_pct": 1.5,
+                "outcome": "승",
+                "max_pct": 4.0,
+                "min_pct": -1.0,
+                "hit_target1": 1,
+                "hit_target2": 0,
+                "hit_stop": 0,
+                "screen_score": 70,
+                "rsi": 55,
+                "volume_ratio": 1.8,
+                "catchup_gap": 1.0,
+                "inv_foreign": 0,
+                "inv_inst": 0,
+                "inv_indiv": 0,
+                "stock_diff": 3.0,
+                "news_issues": [],
+                "risk_warnings": [],
+                "discipline_summary": "",
+            },
+        ]
+    )
+
+    assert "승 1건 | 패 1건" in text
+    assert "위험: 1승/1패" in text
+    assert "실제 수익률 보류 | 판정 패 | 참고 고가수익률 +6.00%" in text
+    assert "승 2건" not in text
+
+
+def test_learning_report_prompt_uses_actual_trade_outcomes(monkeypatch):
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+
+    captured = {}
+
+    def fake_call_ai(system, prompt, max_tokens=0):
+        captured["prompt"] = prompt
+        return "핵심 교훈: 실제 매도 기준으로만 승패를 본다."
+
+    monkeypatch.setattr("news.summarizer.call_ai", fake_call_ai)
+
+    base = {
+        "rec_date": "2026-06-30",
+        "code": "000001",
+        "market_tag": "[KRX]",
+        "name": "테스트",
+        "theme": "테마",
+        "bucket": "risk",
+        "entry": 10000,
+        "t1_marks": 10600,
+        "t1_marks_hhmm": "09:01",
+        "t1_high": 10600,
+        "t1_low": 9400,
+        "max_pct": 6.0,
+        "min_pct": -6.0,
+        "screen_score": 70,
+        "rsi": 60,
+        "volume_ratio": 2.0,
+        "catchup_gap": 1.0,
+        "inv_foreign": 0,
+        "inv_inst": 0,
+        "inv_indiv": 0,
+        "news_issues": [],
+        "risk_warnings": [],
+        "stock_diff": 5.0,
+        "discipline_summary": "",
+        "hit_target1": 1,
+        "hit_target2": 1,
+    }
+    rows = [
+        {**base, "name": "손절종목", "outcome": "패", "return_pct": None, "potential_return_pct": 6.0, "actual_return_pct": None, "hit_stop": 1},
+        {**base, "name": "익절종목", "outcome": "승", "return_pct": 1.9, "potential_return_pct": 6.0, "actual_return_pct": 1.9, "hit_stop": 0},
+        {**base, "name": "미매도종목", "outcome": "패", "return_pct": None, "potential_return_pct": 5.0, "actual_return_pct": None, "hit_stop": 1},
+    ]
+
+    report = bt.generate_learning_report(rows)
+
+    assert report
+    prompt = captured["prompt"]
+    assert "실제 매매 복기 결과" in prompt
+    assert "전체 3건 | 승 1 | 패 2 | 보류 0" in prompt
+    assert "승 3" not in prompt
+    assert "참고 고가" in prompt
+
+
 def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatch):
     """rec_date에 시각이 붙어도 앞 10자로 구간에 포함된다."""
     engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
