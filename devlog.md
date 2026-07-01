@@ -4,6 +4,45 @@
 
 ## 2026-07-01
 
+### 15시 추천 DM 내부 지시문 누수 제거
+
+**변경 파일**
+- `news/scheduler.py` - 15시 오버나이트 추천 DM 압축 전에 AI가 흘린 영어 작성 지시문(`We need to...`, `following constraints`, `current price`, `target +3%`, `stop loss` 등)을 줄 단위로 제거하도록 필터 확장.
+- `tests/test_swing_prompt_leak_filter.py` - 사용자가 받은 것과 같은 영어 추론/작성 지시문이 DM 요약에 섞이지 않고 실제 `오버나이트 진입 판단`과 근거만 남는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 15시 추천 DM에서 `진입 기준가(고정)` 아래에 사용자가 볼 필요가 없는 AI 작성 지시문이 그대로 노출됐다.
+- 기존 필터는 `system instruction`, `do not`, `작성하세요` 같은 명시적 규칙 문구만 제거했고, 이번처럼 `We need to produce answer in Korean...` 형태의 영어 추론/계획 문장은 잡지 못했다.
+- 추천 메시지는 종목 판단과 매매 기준만 보여야 하므로, 출력 직전 압축 단계에서 내부 지시문 계열 문장을 제거한다.
+
+**리스크/롤백 포인트**
+- 영어로 된 정상 근거 문장 중 `current price`, `target +3`, `stop loss` 같은 표현이 들어가면 제거될 수 있다. 다만 SORI 15시 추천 DM은 한국어 본문만 허용하므로 의도한 제한이다.
+- 롤백하려면 `news/scheduler.py`의 `_PROMPT_LEAK_PATTERNS` 추가분과 `tests/test_swing_prompt_leak_filter.py`의 신규 테스트를 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile news\scheduler.py tests\test_swing_prompt_leak_filter.py
+# 통과
+py -X utf8 -m pytest -q tests/test_swing_prompt_leak_filter.py
+# 3 passed
+py -X utf8 -m pytest -q tests/test_scheduler_swing_verdict.py tests/test_20h_recommendation_detail.py tests/test_swing_prompt_leak_filter.py
+# 21 passed
+py -X utf8 -m pytest -q
+# 171 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 15시 추천 DM에 영어 내부 작성 지시문이 섞이는 경로를 재현 테스트로 고정하고, 전송 전 요약 필터에서 제거하도록 수정했다.
+- **Not done**: 운영 중인 봇 프로세스 재시작은 하지 않았다. 적용하려면 텔레그램 `/restart` 또는 운영 프로세스 재시작이 필요하다.
+- **Next top 3**: 봇 재시작 후 다음 15시 추천 DM 확인 / 다른 AI 리포트 경로에도 같은 누수 필터 공통화 검토 / 추천 문구를 더 짧은 규칙 기반 템플릿으로 줄이는 방안 검토.
+
+---
+
+## 2026-07-01
+
 ### 정오 피드백 승패를 실제 매도 기준으로 통일
 
 **변경 파일**
