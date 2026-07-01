@@ -4,6 +4,47 @@
 
 ## 2026-07-01
 
+### 15시 추천 DM 문장 중간 절단 방지
+
+**변경 파일**
+- `news/scheduler.py` - 15시 추천/보류 DM 요약에서 `clean[:90]`으로 문장을 강제 절단하던 로직을 제거. 각 불릿은 첫 완성 문장까지만 사용하고, 문장부호가 없을 때도 공백·구분점 기준으로만 줄이도록 변경.
+- `news/scheduler.py` - `테마 모멘텀`, `매매 전략`, `리스크 요인` 같은 섹션 제목이 불릿 근거로 섞이지 않도록 필터 추가.
+- `tests/test_swing_prompt_leak_filter.py` - `RSI`, `A`, `이어질`처럼 문장 중간에서 잘린 조각이 DM에 남지 않는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-07-01 15:02 추천 DM에서 삼성E&A/우진/DL 메시지가 `RSI`, `A`, `이어질`처럼 문장 중간에서 끊겨 사용자에게 전달됐다.
+- 원인은 텔레그램 전송 길이 문제가 아니라, SORI가 AI 원문을 짧게 만드는 과정에서 불릿마다 앞 90자만 잘라 쓰는 코드였다.
+- 추천 메시지는 짧더라도 문장이 끝난 상태로 보여야 하므로, 불완전한 두 번째 문장과 목차 조각은 버리고 첫 번째 완성 문장 중심으로 압축한다.
+
+**리스크/롤백 포인트**
+- 한 불릿에 여러 문장이 있어도 첫 문장만 남기므로 DM이 더 짧아질 수 있다. 대신 문장 중간 절단과 목차 섞임은 줄어든다.
+- AI가 마침표 없이 매우 긴 문장을 쓰면 `...`로 명시적으로 생략 처리한다. 예전처럼 조용히 단어 중간에서 끊지는 않는다.
+- 롤백하려면 `news/scheduler.py`의 `_trim_compact_sentence()`/`_compact_point_from_line()` 적용과 신규 테스트를 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile news\scheduler.py tests\test_swing_prompt_leak_filter.py
+# 통과
+py -X utf8 -m pytest -q tests/test_swing_prompt_leak_filter.py
+# 5 passed
+py -X utf8 -m pytest -q tests/test_scheduler_swing_verdict.py tests/test_20h_recommendation_detail.py tests/test_swing_prompt_leak_filter.py
+# 23 passed
+py -X utf8 -m pytest -q
+# 173 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 15시 추천/보류 DM 요약이 문장 중간에서 잘리지 않도록 수정하고, 사용자가 받은 형태의 끊김을 회귀 테스트로 고정했다.
+- **Not done**: 운영 봇 재시작은 하지 않았다. 현재 떠 있는 봇은 이전 코드일 수 있으므로 `/restart`가 필요하다.
+- **Next top 3**: 봇 재시작 후 다음 추천 DM 실물 확인 / 15시 추천을 AI 장문 요약 대신 규칙 기반 카드로 전환 검토 / 보류 사유와 승인 사유의 최대 불릿 수 조정.
+
+---
+
+## 2026-07-01
+
 ### 15시 추천 DM 내부 지시문 누수 제거
 
 **변경 파일**

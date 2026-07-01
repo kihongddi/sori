@@ -39,6 +39,40 @@ We need to produce answer in Korean, following constraints: total length 700-900
     assert "종가 진입 점수 79점" in compact
 
 
+def test_compact_swing_report_keeps_complete_sentence_boundaries():
+    text = """
+오버나이트 진입 판단: 매수 적합
+- 현재가 51,500원은 EMA20 위에 있고 종가 진입 점수 79점으로 기술 조건은 양호합니다. 다만 장중 변동성이 커서 추격 매수는 피해야 합니다.
+- 목표가는 53,045원과 54,075원, 손절은 48,925원입니다.
+"""
+
+    compact = _compact_swing_report(text)
+
+    assert "기술 조건은 양호합니다." in compact
+    assert "다만 장중 변동성이" not in compact
+    assert "목표가는 53,045원과 54,075원" in compact
+
+
+def test_compact_swing_reject_reason_drops_headings_and_cut_fragments():
+    text = """
+오버나이트 진입 판단: 보류
+- 현재가 17,680원은 MA20(17,670원) 위에 있으나 MA5(16,348원) 아래에 위치해 단기 하락세가 남아 있습니다. MACD가 골든크로스이지만 RSI
+2. **테마 모멘텀**
+- 건설_해외건설 테마는 7.81% 상승 중이며, DL은 테마 대비 5.1% 상승으로 2.7%p의 catch-up 여지가 남아 있습니다. 내일도 테마 추세가 이어질
+- 현재가 45,450원에서 MA5(43,790) < MA20(48,398)이며, MACD 히스토그램이 -193.51로 하락 추세를 보여 매수 우위가 부족합니다. A
+"""
+
+    compact = _compact_swing_reject_reason(text)
+
+    assert "단기 하락세가 남아 있습니다." in compact
+    assert "catch-up 여지가 남아 있습니다." in compact
+    assert "매수 우위가 부족합니다." in compact
+    assert "테마 모멘텀" not in compact
+    assert "RSI" not in compact
+    assert "이어질" not in compact
+    assert "\n• A" not in compact
+
+
 def test_compact_swing_reject_reason_removes_prompt_rule_leaks():
     text = """
 오버나이트 진입 판단: 보류

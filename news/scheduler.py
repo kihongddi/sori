@@ -592,6 +592,78 @@ def _strip_prompt_leak_lines(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+_COMPACT_SECTION_HEADINGS = {
+    "오버나이트 진입 판단",
+    "테마 모멘텀",
+    "단기 기술 분석",
+    "거래량/체결강도 해석",
+    "거래량 체결강도 해석",
+    "매매 전략",
+    "뉴스/이슈 연결",
+    "뉴스 이슈 연결",
+    "리스크 요인",
+}
+
+
+def _trim_compact_sentence(text: str, *, max_chars: int = 160) -> str:
+    """DM 요약 문장을 중간 단어/문장으로 끊지 않도록 줄인다."""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    first_sentence = next(
+        (
+            m.end()
+            for m in re.finditer(r"(?<!\d)[.!?](?=\s|$)|[。！？](?=\s|$)", clean)
+            if m.end() >= 20
+        ),
+        None,
+    )
+    if first_sentence and first_sentence < len(clean):
+        return clean[:first_sentence].strip()
+    if len(clean) <= max_chars:
+        return clean
+
+    window = clean[: max_chars + 1]
+    sentence_ends = [
+        m.end()
+        for m in re.finditer(r"(?<!\d)[.!?](?=\s|$)|[。！？](?=\s|$)", window)
+        if m.end() >= 35
+    ]
+    if sentence_ends:
+        return clean[: sentence_ends[-1]].strip()
+
+    split_at = -1
+    for token in (" / ", " — ", " - ", ", ", "이며 ", "이고 ", "지만 ", "하나 "):
+        pos = window.rfind(token)
+        if pos >= 35:
+            split_at = max(split_at, pos)
+    if split_at >= 35:
+        return clean[:split_at].rstrip(" ,-/—") + "..."
+
+    cut = window.rfind(" ")
+    if cut >= 35:
+        return clean[:cut].rstrip(" ,-/—") + "..."
+    return clean[:max_chars].rstrip(" ,-/—") + "..."
+
+
+def _compact_point_from_line(line: str, *, max_chars: int = 160) -> str:
+    raw = str(line or "").strip()
+    if not raw or re.match(r"^(?:#{1,6}\s*|---+|\d+\s*[.)])", raw):
+        return ""
+
+    clean = raw.lstrip("-• ").strip()
+    clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean)
+    clean = re.sub(r"\s+", " ", clean).strip(" -•")
+    if not clean:
+        return ""
+
+    heading_key = re.sub(r"[:：]\s*$", "", clean).strip()
+    if heading_key in _COMPACT_SECTION_HEADINGS:
+        return ""
+    if len(heading_key) <= 18 and not re.search(r"[.!?。！？]|[0-9%원점]", heading_key):
+        return ""
+
+    return _trim_compact_sentence(clean, max_chars=max_chars)
+
+
 def _compact_swing_report(raw_report: str) -> str:
     """15시 추천 DM용 AI 리포트 압축. 내부 지시문 누출 줄은 제거한다."""
     text = _strip_prompt_leak_lines(raw_report)
@@ -605,13 +677,10 @@ def _compact_swing_report(raw_report: str) -> str:
     verdict = re.sub(r"\s+", " ", lines[0])[:120]
     points: list[str] = []
     for ln in lines[1:]:
-        if ln.startswith(("1.", "2.", "3.", "4.", "##", "---")):
-            continue
-        clean = ln.lstrip("-• ").strip()
+        clean = _compact_point_from_line(ln)
         if not clean:
             continue
-        clean = re.sub(r"\s+", " ", clean)
-        points.append(clean[:90])
+        points.append(clean)
         if len(points) >= 3:
             break
 
@@ -630,11 +699,10 @@ def _compact_swing_reject_reason(raw_reason: str) -> str:
     head = re.sub(r"\s+", " ", lines[0])[:120]
     points: list[str] = []
     for ln in lines[1:]:
-        clean = ln.lstrip("-• ").strip()
+        clean = _compact_point_from_line(ln)
         if not clean:
             continue
-        clean = re.sub(r"\s+", " ", clean)
-        points.append(clean[:90])
+        points.append(clean)
         if len(points) >= 3:
             break
     body = "\n".join(f"• {p}" for p in points) if points else "• 상세 사유 없음"
