@@ -83,6 +83,83 @@ def test_default_floor_keeps_non_blocked_candidate_as_risk(monkeypatch):
     assert buckets["risk"][0]["bucket"] == "risk"
 
 
+def test_two_way_blocks_plus_15_chase_from_recommendations(monkeypatch):
+    """점수와 기술점수가 좋아도 당일 +15% 추격 자리는 추천하지 않는다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 90.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 88.0, "components": {}, "notes": []},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="000015",
+        name="추격금지",
+        stock_diff=15.0,
+        rsi=65.0,
+        overnight_verdict="종가 진입 적합",
+        overnight_score=88.0,
+        execution_strength=130,
+    )
+    buckets = screen_stocks([candidate], main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert buckets["risk"] == []
+    assert buckets["filter_audit"]["pool_counts"]["strict_blocked"] == 1
+    assert buckets["filter_audit"]["pool_counts"]["two_way_risk"] == 0
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 0
+    assert buckets["filter_audit"]["reason_counts"]["combined"]["추격매수 차단"] == 1
+    assert buckets["filter_audit"]["thresholds"]["chase_hard_block_daily_gain"] == 15.0
+
+
+def test_two_way_prefers_calm_risk_over_soft_chase_candidate(monkeypatch):
+    """+12~15% 후보는 완전 삭제하지 않되 덜 오른 후보보다 뒤로 민다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    def fake_edge(stock):
+        return {"total": float(stock["edge"]), "components": {}, "notes": []}
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 90.0})
+    monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
+    monkeypatch.setattr("stock.screener.TWO_WAY_MAX_RECOMMENDATIONS", 1)
+
+    chase = _minimal_candidate(
+        stock_code="000012",
+        name="후순위추격",
+        edge=80.0,
+        stock_diff=14.2,
+        overnight_verdict="위험",
+        overnight_score=72.0,
+    )
+    calm = _minimal_candidate(
+        stock_code="000006",
+        name="덜오른후보",
+        edge=55.0,
+        stock_diff=6.0,
+        overnight_verdict="위험",
+        overnight_score=62.0,
+    )
+    buckets = screen_stocks([chase, calm], main_top_n=5, high_risk_top_n=3)
+
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) == 1
+    assert buckets["risk"][0]["name"] == "덜오른후보"
+    assert buckets["filter_audit"]["reason_counts"]["combined"]["추격매수 후순위"] == 1
+
+
 def test_overnight_verdict_danger_cannot_be_main_by_legacy_score(monkeypatch):
     """기존 테마 점수가 강해도 기술엔진 위험이면 메인으로 올리지 않는다."""
 
@@ -344,8 +421,8 @@ def test_does_not_fill_slots_with_hard_blocked_candidates(monkeypatch):
     assert buckets["filter_audit"]["selected_counts"]["total"] == 1
 
 
-def test_no_main_day_pauses_when_all_risk_picks_are_overheated(monkeypatch):
-    """메인 없이 위험 후보가 전부 당일 과열이면 추천을 쉬어간다."""
+def test_no_main_day_caps_when_all_risk_picks_are_overheated(monkeypatch):
+    """메인 없이 위험 후보가 전부 당일 과열이면 0개가 아니라 최대 1개로 줄인다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -391,9 +468,10 @@ def test_no_main_day_pauses_when_all_risk_picks_are_overheated(monkeypatch):
     buckets = screen_stocks(candidates, main_top_n=5, high_risk_top_n=3)
 
     assert buckets["main"] == []
-    assert buckets["risk"] == []
+    assert len(buckets["risk"]) == 1
+    assert any("최대 1개 제한 추천" in x for x in buckets["risk"][0]["risk_warnings"])
     assert buckets["filter_audit"]["pool_counts"]["two_way_main"] == 0
-    assert buckets["filter_audit"]["selected_counts"]["total"] == 0
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 1
 
 
 def test_screen_stocks_prefers_ka10063_intraday_investor_cache(monkeypatch):

@@ -9,6 +9,7 @@
 #   2. 종가 > MA5
 #   3. RSI < 75
 #   4. 상한가(+29%↑) 구간
+#   5. 종가베팅 추격매수 구간(+12%↑ 감점, +15%↑ 강제 제외 기본값)
 #
 # 위험등급(2026-05-22):
 #   - main: 최적화 기준상 다음날 09~10시 기대값이 높은 기본 추천
@@ -57,6 +58,11 @@ MIN_VOLUME_RATIO    = float(os.getenv("SCREENER_MIN_VOLUME_RATIO", "1.5"))
 HARD_MIN_VOLUME_RATIO = float(os.getenv("SCREENER_HARD_MIN_VOLUME_RATIO", "0.7"))
 MAX_RSI_MAIN        = 75.0             # RSI 이 이상 → 고위험 분류
 HIGH_DAILY_GAIN     = 15.0             # 당일 등락률 이 이상 → 고위험 분류
+CHASE_AVOID_DAILY_GAIN = float(os.getenv("SCREENER_CHASE_AVOID_DAILY_GAIN", "12.0"))
+CHASE_HARD_BLOCK_DAILY_GAIN = float(os.getenv("SCREENER_CHASE_HARD_BLOCK_DAILY_GAIN", "15.0"))
+CHASE_RSI_HARD_BLOCK_DAILY_GAIN = float(os.getenv("SCREENER_CHASE_RSI_HARD_BLOCK_DAILY_GAIN", "10.0"))
+CHASE_SELECTION_PENALTY = float(os.getenv("SCREENER_CHASE_SELECTION_PENALTY", "35.0"))
+CHASE_MAX_WHEN_NO_SAFE = int(os.getenv("SCREENER_CHASE_MAX_WHEN_NO_SAFE", "1"))
 TWO_WAY_MAX_RECOMMENDATIONS = 3        # 하루 최대 3종목. 조건이 부족하면 억지로 채우지 않는다.
 TWO_WAY_MIN_RECOMMENDATIONS = int(os.getenv("SCREENER_TWO_WAY_MIN_RECOMMENDATIONS", "2"))
 TWO_WAY_MIN_MAIN = 0                   # 메인 강제 승격 금지: 없으면 쉬어간다.
@@ -247,8 +253,8 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
         blockers.append("외인+기관 동시매도")
     if any("악재 뉴스" in w for w in warnings):
         blockers.append("악재 뉴스")
-    if overnight_verdict == "데이터 부족":
-        blockers.append("기술 데이터 부족")
+    if overnight_verdict in ("위험", "보류", "데이터 부족"):
+        blockers.append(f"오버나이트 기술엔진 {overnight_verdict}")
 
     strong_ok = (
         not blockers
@@ -270,6 +276,8 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
         notes.append(f"보완 메인 점수 미달 ({score_total:.1f}점)")
     if stock_gain > TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN:
         notes.append(f"당일 +{stock_gain:.1f}% 급등")
+    if overnight_verdict in ("위험", "보류"):
+        notes.append(f"기술엔진 판정 제외 ({overnight_verdict})")
     if overnight_verdict in ("위험", "보류") and overnight_score < TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE:
         notes.append(f"기술엔진 점수 부족 ({overnight_score:.0f}점)")
     notes.extend(blockers)
@@ -298,6 +306,53 @@ def _two_way_diversification_fill_ok(stock: dict) -> tuple[bool, list[str]]:
     if overnight_verdict in ("위험", "보류", "데이터 부족"):
         blockers.append(f"분산 보강 기술판정 제외 ({overnight_verdict})")
     return not blockers, blockers
+
+
+def _chase_hard_block_reason(stock: dict) -> str:
+    """Block overnight picks that already look like late chase entries."""
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    rsi = float(stock.get("rsi") or 0.0)
+
+    if stock_gain >= CHASE_HARD_BLOCK_DAILY_GAIN:
+        return f"추격매수 차단 (당일 {stock_gain:+.1f}%)"
+    if stock_gain >= CHASE_RSI_HARD_BLOCK_DAILY_GAIN and rsi > MAX_RSI_MAIN:
+        return f"추격매수 차단 (당일 {stock_gain:+.1f}%, RSI {rsi:.1f})"
+    return ""
+
+
+def _chase_avoid_reason(stock: dict) -> str:
+    """Return a soft selection warning for hot names that should rank behind calmer picks."""
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    rsi = float(stock.get("rsi") or 0.0)
+    discipline = stock.get("discipline_json") or {}
+    flags = discipline.get("flags") if isinstance(discipline, dict) else {}
+    if not isinstance(flags, dict):
+        flags = {}
+
+    if stock_gain >= CHASE_AVOID_DAILY_GAIN:
+        return f"추격매수 후순위 (당일 {stock_gain:+.1f}%)"
+    if stock_gain >= CHASE_RSI_HARD_BLOCK_DAILY_GAIN and rsi > MAX_RSI_MAIN:
+        return f"추격매수 후순위 (당일 {stock_gain:+.1f}%, RSI {rsi:.1f})"
+    if stock_gain >= 10.0 and bool(flags.get("chasing_risk")):
+        return f"추격매수 후순위 (당일 {stock_gain:+.1f}%, 진입위치 위험)"
+    return ""
+
+
+def _apply_chase_selection_penalty(pool: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for stock in pool or []:
+        item = dict(stock)
+        reason = _chase_avoid_reason(item)
+        if reason:
+            raw_score = float(item.get("screen_score") or 0.0)
+            item["screen_score_before_chase_penalty"] = raw_score
+            item["screen_score"] = round(raw_score - CHASE_SELECTION_PENALTY, 1)
+            item["chase_avoid_reason"] = reason
+            risk_notes = [str(x) for x in (item.get("risk_warnings") or []) if str(x).strip()]
+            risk_notes.append(reason)
+            item["risk_warnings"] = list(dict.fromkeys(risk_notes))
+        out.append(item)
+    return out
 
 
 def _risk_candidate_requires_no_main_pause(stock: dict) -> bool:
@@ -1054,6 +1109,9 @@ def screen_stocks(
         # 애매한 유동성은 위험 추천에서 작은 비중으로 다룬다.
         if e["is_sanghan"]:
             ultra_reasons.append(f"상한가 구간 ({stock_diff:+.1f}%)")
+        chase_block = _chase_hard_block_reason(e)
+        if chase_block:
+            ultra_reasons.append(chase_block)
         if tv < HARD_MIN_TRADING_VALUE:
             ultra_reasons.append(f"거래대금 부족 ({tv//100_000_000}억)")
         elif tv < min_trading_value:
@@ -1162,19 +1220,21 @@ def screen_stocks(
         two_way_main_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
         risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
         reserve_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
+        risk_selection_pool = _apply_chase_selection_penalty(risk_pool)
+        reserve_selection_pool = _apply_chase_selection_penalty(reserve_pool)
 
         main_selected = select_with_theme_diversify(
             two_way_main_pool,
             min(1, TWO_WAY_MAX_RECOMMENDATIONS) if two_way_main_pool else 0,
         )
         remaining = max(0, TWO_WAY_MAX_RECOMMENDATIONS - len(main_selected))
-        risk_selected = select_with_theme_diversify(risk_pool, remaining)
+        risk_selected = select_with_theme_diversify(risk_selection_pool, remaining)
 
         min_recommendations = min(TWO_WAY_MIN_RECOMMENDATIONS, TWO_WAY_MAX_RECOMMENDATIONS)
-        if len(main_selected) + len(risk_selected) < min_recommendations and reserve_pool:
+        if len(main_selected) + len(risk_selected) < min_recommendations and reserve_selection_pool:
             used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
             reserve_fill_pool = [
-                s for s in reserve_pool
+                s for s in reserve_selection_pool
                 if (s.get("stock_code"), s.get("name")) not in used
             ]
             reserve_fill = select_with_theme_diversify(
@@ -1186,7 +1246,7 @@ def screen_stocks(
         if len(main_selected) + len(risk_selected) < TWO_WAY_MAX_RECOMMENDATIONS:
             used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
             fill_pool = [
-                s for s in (two_way_main_pool + risk_pool)
+                s for s in (two_way_main_pool + risk_selection_pool)
                 if (s.get("stock_code"), s.get("name")) not in used
             ]
             fill_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
@@ -1201,18 +1261,25 @@ def screen_stocks(
                     risk_selected.append(item)
 
         if not main_selected and risk_selected and all(_risk_candidate_requires_no_main_pause(s) for s in risk_selected):
-            for item in risk_selected:
+            keep_n = max(0, min(CHASE_MAX_WHEN_NO_SAFE, len(risk_selected)))
+            dropped = risk_selected[keep_n:]
+            for item in dropped:
                 filtered_out.append(
                     {
                         "name": item.get("name", ""),
-                        "reason": "메인 0개 + 위험 후보 전부 과열/추격 위험",
+                        "reason": "메인 0개 + 과열 후보 제한으로 제외",
                     }
                 )
             logger.info(
-                "two-way no-main pause: all selected risk picks are overheated (%d)",
+                "two-way no-main chase cap: selected hot risk picks %d -> %d",
                 len(risk_selected),
+                keep_n,
             )
-            risk_selected = []
+            risk_selected = risk_selected[:keep_n]
+            for item in risk_selected:
+                risk_notes = [str(x) for x in (item.get("risk_warnings") or []) if str(x).strip()]
+                risk_notes.append("메인 0개: 과열 후보라 최대 1개 제한 추천")
+                item["risk_warnings"] = list(dict.fromkeys(risk_notes))
 
         logger.info(
             "-- two-way selected main=%d risk=%d pool_main=%d pool_risk=%d --",
@@ -1228,7 +1295,7 @@ def screen_stocks(
             warning_pool=high_risk_pool,
             blocked_pool=ultra_high_risk_pool,
             two_way_main_pool=two_way_main_pool,
-            risk_pool=risk_pool + reserve_pool,
+            risk_pool=risk_selection_pool + reserve_selection_pool,
             main_selected=main_selected,
             risk_selected=risk_selected,
             filtered_out=filtered_out,
@@ -1242,6 +1309,11 @@ def screen_stocks(
                 "diversification_max_daily_gain": TWO_WAY_DIVERSIFICATION_MAX_DAILY_GAIN,
                 "main_score_threshold": TWO_WAY_MAIN_SCORE_THRESHOLD,
                 "main_max_daily_gain": TWO_WAY_MAIN_MAX_DAILY_GAIN,
+                "chase_avoid_daily_gain": CHASE_AVOID_DAILY_GAIN,
+                "chase_hard_block_daily_gain": CHASE_HARD_BLOCK_DAILY_GAIN,
+                "chase_rsi_hard_block_daily_gain": CHASE_RSI_HARD_BLOCK_DAILY_GAIN,
+                "chase_selection_penalty": CHASE_SELECTION_PENALTY,
+                "chase_max_when_no_safe": CHASE_MAX_WHEN_NO_SAFE,
                 "main_strong_score_threshold": TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD,
                 "main_strong_max_daily_gain": TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN,
                 "main_min_overnight_score": TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE,

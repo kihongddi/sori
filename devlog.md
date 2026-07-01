@@ -4,6 +4,57 @@
 
 ## 2026-07-01
 
+### 급등 추격 후보 후순위화와 15% 차단
+
+**변경 파일**
+- `stock/screener.py` - 15시 오버나이트 추천에서 +12% 이상 급등 후보는 바로 버리지 않고 큰 점수 감점으로 후순위화. +15% 이상 또는 +10% 이상 RSI 과열 후보는 강제 제외. 메인 0개이고 과열 후보만 남으면 0개로 멈추지 않고 최대 1개 제한 추천으로 축소.
+- `stock/filter_audit.py` - 필터 감사 메시지에서 `추격매수 차단`과 `추격매수 후순위`를 별도 분류로 집계.
+- `tests/test_screener_overnight_tier.py` - 당일 +15% 후보 강제 제외, +12~15% 후보 후순위화, 과열 후보뿐인 날 최대 1개 제한 추천을 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 로직은 당일 +15% 안팎 급등 종목을 “주의/위험”으로만 표시하고, 추천 후보 슬롯이 비면 위험 추천으로 다시 올릴 수 있었다.
+- 사용자는 최근 추천이 이미 15% 오른 종목을 뒤늦게 따라 사라는 것처럼 보인다고 지적했고, 오버나이트 전략상 이런 자리는 수익보다 갭하락/차익실현 위험이 더 크다.
+- 동시에 기준을 너무 빡세게만 잡으면 추천이 다시 0개로 비는 문제가 생기므로, +12~15% 구간은 완전 제외가 아니라 덜 오른 후보보다 뒤로 밀도록 조정했다.
+- 2026-06-30 추천 3종목 기준으로 케이씨(+15.88%)와 시노펙스(+15.16%)는 `추격매수 차단`, 테스(+14.64%)는 `추격매수 후순위`가 된다.
+
+**리스크/롤백 포인트**
+- +12~15% 후보는 완전 제외가 아니므로, 덜 오른 대체 후보가 없으면 최대 1개까지는 추천될 수 있다. 대신 경고 문구와 점수 감점이 붙는다.
+- 기본값은 `SCREENER_CHASE_AVOID_DAILY_GAIN=12.0`, `SCREENER_CHASE_HARD_BLOCK_DAILY_GAIN=15.0`, `SCREENER_CHASE_SELECTION_PENALTY=35.0`, `SCREENER_CHASE_MAX_WHEN_NO_SAFE=1`로 조정 가능하다.
+- 롤백하려면 `stock/screener.py`의 chase penalty/block/cap 로직과 `stock/filter_audit.py`의 추격매수 분류를 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\screener.py stock\filter_audit.py tests\test_screener_overnight_tier.py
+# 통과
+py -X utf8 -m pytest -q tests/test_screener_overnight_tier.py tests/test_filter_audit.py
+# 16 passed
+@'
+import json
+from pathlib import Path
+from stock.screener import _chase_hard_block_reason, _chase_avoid_reason
+payload = json.loads(Path("data/daily_recommendations.json").read_text(encoding="utf-8"))
+for item in payload["2026-06-30"]["items"]:
+    print(item.get("name"), item.get("stock_diff"), "hard=", _chase_hard_block_reason(item) or "-", "soft=", _chase_avoid_reason(item) or "-")
+'@ | py -X utf8 -
+# 케이씨 15.88 hard= 추격매수 차단 (당일 +15.9%) soft= 추격매수 후순위 (당일 +15.9%)
+# 테스 14.64 hard= - soft= 추격매수 후순위 (당일 +14.6%)
+# 시노펙스 15.16 hard= 추격매수 차단 (당일 +15.2%) soft= 추격매수 후순위 (당일 +15.2%)
+py -X utf8 -m pytest -q
+# 168 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: +15% 이상 급등 후보는 강제 제외하고, +12~15% 후보는 후순위 감점으로 밀며, 과열 후보뿐인 날은 최대 1개 제한 추천으로 축소하도록 바꿨다.
+- **Not done**: 새 기준으로 과거 전체 백테스트를 다시 돌리지는 않았다. 자동 주문 연결도 하지 않았다.
+- **Next top 3**: 오늘 15시 추천에서 추격매수 차단/후순위 사유가 감사 메시지에 보이는지 확인 / 제한 추천 1개가 실제로 과도하면 차단선 재조정 / 새 기준의 1~2주 성과 비교.
+
+---
+
+## 2026-07-01
+
 ### 실제 매도 전 -5% 터치 패 처리와 과열 위험 추천 차단
 
 **변경 파일**
