@@ -174,6 +174,30 @@ def split_and_balance_html(text: str) -> list[str]:
     return balanced
 
 
+def _looks_encoding_corrupted(text: str) -> bool:
+    """한글이 깨져 물음표 덩어리로 바뀐 메시지는 전송 전에 차단한다."""
+    body = str(text or "")
+    if not body:
+        return False
+    if "\ufffd" in body:
+        return True
+
+    question_count = body.count("?")
+    if question_count < 8:
+        return False
+
+    question_runs = re.findall(r"\?{3,}", body)
+    if not question_runs:
+        return False
+
+    hangul_count = len(re.findall(r"[가-힣]", body))
+    if hangul_count == 0:
+        return True
+
+    run_chars = sum(len(x) for x in question_runs)
+    return run_chars >= 12 and question_count > hangul_count * 2
+
+
 def _tg_url():
     return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -183,6 +207,10 @@ def _post_send_message_chunks(
 ) -> bool:
     """청크별 전송. 모든 청크가 성공하면 True (일부 실패 시 False)."""
     import time
+
+    if _looks_encoding_corrupted(text):
+        logger.error("메시지 전송 차단: 인코딩 깨짐 의심: %r", str(text or "")[:160])
+        return False
 
     ok_all = True
     for chunk in split_and_balance_html(text):

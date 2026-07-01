@@ -61,3 +61,33 @@ def test_split_and_balance_html_keeps_chunks_under_telegram_limit():
 
     assert len(chunks) > 1
     assert all(len(c) <= sender.MAX_LEN for c in chunks)
+
+
+def test_send_message_blocks_question_mark_mojibake(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, json, timeout):
+        calls.append(json)
+        return _Resp(200, '{"ok":true}')
+
+    monkeypatch.setattr(sender.requests, "post", fake_post)
+
+    ok = sender.send_message_ok("????? ?? ??: ??\n• ??? 17,680?? MA20(17,670?) ??")
+
+    assert ok is False
+    assert calls == []
+
+
+def test_send_message_allows_normal_questions(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, json, timeout):
+        calls.append(json)
+        return _Resp(200, '{"ok":true}')
+
+    monkeypatch.setattr(sender.requests, "post", fake_post)
+
+    ok = sender.send_message_ok("이 가격에서 진입해도 될까요? 손절은 어디인가요?")
+
+    assert ok is True
+    assert len(calls) == 1

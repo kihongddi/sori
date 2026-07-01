@@ -4,6 +4,43 @@
 
 ## 2026-07-01
 
+### 텔레그램 물음표 깨짐 메시지 전송 차단
+
+**변경 파일**
+- `telegram_bot/sender.py` - 한글이 인코딩 문제로 `????` 덩어리로 바뀐 메시지는 텔레그램 API 호출 전에 차단하도록 `_looks_encoding_corrupted()` 가드 추가.
+- `tests/test_sender.py` - 물음표 덩어리 메시지는 전송하지 않고, 정상적인 질문 문장은 그대로 전송하는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-07-01 15시 추천 정정본을 수동 재전송하는 과정에서 PowerShell 인라인 문자열이 깨져, 사용자에게 `????`가 섞인 메시지가 다시 전송됐다.
+- 운영 메시지든 수동 재전송이든 이런 상태의 본문은 보내지 않는 편이 낫다. 원문을 복구할 수 없으면 실패로 멈춰야 하고, 깨진 문장을 텔레그램에 보내면 안 된다.
+- 정상적인 `?` 질문 문장은 막지 않고, 연속 물음표와 낮은 한글 비율이 같이 나타나는 인코딩 깨짐 패턴만 차단한다.
+
+**리스크/롤백 포인트**
+- 아주 특수하게 `????`를 의도적으로 많이 보내는 메시지는 차단될 수 있다. SORI 운영 알림에는 해당 패턴이 정상적으로 필요하지 않다.
+- 롤백하려면 `telegram_bot/sender.py`의 `_looks_encoding_corrupted()` 호출과 `tests/test_sender.py` 신규 테스트를 되돌리면 된다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile telegram_bot\sender.py tests\test_sender.py
+# 통과
+py -X utf8 -m pytest -q tests/test_sender.py tests/test_swing_prompt_leak_filter.py
+# 12 passed
+py -X utf8 -m pytest -q
+# 175 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 물음표 덩어리로 깨진 메시지를 텔레그램 전송 전에 차단하도록 sender 계층에 가드를 추가했고, UTF-8 파일 기반으로 정정본을 다시 전송했다.
+- **Not done**: 이미 전송된 깨진 텔레그램 메시지는 삭제하지 않았다.
+- **Next top 3**: 수동 재전송은 PowerShell 인라인 한글 금지 / 재전송용 함수는 코드 파일 기반으로만 실행 / 다음 15시 DM 실물 확인.
+
+---
+
+## 2026-07-01
+
 ### 15시 추천 DM 문장 중간 절단 방지
 
 **변경 파일**
