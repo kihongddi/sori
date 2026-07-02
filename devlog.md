@@ -4,6 +4,49 @@
 
 ## 2026-07-02
 
+### 토스 세금 0 체결 보정 및 12시 복기 정정 재전송
+
+**변경 파일**
+- `stock/backtest.py` - 토스 공식 체결에서 매도 `tax`가 0으로 들어오면 국내주식 매도세를 추정해 순손익에 반영.
+- `stock/backtest.py` - 추정 비용이 들어간 상세 복기 메시지에는 `세금·수수료(추정)`으로 표시.
+- `tests/test_backtest_rec_date_stats.py` - 토스가 세금 0을 주는 삼성E&A형 체결이 가격수익률 플러스여도 비용 반영 후 `패`가 되는 테스트 추가 및 기대값 갱신.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 토스 주문 상세 원본에는 `commission`, `tax`가 모두 0으로 들어오는 경우가 있었다.
+- 직전 수정은 저장된 세금·수수료가 있을 때만 정확했고, 토스가 0을 주면 다시 가격 차익만으로 승패가 갈렸다.
+- 2026년 국내 상장주식 매도세를 비용으로 추정해야 얇은 가격 익절이 실제 계좌 손실일 때 `패`로 잡힌다.
+- 2026-07-01 추천분 12:00 복기는 정정본으로 텔레그램 재전송했다.
+
+**리스크/롤백 포인트**
+- 토스 공식 체결의 `tax`가 실제로 0이어야 하는 특수 계좌/상품이 있다면 추정 비용 때문에 보수적으로 낮게 평가될 수 있다.
+- 추정 비용은 리포트에 명시하므로 실제 토스 정산 금액과 차이가 나면 수동 보정 기준을 추가해야 한다.
+- 롤백하려면 `stock/backtest.py`의 `_estimated_missing_sell_tax()` 적용을 제거하면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\backtest.py tests\test_backtest_rec_date_stats.py
+# 통과
+py -X utf8 -m pytest -q tests/test_backtest_rec_date_stats.py
+# 29 passed
+py -X utf8 -m pytest -q
+# 182 passed
+py -X utf8 main.py --test
+# 테스트 완료
+python inline: resend_noon_feedback_for_rec_date("2026-07-01")
+# sent=True
+```
+
+**Handoff**
+- **Done**: 토스 세금 0 체결을 매도세 추정으로 보정했고, 삼성E&A 복기를 `패 / -0.08% / 순손익 -27,545원` 정정본으로 재전송했다.
+- **Not done**: 토스 계좌의 실제 정산 금액 API가 별도로 있는지 추가 확인하지는 않았다.
+- **Next top 3**: 실제 정산금액 필드 탐색 / 부분 매수·매도 매칭 방식 개선 / 혼합형 v2 추천 기준 논의 재개.
+
+---
+
+## 2026-07-02
+
 ### 실제 체결 순손익 기준 복기 판정 수정
 
 **변경 파일**

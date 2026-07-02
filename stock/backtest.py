@@ -43,6 +43,7 @@ logger = logging.getLogger("sori.stock.backtest")
 _KST = pytz.timezone("Asia/Seoul")
 _DAILY_RECOMM_PATH = Path(__file__).parent.parent / "data" / "daily_recommendations.json"
 _FILTER_AUDIT_PATH = Path(__file__).parent.parent / "data" / "filter_audit.json"
+_DOMESTIC_SELL_TAX_2026_EFFECTIVE_DATE = date(2025, 12, 29)
 
 SessionLocal = sessionmaker(bind=_get_engine())
 
@@ -735,6 +736,26 @@ def _execution_cost_piece(execution: dict | None, key: str, qty: int, matched_qt
     return value * (matched_qty / qty)
 
 
+def _domestic_sell_tax_rate(executed_at: object) -> float:
+    dt = _parse_kst_datetime(executed_at)
+    sell_date = dt.date() if dt else _kst_today()
+    if sell_date >= _DOMESTIC_SELL_TAX_2026_EFFECTIVE_DATE:
+        return 0.002
+    return 0.0015
+
+
+def _estimated_missing_sell_tax(sell_execution: dict | None, sell_gross: float, current_tax: float) -> tuple[float, bool]:
+    if current_tax > 0 or sell_gross <= 0:
+        return current_tax, False
+    execution = sell_execution or {}
+    if str(execution.get("source") or "") != "toss_order_detail":
+        return current_tax, False
+    if str(execution.get("side") or "SELL").upper() != "SELL":
+        return current_tax, False
+    estimated = int(sell_gross * _domestic_sell_tax_rate(execution.get("executed_at")))
+    return float(estimated), estimated > 0
+
+
 def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dict | None) -> dict:
     buy_price = _optional_float((buy_execution or {}).get("price")) or 0.0
     sell_price = _optional_float((sell_execution or {}).get("price")) or 0.0
@@ -755,6 +776,8 @@ def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dic
         "actual_sell_fee": None,
         "actual_sell_tax": None,
         "actual_sell_proceeds_amount": None,
+        "actual_sell_tax_estimated": False,
+        "actual_trade_cost_estimated": False,
     }
     if buy_price <= 0 or sell_price <= 0 or matched_qty <= 0:
         return empty
@@ -766,6 +789,7 @@ def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dic
     buy_tax = _execution_cost_piece(buy_execution, "tax", buy_qty, matched_qty)
     sell_fee = _execution_cost_piece(sell_execution, "fee", sell_qty, matched_qty)
     sell_tax = _execution_cost_piece(sell_execution, "tax", sell_qty, matched_qty)
+    sell_tax, sell_tax_estimated = _estimated_missing_sell_tax(sell_execution, sell_gross, sell_tax)
     buy_cost = buy_gross + buy_fee + buy_tax
     sell_proceeds = sell_gross - sell_fee - sell_tax
     net_profit = sell_proceeds - buy_cost
@@ -784,6 +808,8 @@ def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dic
         "actual_sell_fee": round(sell_fee, 2),
         "actual_sell_tax": round(sell_tax, 2),
         "actual_sell_proceeds_amount": round(sell_proceeds, 2),
+        "actual_sell_tax_estimated": sell_tax_estimated,
+        "actual_trade_cost_estimated": sell_tax_estimated,
     }
 
 
@@ -819,6 +845,8 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_sell_tax"] = None
     out["actual_sell_proceeds_amount"] = None
     out["actual_matched_qty"] = None
+    out["actual_sell_tax_estimated"] = False
+    out["actual_trade_cost_estimated"] = False
     out["high_miss_pct"] = None
     out["high_miss_amount"] = None
     out["stop_touched_before_sell"] = False
@@ -2251,10 +2279,13 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             _optional_float(r.get(key)) or 0.0
             for key in ("actual_buy_fee", "actual_buy_tax", "actual_sell_fee", "actual_sell_tax")
         )
+        cost_label = "세금·수수료"
+        if r.get("actual_trade_cost_estimated"):
+            cost_label += "(추정)"
         net_profit_line = (
             f"- 실제 손익(비용 반영): {_fmt_signed_money(r.get('actual_net_profit_amount'))} "
             f"| 가격수익률 {_fmt_pct(r.get('actual_gross_return_pct'))} "
-            f"| 세금·수수료 {_fmt_money(total_trade_cost)}"
+            f"| {cost_label} {_fmt_money(total_trade_cost)}"
             if r.get("actual_net_profit_amount") is not None
             else ""
         )
