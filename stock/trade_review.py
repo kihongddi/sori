@@ -241,6 +241,62 @@ def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str)
         session.close()
 
 
+def get_execution_rows_for_recommendation(rec_date: str, stock_code: str) -> list[dict]:
+    """추천일+종목의 체결 원장 행을 시간순으로 반환한다."""
+    _ensure_tables()
+    code = _norm_stk_cd(str(stock_code or ""))
+    rdate = str(rec_date or "")[:10]
+    if not code or not rdate:
+        return []
+    session = SessionLocal()
+    try:
+        rows = (
+            session.query(TradeExecution)
+            .filter(
+                TradeExecution.rec_date == rdate,
+                TradeExecution.stock_code == code,
+            )
+            .all()
+        )
+        out: list[dict] = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r.id,
+                    "rec_date": r.rec_date,
+                    "order_id": r.order_id or "",
+                    "trace_status": r.trace_status or "",
+                    "source": r.source or "",
+                    "account": r.account or "",
+                    "trade_date": r.trade_date,
+                    "executed_at": r.executed_at,
+                    "stock_code": r.stock_code,
+                    "stock_name": r.stock_name or "",
+                    "side": r.side,
+                    "qty": int(r.qty or 0),
+                    "price": float(r.price or 0),
+                    "fee": float(r.fee or 0),
+                    "tax": float(r.tax or 0),
+                    "memo": r.memo or "",
+                    "raw_json": r.raw_json or "{}",
+                }
+            )
+        priority = {"toss_order_detail": 0, "manual_user_confirmed": 1}
+        out.sort(
+            key=lambda x: (
+                priority.get(str(x.get("source") or ""), 9),
+                str(x.get("executed_at") or ""),
+                int(x.get("id") or 0),
+            )
+        )
+        best_source = str(out[0].get("source") or "") if out else ""
+        selected = [x for x in out if str(x.get("source") or "") == best_source]
+        selected.sort(key=lambda x: (str(x.get("executed_at") or ""), int(x.get("id") or 0)))
+        return selected
+    finally:
+        session.close()
+
+
 def get_buy_execution_for_recommendation(rec_date: str, stock_code: str) -> dict | None:
     """추천일+종목의 매수 체결을 공식 Toss 기록 우선으로 반환한다."""
     return _get_execution_for_recommendation(rec_date, stock_code, "BUY")

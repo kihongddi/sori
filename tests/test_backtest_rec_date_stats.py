@@ -367,7 +367,7 @@ def test_actual_trade_report_uses_buy_sell_prices(monkeypatch):
     )
 
     assert "채점 1건 | 승 0 | 패 1 | 보류 0" in report
-    assert "매수 11,000→매도 10,500 (-4.7%)" in report
+    assert "매수 11,000→매도 10,500 (-4.5%)" in report
     assert "평가고가 12,000 [패]" in report
     assert "(+20.0%) [승]" not in report
 
@@ -866,7 +866,7 @@ def test_feedback_actual_return_uses_official_buy_price(monkeypatch):
 
     assert out["actual_buy_price"] == 11000
     assert out["actual_sell_price"] == 10500
-    assert out["actual_return_pct"] == -4.74
+    assert out["actual_return_pct"] == -4.55
     assert out["outcome"] == "패"
     assert out["buy_vs_recommend_pct"] == 10.0
 
@@ -912,9 +912,10 @@ def test_feedback_estimates_domestic_sell_tax_when_toss_returns_zero(monkeypatch
     assert out["actual_gross_return_pct"] == 0.12
     assert out["actual_sell_tax"] == 68144.0
     assert out["actual_sell_tax_estimated"] is True
-    assert out["actual_return_pct"] == -0.08
+    assert out["actual_return_pct"] == 0.12
+    assert out["actual_net_return_pct"] == -0.08
     assert out["actual_net_profit_amount"] == -27824.0
-    assert out["outcome"] == "패"
+    assert out["outcome"] == "승"
 
 
 def test_feedback_actual_return_uses_net_proceeds_after_fee_and_tax(monkeypatch):
@@ -956,10 +957,65 @@ def test_feedback_actual_return_uses_net_proceeds_after_fee_and_tax(monkeypatch)
     )
 
     assert out["actual_gross_return_pct"] == 0.12
-    assert out["actual_return_pct"] == -0.03
+    assert out["actual_return_pct"] == 0.12
     assert out["actual_net_return_pct"] == -0.03
     assert out["actual_net_profit_amount"] == -10789.0
     assert out["actual_sell_proceeds_amount"] == 34021307.0
+    assert out["outcome"] == "승"
+
+
+def test_feedback_matches_overnight_lot_instead_of_averaging_all_toss_orders(monkeypatch, tmp_path):
+    from stock import trade_review
+
+    engine = __import__("sqlalchemy").create_engine(f"sqlite:///{tmp_path / 'trade_review.db'}")
+    local_session = sessionmaker(bind=engine)
+    monkeypatch.setattr(trade_review, "_get_engine", lambda: engine)
+    monkeypatch.setattr(trade_review, "SessionLocal", local_session)
+    trade_review.Base.metadata.create_all(engine)
+
+    rows = [
+        ("BUY", 149, 51300, "2026-07-01T15:12:39+09:00", "buy-a"),
+        ("SELL", 149, 51500, "2026-07-01T15:19:46+09:00", "sell-a"),
+        ("BUY", 124, 51600, "2026-07-01T15:19:50+09:00", "buy-b"),
+        ("SELL", 124, 50400, "2026-07-02T09:00:26+09:00", "sell-b"),
+        ("BUY", 399, 50100, "2026-07-02T09:06:21+09:00", "buy-c"),
+        ("SELL", 399, 50500, "2026-07-02T09:07:39+09:00", "sell-c"),
+    ]
+    for side, qty, price, executed_at, order_id in rows:
+        trade_review.record_execution(
+            {
+                "rec_date": "2026-07-01",
+                "order_id": order_id,
+                "source": "toss_order_detail",
+                "trace_status": "FILLED",
+                "code": "028050",
+                "name": "삼성E&A",
+                "side": side,
+                "qty": qty,
+                "price": price,
+                "fee": 0,
+                "tax": 0,
+                "executed_at": executed_at,
+            }
+        )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {
+            "rec_date": "2026-07-01",
+            "eval_date": "2026-07-02",
+            "code": "028050",
+            "entry": 51500,
+            "t1_marks": 51300,
+            "return_pct": -0.39,
+        }
+    )
+
+    assert out["actual_buy_price"] == 51600
+    assert out["actual_buy_qty"] == 124
+    assert out["actual_sell_price"] == 50400
+    assert out["actual_sell_qty"] == 124
+    assert out["actual_sell_at"] == "2026-07-02T09:00:26+09:00"
+    assert out["actual_return_pct"] == -2.33
     assert out["outcome"] == "패"
 
 
@@ -1001,7 +1057,7 @@ def test_feedback_marks_loss_when_stop_touched_before_actual_sell(monkeypatch):
         }
     )
 
-    assert out["actual_return_pct"] == 1.8
+    assert out["actual_return_pct"] == 2.0
     assert out["stop_touched_before_sell"] is True
     assert out["outcome"] == "패"
 
@@ -1044,7 +1100,7 @@ def test_feedback_keeps_win_when_actual_sell_precedes_stop_touch(monkeypatch):
         }
     )
 
-    assert out["actual_return_pct"] == 1.8
+    assert out["actual_return_pct"] == 2.0
     assert out["stop_touched_before_sell"] is False
     assert out["outcome"] == "승"
 

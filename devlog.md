@@ -4,6 +4,49 @@
 
 ## 2026-07-02
 
+### 실제 매도 체결 평균 합성 오류 수정
+
+**변경 파일**
+- `stock/trade_review.py` - 추천일+종목의 체결 원장 행을 시간순으로 반환하는 `get_execution_rows_for_recommendation()` 추가.
+- `stock/backtest.py` - 12:00 복기에서 전체 BUY/SELL을 무조건 합산하지 않고, 추천 당일 열린 포지션이 다음날 매도로 닫히는 구간만 FIFO 방식으로 매칭.
+- `stock/backtest.py` - 승패 주 기준을 비용 추정이 아니라 실제 체결 가격 기준 수익률로 정리하고, 여러 체결 평균일 때는 `평균`으로 표시.
+- `tests/test_backtest_rec_date_stats.py` - 삼성E&A처럼 `51,500 / 50,400 / 50,500` 매도들이 섞여 가짜 평균 `50,703`이 표시되지 않도록 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 2026-07-01 삼성E&A 복기에서 실제로 50,703원에 매도한 적이 없는데, 리포트가 `실제 매도 50,703원`으로 표시했다.
+- 원인은 같은 추천일의 모든 매수 672주와 모든 매도 672주를 각각 가중평균으로 합치면서, 실제 단일 체결가가 아닌 합성 평균을 실제 매도가처럼 보여준 것이다.
+- 사용자는 12:00 DM을 세후 정산 확인이 아니라 “다음날 실제 가격이 갭상/상승했는지” 확인 용도로 쓰므로, 주 판정은 실제 체결 가격 기준이어야 한다.
+
+**리스크/롤백 포인트**
+- 새 매칭은 추천일 15:00 이후 열린 포지션 중 다음날 매도로 닫히는 구간을 우선 잡는다. 추천 시간대가 바뀌면 cutoff 조정이 필요하다.
+- 같은 종목을 다음날 새로 매수·매도한 장중 재진입은 overnight 포지션이 아니면 복기 주 체결에서 제외된다.
+- 롤백하려면 `stock/backtest.py`의 `_match_overnight_execution_pair()` 우선 적용을 제거하고 기존 `get_buy/sell_execution_for_recommendation()` 집계만 쓰면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\backtest.py stock\trade_review.py tests\test_backtest_rec_date_stats.py tests\test_trade_review.py
+# 통과
+py -X utf8 -m pytest -q tests/test_backtest_rec_date_stats.py tests/test_trade_review.py
+# 37 passed
+py -X utf8 -m pytest -q
+# 183 passed
+py -X utf8 main.py --test
+# 테스트 완료
+python inline: resend_noon_feedback_for_rec_date("2026-07-01")
+# sent=True
+```
+
+**Handoff**
+- **Done**: 삼성E&A 복기를 `실제 매수 51,600원 124주 → 실제 매도 50,400원 124주`, 가격 기준 `-2.33%`, `패`로 재정정 전송했다.
+- **Not done**: 추천 시간이 15:00이 아닌 특수 스케줄까지 자동 cutoff로 일반화하지는 않았다.
+- **Next top 3**: 추천별 실제 매수 시간 저장 / 장중 재진입 거래를 별도 섹션으로 표시 / 혼합형 v2 추천 기준 논의 재개.
+
+---
+
+## 2026-07-02
+
 ### 토스 세금 0 체결 보정 및 12시 복기 정정 재전송
 
 **변경 파일**

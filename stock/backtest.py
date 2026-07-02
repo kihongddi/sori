@@ -736,6 +736,107 @@ def _execution_cost_piece(execution: dict | None, key: str, qty: int, matched_qt
     return value * (matched_qty / qty)
 
 
+def _execution_part(execution: dict, qty: int) -> dict:
+    total_qty = _execution_qty(execution)
+    ratio = (qty / total_qty) if total_qty > 0 and qty < total_qty else 1.0
+    price = _optional_float(execution.get("price")) or 0.0
+    return {
+        **execution,
+        "qty": qty,
+        "price": price,
+        "fee": round((_optional_float(execution.get("fee")) or 0.0) * ratio, 2),
+        "tax": round((_optional_float(execution.get("tax")) or 0.0) * ratio, 2),
+    }
+
+
+def _aggregate_execution_parts(parts: list[dict], side: str) -> dict | None:
+    clean = [p for p in parts if _execution_qty(p) > 0 and (_optional_float(p.get("price")) or 0) > 0]
+    if not clean:
+        return None
+    total_qty = sum(_execution_qty(p) for p in clean)
+    total_amount = sum((_optional_float(p.get("price")) or 0.0) * _execution_qty(p) for p in clean)
+    avg_price = total_amount / total_qty if total_qty > 0 else 0.0
+    latest = max(clean, key=lambda p: str(p.get("executed_at") or ""))
+    return {
+        "id": latest.get("id"),
+        "rec_date": latest.get("rec_date") or "",
+        "order_id": ",".join(str(p.get("order_id") or "") for p in clean if p.get("order_id")),
+        "trace_status": "MATCHED_OVERNIGHT" if len(clean) == 1 else "MATCHED_OVERNIGHT_AGGREGATED",
+        "source": latest.get("source") or "",
+        "account": latest.get("account") or "",
+        "trade_date": latest.get("trade_date"),
+        "executed_at": latest.get("executed_at") or "",
+        "stock_code": latest.get("stock_code") or "",
+        "stock_name": latest.get("stock_name") or "",
+        "side": side,
+        "qty": total_qty,
+        "price": float(avg_price or 0),
+        "fee": sum(_optional_float(p.get("fee")) or 0.0 for p in clean),
+        "tax": sum(_optional_float(p.get("tax")) or 0.0 for p in clean),
+        "memo": "Matched overnight execution",
+        "raw_json": "{}",
+        "fills": clean,
+        "price_is_average": len({(_optional_float(p.get("price")) or 0.0) for p in clean}) > 1,
+    }
+
+
+def _rec_entry_cutoff(rec_date_value: object) -> datetime | None:
+    try:
+        d = date.fromisoformat(str(rec_date_value or "")[:10])
+        return _KST.localize(datetime.combine(d, datetime.min.time()).replace(hour=15))
+    except Exception:
+        return None
+
+
+def _eval_day_start(eval_date_value: object) -> datetime | None:
+    try:
+        d = date.fromisoformat(str(eval_date_value or "")[:10])
+        return _KST.localize(datetime.combine(d, datetime.min.time()))
+    except Exception:
+        return None
+
+
+def _match_overnight_execution_pair(rows: list[dict], rec_date_value: object, eval_date_value: object) -> tuple[dict | None, dict | None]:
+    cutoff = _rec_entry_cutoff(rec_date_value)
+    eval_start = _eval_day_start(eval_date_value)
+    if not cutoff or not eval_start:
+        return None, None
+
+    lots: list[dict] = []
+    buy_parts: list[dict] = []
+    sell_parts: list[dict] = []
+    for row in sorted(rows, key=lambda x: (str(x.get("executed_at") or ""), int(x.get("id") or 0))):
+        dt = _parse_kst_datetime(row.get("executed_at"))
+        if not dt or dt < cutoff:
+            continue
+        side = str(row.get("side") or "").upper()
+        qty = _execution_qty(row)
+        if qty <= 0:
+            continue
+        if side == "BUY":
+            lots.append({"row": row, "remaining": qty, "buy_dt": dt})
+            continue
+        if side != "SELL":
+            continue
+
+        remaining_sell = qty
+        while remaining_sell > 0 and lots:
+            lot = lots[0]
+            matched_qty = min(int(lot["remaining"]), remaining_sell)
+            buy_dt = lot["buy_dt"]
+            if dt >= eval_start and buy_dt < eval_start:
+                buy_parts.append(_execution_part(lot["row"], matched_qty))
+                sell_parts.append(_execution_part(row, matched_qty))
+            lot["remaining"] = int(lot["remaining"]) - matched_qty
+            remaining_sell -= matched_qty
+            if int(lot["remaining"]) <= 0:
+                lots.pop(0)
+        if sell_parts:
+            break
+
+    return _aggregate_execution_parts(buy_parts, "BUY"), _aggregate_execution_parts(sell_parts, "SELL")
+
+
 def _domestic_sell_tax_rate(executed_at: object) -> float:
     dt = _parse_kst_datetime(executed_at)
     sell_date = dt.date() if dt else _kst_today()
@@ -847,6 +948,10 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_matched_qty"] = None
     out["actual_sell_tax_estimated"] = False
     out["actual_trade_cost_estimated"] = False
+    out["actual_buy_fills"] = []
+    out["actual_sell_fills"] = []
+    out["actual_buy_price_is_average"] = False
+    out["actual_sell_price_is_average"] = False
     out["high_miss_pct"] = None
     out["high_miss_amount"] = None
     out["stop_touched_before_sell"] = False
@@ -854,18 +959,20 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
 
     try:
         from stock.trade_review import (
+            get_execution_rows_for_recommendation,
             get_buy_execution_for_recommendation,
             get_sell_execution_for_recommendation,
         )
 
-        buy_execution = get_buy_execution_for_recommendation(
-            str(out.get("rec_date") or "")[:10],
-            str(out.get("code") or ""),
+        rec_date_s = str(out.get("rec_date") or "")[:10]
+        code_s = str(out.get("code") or "")
+        matched_buy, matched_sell = _match_overnight_execution_pair(
+            get_execution_rows_for_recommendation(rec_date_s, code_s),
+            rec_date_s,
+            out.get("eval_date"),
         )
-        execution = get_sell_execution_for_recommendation(
-            str(out.get("rec_date") or "")[:10],
-            str(out.get("code") or ""),
-        )
+        buy_execution = matched_buy or get_buy_execution_for_recommendation(rec_date_s, code_s)
+        execution = matched_sell or get_sell_execution_for_recommendation(rec_date_s, code_s)
     except Exception as e:
         logger.warning("매수/매도 체결 연결 실패 (%s): %s", out.get("code"), e)
         buy_execution = None
@@ -885,6 +992,8 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         out["actual_buy_price"] = buy_price
         out["actual_buy_qty"] = int(buy_execution.get("qty") or 0)
         out["actual_buy_at"] = str(buy_execution.get("executed_at") or "")
+        out["actual_buy_fills"] = list(buy_execution.get("fills") or [])
+        out["actual_buy_price_is_average"] = bool(buy_execution.get("price_is_average"))
         if recommended_entry > 0 and buy_price > 0:
             out["buy_vs_recommend_amount"] = round(buy_price - recommended_entry, 2)
             out["buy_vs_recommend_pct"] = round((buy_price - recommended_entry) / recommended_entry * 100, 2)
@@ -901,7 +1010,7 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
 
     sell_price = _optional_float(execution.get("price")) or 0.0
     net_result = _actual_execution_net_result(buy_execution, execution)
-    actual_return = net_result.get("actual_net_return_pct")
+    actual_return = net_result.get("actual_gross_return_pct")
     if mark_price and sell_price > 0:
         out["high_miss_pct"] = round((float(mark_price) - sell_price) / float(mark_price) * 100, 2)
         out["high_miss_amount"] = round(float(mark_price) - sell_price, 2)
@@ -913,6 +1022,8 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_sell_price"] = sell_price
     out["actual_sell_qty"] = int(execution.get("qty") or 0)
     out["actual_sell_at"] = str(execution.get("executed_at") or "")
+    out["actual_sell_fills"] = list(execution.get("fills") or [])
+    out["actual_sell_price_is_average"] = bool(execution.get("price_is_average"))
     out.update(net_result)
     out["actual_return_pct"] = actual_return
     out["return_pct"] = actual_return
@@ -2235,8 +2346,10 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
         source_label = _html(r.get("sell_source_label") or "매도 미확인")
         source_note = "사용자 직접 입력" if r.get("sell_source_label") == "사용자 직접 입력" else source_label
         buy_label = _html(r.get("buy_source_label") or "매수 미확인")
+        buy_price_prefix = "평균 " if r.get("actual_buy_price_is_average") else ""
+        sell_price_prefix = "평균 " if r.get("actual_sell_price_is_average") else ""
         buy_line = (
-            f"- 실제 매수: {_fmt_money(r.get('actual_buy_price'))} / {r.get('actual_buy_qty') or '-'}주 "
+            f"- 실제 매수: {buy_price_prefix}{_fmt_money(r.get('actual_buy_price'))} / {r.get('actual_buy_qty') or '-'}주 "
             f"/ {_html(_fmt_dt_hm(r.get('actual_buy_at')))} ({buy_label})"
             if r.get("actual_buy_price")
             else "- 실제 매수: 매수 미확인 / 채점 보류"
@@ -2247,7 +2360,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             else ""
         )
         sell_line = (
-            f"- 실제 매도: {_fmt_money(r.get('actual_sell_price'))} / {r.get('actual_sell_qty') or '-'}주 "
+            f"- 실제 매도: {sell_price_prefix}{_fmt_money(r.get('actual_sell_price'))} / {r.get('actual_sell_qty') or '-'}주 "
             f"/ {_html(_fmt_dt_hm(r.get('actual_sell_at')))} ({_html(source_note)})"
             if r.get("actual_sell_price")
             else "- 실제 매도: 매도 미확인 / 채점 보류"
@@ -2275,20 +2388,12 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             if r.get("stop_touched_before_sell")
             else ""
         )
-        total_trade_cost = sum(
-            _optional_float(r.get(key)) or 0.0
-            for key in ("actual_buy_fee", "actual_buy_tax", "actual_sell_fee", "actual_sell_tax")
-        )
-        cost_label = "세금·수수료"
-        if r.get("actual_trade_cost_estimated"):
-            cost_label += "(추정)"
-        net_profit_line = (
-            f"- 실제 손익(비용 반영): {_fmt_signed_money(r.get('actual_net_profit_amount'))} "
-            f"| 가격수익률 {_fmt_pct(r.get('actual_gross_return_pct'))} "
-            f"| {cost_label} {_fmt_money(total_trade_cost)}"
-            if r.get("actual_net_profit_amount") is not None
-            else ""
-        )
+        net_profit_line = ""
+        if r.get("actual_sell_price_is_average") and r.get("actual_sell_fills"):
+            fill_bits = []
+            for f in list(r.get("actual_sell_fills") or [])[:4]:
+                fill_bits.append(f"{_fmt_dt_hm(f.get('executed_at'))} {_fmt_money(f.get('price'))} {f.get('qty') or '-'}주")
+            net_profit_line = f"- 실제 매도 상세: {_html(' / '.join(fill_bits))}"
         lines = [
             f"{icon} <b>[{title} {idx}] {tag} {name} ({code})</b>",
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
@@ -2298,7 +2403,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             sell_line,
             trace_line,
             manual_hint,
-            f"- 실제 수익률(비용 반영): {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
+            f"- 실제 수익률(가격 기준): {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
             net_profit_line,
             stop_order_line,
             diff_line,
