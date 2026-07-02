@@ -102,6 +102,21 @@ def test_compact_swing_report_drops_model_special_token_artifacts():
     assert "목표가는 29,650원" in compact
 
 
+def test_compact_swing_report_drops_overlong_incomplete_sentence_instead_of_cutting():
+    text = (
+        "오버나이트 진입 판단: 매수 적합\n"
+        "- 현재가가 MA20 위에 있고 거래대금도 증가했지만 문장부호 없이 길게 이어지는 설명 "
+        + "추가근거 " * 50
+        + "\n- 목표가는 29,650원이며 손절은 27,360원입니다."
+    )
+
+    compact = _compact_swing_report(text)
+
+    assert "..." not in compact
+    assert "추가근거" not in compact
+    assert "목표가는 29,650원" in compact
+
+
 def test_model_artifact_detector_catches_escaped_pad_tokens():
     text = "이동평균선&lt;pad&gt;&lt;pad&gt; de 정배열 상태에서 de MACD de 골든크 de"
 

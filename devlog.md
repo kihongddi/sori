@@ -4,6 +4,49 @@
 
 ## 2026-07-02
 
+### AI 응답 생성 단계 품질검사 및 문장 절단 방지
+
+**변경 파일**
+- `news/summarizer.py` - LLM 응답에 `<pad>`, `[PAD]`, `&lt;pad&gt;`, 반복 `de` 같은 모델 디코딩 찌꺼기가 있으면 성공 응답으로 인정하지 않고 다음 모델로 재시도.
+- `news/summarizer.py` - `openrouter/free`, `openrouter/auto` 같은 라우팅형 메타 모델을 기본 모델 체인에서 제외. 필요 시 `OPENROUTER_ALLOW_META_MODEL=1`로만 허용.
+- `news/scheduler.py` - 15:00 추천 DM 압축에서 긴 AI 문장을 `...`로 잘라 보내지 않고, 완성 문장 단위로만 채택. 안전하게 줄일 수 없는 문장은 버림.
+- `news/scheduler.py` - AI 보류 요약의 직접 문자열 절단(`[:69] + "..."`)을 완성 문장 우선 요약으로 교체.
+- `tests/test_summarizer_quality.py` - 오염된 모델 응답이 들어오면 다음 모델로 넘어가는 회귀 테스트 추가.
+- `tests/test_swing_prompt_leak_filter.py` - 문장부호 없는 긴 AI 근거가 잘린 문장으로 DM에 남지 않는 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 직전 수정은 텔레그램 전송 직전의 마지막 안전망이었고, 사용자가 지적한 대로 시스템 생성 구조 자체를 고친 것은 아니었다.
+- 이번 문제의 본질은 오염된 AI 응답이 “성공한 분석 결과”로 인정되어 추천 DM 재료가 된 것이다.
+- DM이 여러 개 나갈 때 문장이 중간에서 잘린 듯 보인 원인도 compact 단계의 `...` 절단 로직이었다. 추천 근거는 잘라낸 조각이 아니라 완성 문장만 보내야 한다.
+
+**리스크/롤백 포인트**
+- 오염 응답을 실패로 처리하므로, 특정 시간대에 모든 모델 응답 품질이 낮으면 AI 분석 대신 규칙 기반 fallback 리포트가 쓰일 수 있다.
+- `openrouter/free`를 기본 제외했기 때문에 사용 모델이 기존과 달라질 수 있다. 다시 허용하려면 `.env`에 `OPENROUTER_ALLOW_META_MODEL=1`을 넣으면 된다.
+- 긴 근거 문장은 요약에서 제외될 수 있다. 대신 끊긴 문장이나 쓰레기 토큰을 보내는 위험은 줄어든다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile news\summarizer.py news\scheduler.py telegram_bot\sender.py tests\test_summarizer_quality.py tests\test_swing_prompt_leak_filter.py tests\test_sender.py
+# 통과
+py -X utf8 -m pytest -q tests/test_summarizer_quality.py tests/test_swing_prompt_leak_filter.py tests/test_sender.py tests/test_scheduler_swing_verdict.py tests/test_20h_recommendation_detail.py
+# 39 passed
+py -X utf8 -m pytest -q
+# 190 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: AI 생성 단계에서 오염 응답을 실패 처리하고, 15:00 추천 DM 요약은 완성 문장만 사용하도록 바꿨다.
+- **Not done**: 실제 15:00 운영 스케줄에서 새 모델 체인이 어떤 모델을 선택하는지는 다음 실행 로그로 확인해야 한다.
+- **Next top 3**: 봇 재시작 / 다음 15:00 `OpenRouter 성공:` 로그 확인 / 대한항공 정정본 재전송 여부 결정.
+
+---
+
+## 2026-07-02
+
 ### DM 전송 시스템 점검 및 AI 특수토큰 누출 차단
 
 **변경 파일**

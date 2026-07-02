@@ -45,6 +45,15 @@ _last_success_model = ""
 _ai_cache: dict[str, dict[str, float | str]] = {}
 _AI_CACHE_TTL_SEC = int(os.getenv("AI_CACHE_TTL_SEC", "600"))
 _PERM_ERROR_HINTS = ("401", "403", "invalid_api_key", "authentication", "unauthorized", "forbidden")
+_UNSTABLE_OPENROUTER_META_MODELS = {"openrouter/free", "openrouter/auto"}
+_MODEL_SPECIAL_TOKEN_RE = re.compile(
+    r"(?i)(?:"
+    r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
+    r"|&lt;\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*&gt;"
+    r"|\[(?:PAD|UNK|MASK|EOS|BOS|CLS|SEP)\]"
+    r"|<\|[^>|]{1,40}\|>"
+    r")"
+)
 _cache_hits = 0
 _cache_misses = 0
 
@@ -123,10 +132,38 @@ def _model_chain() -> list[str]:
         os.getenv("OPENROUTER_FALLBACK_4", "meta-llama/llama-3.3-70b-instruct:free"),
     ]
     deduped = []
+    allow_meta = os.getenv("OPENROUTER_ALLOW_META_MODEL", "0").strip().lower() in {"1", "true", "yes"}
     for m in chain:
-        if m and m not in deduped:
-            deduped.append(m)
+        model = str(m or "").strip()
+        if not model:
+            continue
+        if model in _UNSTABLE_OPENROUTER_META_MODELS and not allow_meta:
+            logger.warning("OpenRouter meta model 제외: %s (OPENROUTER_ALLOW_META_MODEL=1 로 허용 가능)", model)
+            continue
+        if model not in deduped:
+            deduped.append(model)
     return deduped
+
+
+def _contains_model_artifacts(text: str) -> bool:
+    body = str(text or "")
+    if not body:
+        return False
+    if _MODEL_SPECIAL_TOKEN_RE.search(body):
+        return True
+    lowered = f" {body.lower()} "
+    standalone_de = len(re.findall(r"(?<![a-z])de(?![a-z])", lowered))
+    hangul_count = len(re.findall(r"[가-힣]", body))
+    return hangul_count >= 8 and standalone_de >= 4
+
+
+def _ai_output_quality_error(text: str) -> str:
+    body = str(text or "").strip()
+    if not body:
+        return "empty_output"
+    if _contains_model_artifacts(body):
+        return "model_artifact_output"
+    return ""
 
 
 def _cache_key(system: str, user: str, max_tokens: int) -> str:
@@ -278,13 +315,14 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
             for attempt in range(3):
                 try:
                     out = _call_openrouter_model(model, system, user, max_tokens)
-                    if out:
+                    quality_error = _ai_output_quality_error(out)
+                    if not quality_error:
                         _mark_ok(key)
                         _set_last_success("openrouter", model)
                         _cache_set(cache_key, out)
                         logger.info("OpenRouter 성공: %s", model)
                         return out
-                    raise ValueError("반환값 비어있음")
+                    raise ValueError(f"AI 출력 품질 미달: {quality_error}")
                 except Exception as e:
                     _mark_fail(key, e)
                     if _is_permanent_error(e):
@@ -304,7 +342,8 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
     for attempt in range(3):
         try:
             out = _call_groq(system, user, max_tokens)
-            if out:
+            quality_error = _ai_output_quality_error(out)
+            if not quality_error:
                 _mark_ok("groq_external")
                 _set_last_success("groq", os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"))
                 _cache_set(cache_key, out)
@@ -321,7 +360,7 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
                     except Exception:
                         pass
                 return out
-            raise ValueError("반환값 비어있음")
+            raise ValueError(f"AI 출력 품질 미달: {quality_error}")
         except Exception as e:
             _mark_fail("groq_external", e)
             if _is_permanent_error(e):

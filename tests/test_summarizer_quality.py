@@ -34,3 +34,37 @@ def test_summarize_catchup_uses_korean_fallback_for_english_heavy_ai(monkeypatch
     assert "Telegram:" not in out
     assert "삼성전자" in out
     assert "한미반도체" in out
+
+
+def test_call_ai_retries_next_model_when_output_has_special_tokens(monkeypatch):
+    calls = []
+
+    monkeypatch.setattr(summarizer, "_openrouter_client", object())
+    monkeypatch.setattr(summarizer, "_groq_client", None)
+    monkeypatch.setattr(summarizer, "_has_budget", lambda max_tokens: True)
+    monkeypatch.setattr(summarizer, "_model_chain", lambda: ["bad-model", "good-model"])
+    summarizer._ai_cache.clear()
+
+    def fake_call_model(model, system, user, max_tokens):
+        calls.append(model)
+        if model == "bad-model":
+            return "오버나이트 진입 판단: 매수 적합\n이동평균선<pad><pad> de 정배열 de"
+        return "오버나이트 진입 판단: 매수 적합\n목표가는 29,650원이며 손절은 27,360원입니다."
+
+    monkeypatch.setattr(summarizer, "_call_openrouter_model", fake_call_model)
+
+    out = summarizer.call_ai("system", "user", max_tokens=200, alert_on_fail=False)
+
+    assert calls == ["bad-model", "good-model"]
+    assert "<pad>" not in out
+    assert "목표가는 29,650원" in out
+
+
+def test_model_chain_skips_openrouter_free_by_default(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_MODEL", "openrouter/free")
+    monkeypatch.delenv("OPENROUTER_ALLOW_META_MODEL", raising=False)
+
+    chain = summarizer._model_chain()
+
+    assert "openrouter/free" not in chain
+    assert chain

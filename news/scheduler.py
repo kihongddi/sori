@@ -629,7 +629,7 @@ _COMPACT_SECTION_HEADINGS = {
 
 
 def _trim_compact_sentence(text: str, *, max_chars: int = 160) -> str:
-    """DM 요약 문장을 중간 단어/문장으로 끊지 않도록 줄인다."""
+    """DM 요약 문장은 완성 문장만 채택한다. 길어서 못 줄이면 버린다."""
     clean = re.sub(r"\s+", " ", str(text or "")).strip()
     first_sentence = next(
         (
@@ -652,19 +652,7 @@ def _trim_compact_sentence(text: str, *, max_chars: int = 160) -> str:
     ]
     if sentence_ends:
         return clean[: sentence_ends[-1]].strip()
-
-    split_at = -1
-    for token in (" / ", " — ", " - ", ", ", "이며 ", "이고 ", "지만 ", "하나 "):
-        pos = window.rfind(token)
-        if pos >= 35:
-            split_at = max(split_at, pos)
-    if split_at >= 35:
-        return clean[:split_at].rstrip(" ,-/—") + "..."
-
-    cut = window.rfind(" ")
-    if cut >= 35:
-        return clean[:cut].rstrip(" ,-/—") + "..."
-    return clean[:max_chars].rstrip(" ,-/—") + "..."
+    return ""
 
 
 def _compact_point_from_line(line: str, *, max_chars: int = 160) -> str:
@@ -689,6 +677,16 @@ def _compact_point_from_line(line: str, *, max_chars: int = 160) -> str:
     return _trim_compact_sentence(clean, max_chars=max_chars)
 
 
+def _short_complete_dm_line(text: str, *, max_chars: int, fallback: str) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip(" -•")
+    if not clean:
+        return fallback
+    if len(clean) <= max_chars:
+        return clean
+    shortened = _trim_compact_sentence(clean, max_chars=max_chars)
+    return shortened or fallback
+
+
 def _compact_swing_report(raw_report: str) -> str:
     """15시 추천 DM용 AI 리포트 압축. 내부 지시문 누출 줄은 제거한다."""
     had_artifact = _has_model_artifact_text(raw_report)
@@ -698,9 +696,13 @@ def _compact_swing_report(raw_report: str) -> str:
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
-        return text[:600]
+        return ""
 
-    verdict = re.sub(r"\s+", " ", lines[0])[:120]
+    verdict = _short_complete_dm_line(
+        lines[0],
+        max_chars=120,
+        fallback="오버나이트 진입 판단: 보류",
+    )
     points: list[str] = []
     for ln in lines[1:]:
         clean = _compact_point_from_line(ln)
@@ -727,8 +729,12 @@ def _compact_swing_reject_reason(raw_reason: str) -> str:
         return "AI 보류 사유 오염 감지: 상세 원문은 전송하지 않았습니다." if had_artifact else "AI 보류 사유 요약 생성 실패"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
-        return text[:500]
-    head = re.sub(r"\s+", " ", lines[0])[:120]
+        return "AI 보류 사유 요약 생성 실패"
+    head = _short_complete_dm_line(
+        lines[0],
+        max_chars=120,
+        fallback="오버나이트 진입 판단: 보류",
+    )
     points: list[str] = []
     for ln in lines[1:]:
         clean = _compact_point_from_line(ln)
@@ -1523,16 +1529,21 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 for i, h in enumerate(held_reports[:4], 1):
                     reason_lines = [ln.strip() for ln in str(h.get("reason") or "").splitlines() if ln.strip()]
                     reason_head = reason_lines[0] if reason_lines else "보류 사유 요약 없음"
-                    reason_head = re.sub(r"\s+", " ", reason_head)
-                    if len(reason_head) > 72:
-                        reason_head = reason_head[:69] + "..."
+                    reason_head = _short_complete_dm_line(
+                        reason_head,
+                        max_chars=72,
+                        fallback="보류 사유는 상세 문장이 길어 요약에서 제외했습니다.",
+                    )
                     detail_points: list[str] = []
                     for ln in reason_lines[1:]:
                         t = re.sub(r"\s+", " ", ln.lstrip("-• ").strip())
                         if not t:
                             continue
-                        if len(t) > 68:
-                            t = t[:65] + "..."
+                        t = _short_complete_dm_line(
+                            t,
+                            max_chars=68,
+                            fallback="세부 근거는 상세 문장이 길어 요약에서 제외했습니다.",
+                        )
                         detail_points.append(f"   - {t}")
                         if len(detail_points) >= 2:
                             break
