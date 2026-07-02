@@ -4,6 +4,48 @@
 
 ## 2026-07-02
 
+### 혼합형 v2 운영 적용
+
+**변경 파일**
+- `stock/screener.py` - 운영용 `mixed_v2` 선택 엔진 추가. 백테스트 최상위 방어 그리드(`lw35_ew65_base`) 기준으로 기존 점수 35% + 종가베팅 방어 점수 65%를 섞고, KRX/NXT별 당일 급등 감점을 적용.
+- `stock/screener.py` - 메인/위험/매일매매 보강 기준을 분리. 메인 후보가 없더라도 독성 후보가 아니면 최소 1개 위험 후보를 `mixed_v2_daily_fill`로 남겨 “무조건 쉬어가기”가 반복되지 않도록 변경.
+- `news/scheduler.py` - 15:00 추천 스크리닝 호출을 `bucket_mode="mixed_v2"`로 전환.
+- `stock/analyzer.py` - 추천 상세 프롬프트에 혼합형 v2 점수와 후보 출처를 표시해, 테마주가 아닌 확장 후보도 왜 올라왔는지 보이도록 변경.
+- `tests/test_screener_overnight_tier.py` - v2 메인 선별, 위험 후보 유지, 매일매매 1픽 보강 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 이전 혼합형 v1은 방어 기준을 강화하면서 추천이 비는 날이 많아졌고, 사용자의 “매일 매매” 운영 방식과 맞지 않았다.
+- 이번 v2는 추천을 비우는 방식이 아니라, 메인 추천과 매일매매용 위험 후보를 명확히 분리한다.
+- 백테스트에서 방어 통과 최상위였던 `lw35_ew65_base`를 운영 기준으로 쓰되, 추천 0개 방지를 위해 낮은 등급의 보강 슬롯을 별도로 둔다.
+
+**리스크/롤백 포인트**
+- 추천 0개를 줄이는 대신, `mixed_v2_daily_fill` 후보는 메인보다 품질이 낮을 수 있다. 텔레그램 문구에서 위험/보강 후보로 표시되므로 비중을 낮춰야 한다.
+- KRX/NXT 기준이 분리되어 있어 장후/NXT 후보가 KRX보다 약간 더 넓게 통과할 수 있다.
+- 롤백하려면 `news/scheduler.py`의 `bucket_mode="mixed_v2"`를 제거하거나 `bucket_mode="two_way"`로 되돌리고, `stock/screener.py`의 mixed v2 분기만 사용하지 않으면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\screener.py stock\analyzer.py news\scheduler.py tests\test_screener_overnight_tier.py
+# 통과
+py -X utf8 -m pytest -q tests/test_screener_overnight_tier.py tests/test_scheduler_swing_verdict.py tests/test_swing_prompt_leak_filter.py
+# 33 passed
+py -X utf8 -m pytest -q
+# 180 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 혼합형 v2를 운영 15:00 추천 엔진으로 연결했고, 메인/위험/매일매매 보강 기준을 분리했다.
+- **Not done**: 실제 텔레그램 15:00 운영 메시지는 다음 스케줄에서 확인해야 한다.
+- **Next top 3**: 다음 15:00 DM에서 `mixed_v2_daily_fill` 문구 확인 / 실제 매도 기준 승패와 v2 버킷별 성과 분리 / A~D 비중 가이드 텔레그램 문구 추가.
+
+---
+
+## 2026-07-02
+
 ### 15시 추천 후보군 확장 및 장기 백테스트
 
 **변경 파일**

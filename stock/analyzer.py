@@ -244,6 +244,8 @@ def build_swing_prompt(
     sb = stock.get("score_breakdown", {}) or {}
     edge_score = stock.get("overnight_edge_score", stock.get("screen_score", 0))
     legacy_score = stock.get("legacy_screen_score", sb.get("legacy_total", sb.get("total", 0)))
+    mixed_v2 = sb.get("mixed_v2") if isinstance(sb.get("mixed_v2"), dict) else {}
+    mixed_v2_score = stock.get("mixed_v2_score", mixed_v2.get("total"))
     edge_breakdown = stock.get("overnight_edge_breakdown") or sb.get("overnight_edge", {}).get("components", {})
 
     rsi_context = (
@@ -258,6 +260,14 @@ def build_swing_prompt(
             f"⚠️ 분류: 상한가 고위험 종목 (+{stock.get('stock_diff',0):.1f}%). "
             f"오늘 이미 최대치 상승. 내일 갭상승 연속 vs 차익실현 갭다운 모두 가능. "
             f"시드 10% 이하 소액 접근만 권장."
+        )
+    elif str(stock.get("selection_engine") or "") == "mixed_v2":
+        source_labels = stock.get("candidate_source_labels") or []
+        source_text = ", ".join(str(x) for x in source_labels if str(x).strip()) or "확장 후보"
+        bucket_context = (
+            f"분류: 혼합형 v2 {bucket} 후보. 기존 점수와 종가베팅 방어 점수를 함께 본 후보이며, "
+            f"후보 출처는 {source_text}. "
+            f"주의 조건: {warning_text or '특이 경고 없음'}."
         )
     elif bucket == "main" and main_selection_reason == "fallback_best":
         bucket_context = (
@@ -297,6 +307,8 @@ def build_swing_prompt(
 - 스코어 구성: {comp.get('breakdown','N/A')}
 - 종가베팅 선발 점수: {edge_score}점
   (기술 {edge_breakdown.get('technical','N/A')} / 수급 {edge_breakdown.get('flow','N/A')} / 모멘텀 {edge_breakdown.get('momentum','N/A')} / 종가위치 {edge_breakdown.get('position','N/A')} / 테마 {edge_breakdown.get('theme','N/A')} / 감점 {edge_breakdown.get('penalty','N/A')})
+- 혼합형 v2 점수: {mixed_v2_score if mixed_v2_score is not None else 'N/A'}점
+  (기존 {legacy_score}점 ×35% + 종가베팅 {edge_score}점 ×65% - 당일 급등 감점)
 - 기존 참고 점수표: 총점 {legacy_score}점
   (뉴스 {sb.get('news','N/A')} / 수급 {sb.get('flow','N/A')} / 퀀트 {sb.get('quant','N/A')} / 테마 {sb.get('theme','N/A')} / 리스크 {sb.get('risk','N/A')})
 

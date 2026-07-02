@@ -76,6 +76,36 @@ TWO_WAY_MAIN_STRONG_SCORE_THRESHOLD = 74.0
 TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN = 18.0
 TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE = 60.0
 TWO_WAY_MAIN_MIN_VOLUME_RATIO = 1.0
+MIXED_V2_ENGINE_NAME = "mixed_v2"
+MIXED_V2_MAX_RECOMMENDATIONS = int(os.getenv("SCREENER_MIXED_V2_MAX_RECOMMENDATIONS", "3"))
+MIXED_V2_MIN_RECOMMENDATIONS = int(os.getenv("SCREENER_MIXED_V2_MIN_RECOMMENDATIONS", "1"))
+MIXED_V2_LEGACY_WEIGHT = float(os.getenv("SCREENER_MIXED_V2_LEGACY_WEIGHT", "0.35"))
+MIXED_V2_EDGE_WEIGHT = float(os.getenv("SCREENER_MIXED_V2_EDGE_WEIGHT", "0.65"))
+MIXED_V2_MIN_RECOMMEND_SCORE_KRX = float(os.getenv("SCREENER_MIXED_V2_MIN_RECOMMEND_SCORE_KRX", "48.0"))
+MIXED_V2_MIN_RECOMMEND_SCORE_NXT = float(os.getenv("SCREENER_MIXED_V2_MIN_RECOMMEND_SCORE_NXT", "46.0"))
+MIXED_V2_MAIN_SCORE_THRESHOLD_KRX = float(os.getenv("SCREENER_MIXED_V2_MAIN_SCORE_THRESHOLD_KRX", "57.0"))
+MIXED_V2_MAIN_SCORE_THRESHOLD_NXT = float(os.getenv("SCREENER_MIXED_V2_MAIN_SCORE_THRESHOLD_NXT", "54.0"))
+MIXED_V2_MAIN_STRONG_SCORE_THRESHOLD_KRX = float(os.getenv("SCREENER_MIXED_V2_MAIN_STRONG_SCORE_THRESHOLD_KRX", "65.0"))
+MIXED_V2_MAIN_STRONG_SCORE_THRESHOLD_NXT = float(os.getenv("SCREENER_MIXED_V2_MAIN_STRONG_SCORE_THRESHOLD_NXT", "64.0"))
+MIXED_V2_MAIN_MAX_DAILY_GAIN_KRX = float(os.getenv("SCREENER_MIXED_V2_MAIN_MAX_DAILY_GAIN_KRX", "14.0"))
+MIXED_V2_MAIN_MAX_DAILY_GAIN_NXT = float(os.getenv("SCREENER_MIXED_V2_MAIN_MAX_DAILY_GAIN_NXT", "18.0"))
+MIXED_V2_MAIN_STRONG_MAX_DAILY_GAIN_KRX = float(os.getenv("SCREENER_MIXED_V2_MAIN_STRONG_MAX_DAILY_GAIN_KRX", "18.0"))
+MIXED_V2_MAIN_STRONG_MAX_DAILY_GAIN_NXT = float(os.getenv("SCREENER_MIXED_V2_MAIN_STRONG_MAX_DAILY_GAIN_NXT", "24.0"))
+MIXED_V2_MIN_EDGE_FOR_MAIN_KRX = float(os.getenv("SCREENER_MIXED_V2_MIN_EDGE_FOR_MAIN_KRX", "50.0"))
+MIXED_V2_MIN_EDGE_FOR_MAIN_NXT = float(os.getenv("SCREENER_MIXED_V2_MIN_EDGE_FOR_MAIN_NXT", "48.0"))
+MIXED_V2_DAY_GAIN_PENALTY_AFTER_KRX = float(os.getenv("SCREENER_MIXED_V2_DAY_GAIN_PENALTY_AFTER_KRX", "10.0"))
+MIXED_V2_DAY_GAIN_PENALTY_AFTER_NXT = float(os.getenv("SCREENER_MIXED_V2_DAY_GAIN_PENALTY_AFTER_NXT", "16.0"))
+MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_KRX = float(os.getenv("SCREENER_MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_KRX", "1.2"))
+MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_NXT = float(os.getenv("SCREENER_MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_NXT", "0.8"))
+MIXED_V2_MAIN_MIN_VOLUME_RATIO_KRX = float(os.getenv("SCREENER_MIXED_V2_MAIN_MIN_VOLUME_RATIO_KRX", "0.9"))
+MIXED_V2_MAIN_MIN_VOLUME_RATIO_NXT = float(os.getenv("SCREENER_MIXED_V2_MAIN_MIN_VOLUME_RATIO_NXT", "0.7"))
+MIXED_V2_MIN_OVERNIGHT_SCORE_FOR_MAIN = float(os.getenv("SCREENER_MIXED_V2_MIN_OVERNIGHT_SCORE_FOR_MAIN", "45.0"))
+MIXED_V2_DIVERSIFICATION_SCORE_RELAX = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_SCORE_RELAX", "22.0"))
+MIXED_V2_DIVERSIFICATION_MIN_EDGE_SCORE = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_MIN_EDGE_SCORE", "25.0"))
+MIXED_V2_DIVERSIFICATION_MIN_LEGACY_SCORE = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_MIN_LEGACY_SCORE", "35.0"))
+MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_KRX = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_KRX", "30.0"))
+MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_NXT = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_NXT", "35.0"))
+MIXED_V2_DIVERSIFICATION_MIN_VOLUME_RATIO = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_MIN_VOLUME_RATIO", "0.3"))
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
 
@@ -306,6 +336,183 @@ def _two_way_diversification_fill_ok(stock: dict) -> tuple[bool, list[str]]:
     if overnight_verdict in ("위험", "보류", "데이터 부족"):
         blockers.append(f"분산 보강 기술판정 제외 ({overnight_verdict})")
     return not blockers, blockers
+
+
+def _mixed_v2_market_key(stock: dict) -> str:
+    hours = stock.get("trading_hours") if isinstance(stock.get("trading_hours"), dict) else {}
+    return "nxt" if bool(hours.get("nxt")) else "krx"
+
+
+def _mixed_v2_market_label(stock: dict) -> str:
+    return "[NXT]" if _mixed_v2_market_key(stock) == "nxt" else "[KRX]"
+
+
+def _mixed_v2_param(stock: dict, krx: float, nxt: float) -> float:
+    return float(nxt if _mixed_v2_market_key(stock) == "nxt" else krx)
+
+
+def _mixed_v2_min_recommend_score(stock: dict) -> float:
+    return _mixed_v2_param(stock, MIXED_V2_MIN_RECOMMEND_SCORE_KRX, MIXED_V2_MIN_RECOMMEND_SCORE_NXT)
+
+
+def _mixed_v2_raw_score(stock: dict) -> float:
+    legacy = float(stock.get("legacy_screen_score") or 0.0)
+    edge = float(stock.get("overnight_edge_score") or 0.0)
+    total_w = MIXED_V2_LEGACY_WEIGHT + MIXED_V2_EDGE_WEIGHT
+    if total_w <= 0:
+        return edge
+    return (legacy * MIXED_V2_LEGACY_WEIGHT + edge * MIXED_V2_EDGE_WEIGHT) / total_w
+
+
+def _mixed_v2_day_gain_penalty(stock: dict) -> float:
+    day_gain = float(stock.get("stock_diff") or 0.0)
+    after = _mixed_v2_param(stock, MIXED_V2_DAY_GAIN_PENALTY_AFTER_KRX, MIXED_V2_DAY_GAIN_PENALTY_AFTER_NXT)
+    per_pct = _mixed_v2_param(stock, MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_KRX, MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_NXT)
+    return max(0.0, day_gain - after) * per_pct
+
+
+def _prepare_mixed_v2_candidate(stock: dict) -> dict:
+    item = dict(stock)
+    raw = _mixed_v2_raw_score(item)
+    penalty = _mixed_v2_day_gain_penalty(item)
+    score = round(raw - penalty, 4)
+    item["selection_engine"] = MIXED_V2_ENGINE_NAME
+    item["mixed_v2_market"] = _mixed_v2_market_label(item)
+    item["mixed_v2_raw_score"] = round(raw, 4)
+    item["mixed_v2_day_gain_penalty"] = round(penalty, 4)
+    item["mixed_v2_score"] = score
+    item["mixed_v2_min_recommend_score"] = _mixed_v2_min_recommend_score(item)
+    # select_with_theme_diversify reads screen_score, so use the operational score
+    # only on this copied candidate. The original legacy/edge scores remain stored.
+    item["screen_score"] = score
+    score_breakdown = dict(item.get("score_breakdown") or {})
+    score_breakdown["mixed_v2"] = {
+        "total": score,
+        "raw": round(raw, 4),
+        "day_gain_penalty": round(penalty, 4),
+        "legacy_weight": MIXED_V2_LEGACY_WEIGHT,
+        "edge_weight": MIXED_V2_EDGE_WEIGHT,
+        "market": item["mixed_v2_market"],
+    }
+    item["score_breakdown"] = score_breakdown
+    return item
+
+
+def _mixed_v2_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool, str, list[str]]:
+    score_total = float(stock.get("mixed_v2_score") or 0.0)
+    edge_score = float(stock.get("overnight_edge_score") or 0.0)
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    above_ma5 = bool(stock.get("above_ma5", True))
+    overnight_verdict = str(stock.get("overnight_verdict") or "")
+    overnight_score = float(stock.get("overnight_score") or 0.0)
+    warnings = [str(x) for x in (stock.get("risk_warnings") or []) if str(x).strip()]
+    trading_value = int(stock.get("trading_value") or 0)
+    volume_ratio = float(stock.get("volume_ratio20") or 0.0)
+    inv_foreign = int(stock.get("inv_foreign") or 0)
+    inv_inst = int(stock.get("inv_inst") or 0)
+
+    main_threshold = _mixed_v2_param(stock, MIXED_V2_MAIN_SCORE_THRESHOLD_KRX, MIXED_V2_MAIN_SCORE_THRESHOLD_NXT)
+    strong_threshold = _mixed_v2_param(stock, MIXED_V2_MAIN_STRONG_SCORE_THRESHOLD_KRX, MIXED_V2_MAIN_STRONG_SCORE_THRESHOLD_NXT)
+    main_max_gain = _mixed_v2_param(stock, MIXED_V2_MAIN_MAX_DAILY_GAIN_KRX, MIXED_V2_MAIN_MAX_DAILY_GAIN_NXT)
+    strong_max_gain = _mixed_v2_param(stock, MIXED_V2_MAIN_STRONG_MAX_DAILY_GAIN_KRX, MIXED_V2_MAIN_STRONG_MAX_DAILY_GAIN_NXT)
+    min_edge = _mixed_v2_param(stock, MIXED_V2_MIN_EDGE_FOR_MAIN_KRX, MIXED_V2_MIN_EDGE_FOR_MAIN_NXT)
+    min_volume = _mixed_v2_param(stock, MIXED_V2_MAIN_MIN_VOLUME_RATIO_KRX, MIXED_V2_MAIN_MIN_VOLUME_RATIO_NXT)
+
+    base_ok = (
+        score_total >= main_threshold
+        and edge_score >= min_edge
+        and stock_gain <= main_max_gain
+        and volume_ratio >= min_volume
+        and above_ma5
+        and trading_value >= int(min_trading_value or 0)
+        and overnight_verdict not in ("위험", "보류", "데이터 부족")
+        and overnight_score >= MIXED_V2_MIN_OVERNIGHT_SCORE_FOR_MAIN
+    )
+    if base_ok:
+        return True, "mixed_v2_basic", [
+            f"혼합형 v2 메인 기준 통과 ({score_total:.1f}점)",
+            f"종가베팅 방어 점수 {edge_score:.1f}점",
+            f"{_mixed_v2_market_label(stock)} 기준",
+        ]
+
+    blockers: list[str] = []
+    if bool(stock.get("is_sanghan")) or any("상한가 구간" in w for w in warnings):
+        blockers.append("상한가 구간")
+    if not above_ma5:
+        blockers.append("5일선 이탈")
+    if trading_value < int(min_trading_value or 0):
+        blockers.append(f"거래대금 부족 ({trading_value // 100_000_000}억)")
+    if volume_ratio < min_volume:
+        blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
+    if inv_foreign < 0 and inv_inst < 0:
+        blockers.append("외인+기관 동시매도")
+    if any("악재" in w for w in warnings):
+        blockers.append("악재 뉴스")
+    if overnight_verdict == "데이터 부족":
+        blockers.append("기술 데이터 부족")
+
+    strong_ok = (
+        not blockers
+        and score_total >= strong_threshold
+        and edge_score >= min_edge
+        and stock_gain <= strong_max_gain
+        and overnight_score >= MIXED_V2_MIN_OVERNIGHT_SCORE_FOR_MAIN
+    )
+    if strong_ok:
+        return True, "mixed_v2_strong", [
+            f"혼합형 v2 강한 점수 ({score_total:.1f}점)",
+            f"당일등락 허용 범위 ({stock_gain:+.1f}%)",
+            f"{_mixed_v2_market_label(stock)} 기준",
+        ]
+
+    notes: list[str] = []
+    if score_total < main_threshold:
+        notes.append(f"혼합형 v2 메인 점수 미달 ({score_total:.1f}점)")
+    if edge_score < min_edge:
+        notes.append(f"종가베팅 방어 점수 미달 ({edge_score:.1f}점)")
+    if stock_gain > strong_max_gain:
+        notes.append(f"{_mixed_v2_market_label(stock)} 당일 +{stock_gain:.1f}% 급등")
+    if stock.get("mixed_v2_day_gain_penalty"):
+        notes.append(f"당일 상승 감점 -{float(stock.get('mixed_v2_day_gain_penalty') or 0):.1f}점")
+    if overnight_verdict in ("위험", "보류"):
+        notes.append(f"기술엔진 판정 제외 ({overnight_verdict})")
+    notes.extend(blockers)
+    return False, "mixed_v2_risk", list(dict.fromkeys(notes))
+
+
+def _mixed_v2_diversification_fill_ok(stock: dict) -> tuple[bool, list[str]]:
+    score_total = float(stock.get("mixed_v2_score") or 0.0)
+    legacy_score = float(stock.get("legacy_screen_score") or 0.0)
+    edge_score = float(stock.get("overnight_edge_score") or 0.0)
+    min_score = _mixed_v2_min_recommend_score(stock)
+    relaxed_score = min_score - MIXED_V2_DIVERSIFICATION_SCORE_RELAX
+    stock_gain = float(stock.get("stock_diff") or 0.0)
+    max_gain = _mixed_v2_param(stock, MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_KRX, MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_NXT)
+    volume_ratio = float(stock.get("volume_ratio20") or 0.0)
+    trading_value = int(stock.get("trading_value") or 0)
+    overnight_verdict = str(stock.get("overnight_verdict") or "")
+
+    blockers: list[str] = []
+    if score_total < relaxed_score:
+        blockers.append(f"매일매매 보강 점수 미달 ({score_total:.1f}점)")
+    if edge_score < MIXED_V2_DIVERSIFICATION_MIN_EDGE_SCORE:
+        blockers.append(f"종가베팅 방어 점수 부족 ({edge_score:.1f}점)")
+    if legacy_score < MIXED_V2_DIVERSIFICATION_MIN_LEGACY_SCORE:
+        blockers.append(f"기존 점수 부족 ({legacy_score:.1f}점)")
+    if stock_gain > max_gain:
+        blockers.append(f"{_mixed_v2_market_label(stock)} 당일 +{stock_gain:.1f}% 과열")
+    if not bool(stock.get("above_ma5", True)):
+        blockers.append("5일선 이탈")
+    if trading_value < HARD_MIN_TRADING_VALUE:
+        blockers.append(f"거래대금 부족 ({trading_value // 100_000_000}억)")
+    if volume_ratio < MIXED_V2_DIVERSIFICATION_MIN_VOLUME_RATIO:
+        blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
+    if overnight_verdict == "데이터 부족":
+        blockers.append("기술 데이터 부족")
+    if any("악재" in str(x) for x in (stock.get("risk_warnings") or [])):
+        blockers.append("악재 뉴스")
+
+    return not blockers, list(dict.fromkeys(blockers))
 
 
 def _chase_hard_block_reason(stock: dict) -> str:
@@ -1161,6 +1368,166 @@ def screen_stocks(
     main_pool.sort(     key=lambda x: x["overnight_edge_score"], reverse=True)
     high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
     ultra_high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
+
+    if str(bucket_mode or "two_way").lower() in ("mixed_v2", "hybrid_v2"):
+        # Mixed v2 is the operational engine picked from the broad 2025-01-01~2026-07-01
+        # walk-forward: legacy score 35% + overnight-edge score 65%, then day-gain penalty.
+        all_pool = main_pool + high_risk_pool
+        mixed_main_pool: list[dict] = []
+        risk_pool: list[dict] = []
+        reserve_pool: list[dict] = []
+        for item in all_pool:
+            s = _prepare_mixed_v2_candidate(item)
+            risk_notes = list(s.get("risk_warnings") or [])
+            score_total = float(s.get("mixed_v2_score") or 0.0)
+            min_score = _mixed_v2_min_recommend_score(s)
+
+            if score_total < min_score:
+                reserve_ok, reserve_notes = _mixed_v2_diversification_fill_ok(s)
+                if reserve_ok:
+                    s["bucket"] = "risk"
+                    s["two_way_bucket"] = "risk"
+                    s["mixed_v2_bucket"] = "daily_fill"
+                    s["diversification_fill"] = True
+                    s["main_selection_reason"] = "mixed_v2_daily_fill"
+                    risk_notes.append(f"혼합형 v2 매일매매 보강: 기본 점수 미달 ({score_total:.1f}점)")
+                    s["risk_warnings"] = list(dict.fromkeys(str(x) for x in risk_notes if str(x).strip()))
+                    reserve_pool.append(s)
+                    continue
+                filtered_out.append(
+                    {
+                        "name": s.get("name", ""),
+                        "reason": "; ".join(
+                            [f"혼합형 v2 추천 점수 부족 ({score_total:.1f}점 < {min_score:.1f}점)"] + reserve_notes
+                        ),
+                    }
+                )
+                continue
+
+            main_ok, main_reason, main_notes = _mixed_v2_main_decision(
+                s,
+                min_trading_value=min_trading_value,
+            )
+            if main_ok:
+                s["bucket"] = "main"
+                s["two_way_bucket"] = "main"
+                s["mixed_v2_bucket"] = "main"
+                s["main_selection_reason"] = main_reason
+                s["main_selection_notes"] = main_notes
+                mixed_main_pool.append(s)
+            else:
+                risk_notes.extend(main_notes)
+                s["bucket"] = "risk"
+                s["two_way_bucket"] = "risk"
+                s["mixed_v2_bucket"] = "risk"
+                s["risk_warnings"] = list(dict.fromkeys(str(x) for x in risk_notes if str(x).strip()))
+                risk_pool.append(s)
+
+        mixed_main_pool.sort(key=lambda x: float(x.get("mixed_v2_score") or 0.0), reverse=True)
+        risk_pool.sort(key=lambda x: float(x.get("mixed_v2_score") or 0.0), reverse=True)
+        reserve_pool.sort(key=lambda x: float(x.get("mixed_v2_score") or 0.0), reverse=True)
+        risk_selection_pool = _apply_chase_selection_penalty(risk_pool)
+        reserve_selection_pool = _apply_chase_selection_penalty(reserve_pool)
+
+        max_recommendations = max(1, min(MIXED_V2_MAX_RECOMMENDATIONS, TWO_WAY_MAX_RECOMMENDATIONS))
+        min_recommendations = max(1, min(MIXED_V2_MIN_RECOMMENDATIONS, max_recommendations))
+        main_selected = select_with_theme_diversify(
+            mixed_main_pool,
+            min(1, max_recommendations) if mixed_main_pool else 0,
+        )
+        remaining = max(0, max_recommendations - len(main_selected))
+        risk_selected = select_with_theme_diversify(risk_selection_pool, remaining)
+
+        if len(main_selected) + len(risk_selected) < min_recommendations and reserve_selection_pool:
+            used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
+            reserve_fill_pool = [
+                s for s in reserve_selection_pool
+                if (s.get("stock_code"), s.get("name")) not in used
+            ]
+            reserve_fill = select_with_theme_diversify(
+                reserve_fill_pool,
+                min_recommendations - len(main_selected) - len(risk_selected),
+            )
+            for item in reserve_fill:
+                risk_notes = [str(x) for x in (item.get("risk_warnings") or []) if str(x).strip()]
+                risk_notes.append("혼합형 v2: 매일매매 1픽 보강")
+                item["risk_warnings"] = list(dict.fromkeys(risk_notes))
+            risk_selected.extend(reserve_fill)
+
+        if not main_selected and risk_selected and all(_risk_candidate_requires_no_main_pause(s) for s in risk_selected):
+            keep_n = max(1, min(CHASE_MAX_WHEN_NO_SAFE, len(risk_selected)))
+            dropped = risk_selected[keep_n:]
+            for item in dropped:
+                filtered_out.append(
+                    {
+                        "name": item.get("name", ""),
+                        "reason": "혼합형 v2 메인 0개 + 과열 후보 제한으로 제외",
+                    }
+                )
+            logger.info(
+                "mixed-v2 no-main chase cap: selected hot risk picks %d -> %d",
+                len(risk_selected),
+                keep_n,
+            )
+            risk_selected = risk_selected[:keep_n]
+            for item in risk_selected:
+                risk_notes = [str(x) for x in (item.get("risk_warnings") or []) if str(x).strip()]
+                risk_notes.append("혼합형 v2: 메인 0개 과열 후보라 최대 1개 제한")
+                item["risk_warnings"] = list(dict.fromkeys(risk_notes))
+
+        logger.info(
+            "-- mixed-v2 selected main=%d risk=%d pool_main=%d pool_risk=%d reserve=%d --",
+            len(main_selected),
+            len(risk_selected),
+            len(mixed_main_pool),
+            len(risk_pool),
+            len(reserve_pool),
+        )
+        filter_audit = build_filter_audit(
+            mode=MIXED_V2_ENGINE_NAME,
+            scanned_count=total,
+            strict_main_pool=main_pool,
+            warning_pool=high_risk_pool,
+            blocked_pool=ultra_high_risk_pool,
+            two_way_main_pool=mixed_main_pool,
+            risk_pool=risk_selection_pool + reserve_selection_pool,
+            main_selected=main_selected,
+            risk_selected=risk_selected,
+            filtered_out=filtered_out,
+            thresholds={
+                "engine": MIXED_V2_ENGINE_NAME,
+                "max_recommendations": max_recommendations,
+                "min_recommendations": min_recommendations,
+                "legacy_weight": MIXED_V2_LEGACY_WEIGHT,
+                "edge_weight": MIXED_V2_EDGE_WEIGHT,
+                "krx_min_recommend_score": MIXED_V2_MIN_RECOMMEND_SCORE_KRX,
+                "nxt_min_recommend_score": MIXED_V2_MIN_RECOMMEND_SCORE_NXT,
+                "krx_main_score_threshold": MIXED_V2_MAIN_SCORE_THRESHOLD_KRX,
+                "nxt_main_score_threshold": MIXED_V2_MAIN_SCORE_THRESHOLD_NXT,
+                "krx_main_max_daily_gain": MIXED_V2_MAIN_MAX_DAILY_GAIN_KRX,
+                "nxt_main_max_daily_gain": MIXED_V2_MAIN_MAX_DAILY_GAIN_NXT,
+                "krx_min_edge_for_main": MIXED_V2_MIN_EDGE_FOR_MAIN_KRX,
+                "nxt_min_edge_for_main": MIXED_V2_MIN_EDGE_FOR_MAIN_NXT,
+                "krx_day_gain_penalty_after": MIXED_V2_DAY_GAIN_PENALTY_AFTER_KRX,
+                "nxt_day_gain_penalty_after": MIXED_V2_DAY_GAIN_PENALTY_AFTER_NXT,
+                "krx_day_gain_penalty_per_pct": MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_KRX,
+                "nxt_day_gain_penalty_per_pct": MIXED_V2_DAY_GAIN_PENALTY_PER_PCT_NXT,
+                "diversification_score_relax": MIXED_V2_DIVERSIFICATION_SCORE_RELAX,
+                "diversification_min_edge_score": MIXED_V2_DIVERSIFICATION_MIN_EDGE_SCORE,
+                "diversification_min_legacy_score": MIXED_V2_DIVERSIFICATION_MIN_LEGACY_SCORE,
+                "hard_min_trading_value": HARD_MIN_TRADING_VALUE,
+                "chase_hard_block_daily_gain": CHASE_HARD_BLOCK_DAILY_GAIN,
+                "chase_max_when_no_safe": CHASE_MAX_WHEN_NO_SAFE,
+            },
+        )
+        return {
+            "main": main_selected,
+            "risk": risk_selected,
+            "high_risk": risk_selected,
+            "ultra_high_risk": [],
+            "filtered_out": [],
+            "filter_audit": filter_audit,
+        }
 
     if str(bucket_mode or "two_way").lower() == "two_way":
         # Ultra-high-risk rows are hard blocks: thin liquidity, bad news,

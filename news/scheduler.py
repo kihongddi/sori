@@ -1070,7 +1070,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         from stock.screener import screen_stocks
         screen_started = _time_module.monotonic()
         buckets = await loop.run_in_executor(
-            None, lambda: screen_stocks(candidates)
+            None, lambda: screen_stocks(candidates, bucket_mode="mixed_v2")
         )
         logger.info("15:00 스크리닝 완료: %.2f초", _time_module.monotonic() - screen_started)
 

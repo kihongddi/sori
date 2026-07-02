@@ -520,3 +520,105 @@ def test_screen_stocks_prefers_ka10063_intraday_investor_cache(monkeypatch):
     assert buckets["main"][0]["inv_foreign"] == 123
     assert buckets["main"][0]["inv_inst"] == 456
     assert buckets["main"][0]["investor_flow_source"] == "ka10063"
+
+
+def test_mixed_v2_selects_main_with_blended_score(monkeypatch):
+    """혼합형 v2는 기존 점수 35% + 종가베팅 점수 65% 기준으로 main을 고른다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 70.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 60.0, "components": {}, "notes": []},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="000101",
+        name="Mixed Main",
+        overnight_verdict="양호",
+        overnight_score=70.0,
+        stock_diff=6.0,
+        execution_strength=110,
+    )
+    buckets = screen_stocks([candidate], bucket_mode="mixed_v2")
+
+    assert len(buckets["main"]) == 1
+    assert buckets["main"][0]["selection_engine"] == "mixed_v2"
+    assert buckets["main"][0]["main_selection_reason"] == "mixed_v2_basic"
+    assert buckets["main"][0]["mixed_v2_score"] == 63.5
+    assert buckets["filter_audit"]["mode"] == "mixed_v2"
+    assert buckets["filter_audit"]["thresholds"]["legacy_weight"] == 0.35
+    assert buckets["filter_audit"]["thresholds"]["edge_weight"] == 0.65
+
+
+def test_mixed_v2_keeps_non_main_as_risk_without_skipping(monkeypatch):
+    """메인 미달이어도 v2 추천 하한을 넘으면 risk로 남겨 매일매매 후보가 된다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 45.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 50.0, "components": {}, "notes": []},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="000102",
+        name="Mixed Risk",
+        overnight_verdict="양호",
+        overnight_score=60.0,
+        stock_diff=5.0,
+        execution_strength=95,
+    )
+    buckets = screen_stocks([candidate], bucket_mode="mixed_v2")
+
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) == 1
+    assert buckets["risk"][0]["mixed_v2_bucket"] == "risk"
+    assert buckets["filter_audit"]["selected_counts"]["total"] == 1
+
+
+def test_mixed_v2_uses_daily_fill_to_avoid_empty_recommendation(monkeypatch):
+    """v2는 독성 후보가 아니면 추천 하한 아래에서도 매일매매 1픽 보강을 허용한다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 40.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 30.0, "components": {}, "notes": []},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="000103",
+        name="Daily Fill",
+        overnight_verdict="양호",
+        overnight_score=55.0,
+        stock_diff=4.0,
+        trading_value=4_000_000_000,
+        volume_ratio20=0.8,
+        execution_strength=80,
+    )
+    buckets = screen_stocks([candidate], bucket_mode="mixed_v2")
+
+    assert buckets["main"] == []
+    assert len(buckets["risk"]) == 1
+    assert buckets["risk"][0]["mixed_v2_bucket"] == "daily_fill"
+    assert buckets["risk"][0]["main_selection_reason"] == "mixed_v2_daily_fill"
+    assert any("매일매매" in x for x in buckets["risk"][0]["risk_warnings"])
