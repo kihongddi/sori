@@ -954,6 +954,9 @@ def evaluate_pick(row: dict, rec_date: date) -> dict:
                 "risk_warnings": row.get("risk_warnings") or [],
                 "engine_reason": row.get("engine_reason"),
                 "engine_notes": row.get("engine_notes") or [],
+                "candidate_source": row.get("candidate_source"),
+                "candidate_sources": row.get("candidate_sources") or [],
+                "candidate_source_labels": row.get("candidate_source_labels") or [],
                 "trading_hours": row.get("trading_hours") or {},
             }
         ),
@@ -1293,10 +1296,11 @@ def run_overnight_engine_compare(
                         "high_risk": len(buckets.get("high_risk") or []),
                         "ultra_high_risk": len(buckets.get("ultra_high_risk") or []),
                     },
-                    "momentum_summary": {
+                    "candidate_summary": {
                         "min_change_pct": 2.0,
                         "max_scan": max_scan,
                         "max_candidates": max_candidates,
+                        "source_counts": (mom_diag or {}).get("source_counts", {}),
                     },
                 }
             else:
@@ -1311,7 +1315,7 @@ def run_overnight_engine_compare(
                     "grid_selected_counts": {str(p.get("grid_id")): 0 for p in grid_param_sets},
                     "evaluated_rows": 0,
                     "unavailable_rows": 0,
-                    "note": "no momentum candidates",
+                    "note": "no broad swing candidates",
                     "momentum_diagnostics": json_sanitize(mom_diag),
                 }
             per_day.append(day_meta)
@@ -1357,7 +1361,7 @@ def run_overnight_engine_compare(
         "requested_until": until.isoformat(),
         "until": effective_until.isoformat(),
         "data_rules": {
-            "candidate_rule": "Daily momentum candidates from the same universe; legacy, current-new, and mixed engines select from the same enriched pool.",
+            "candidate_rule": "Broad daily swing candidates from the same universe: momentum, leader-like, high-liquidity, pullback, and cooled-off prior-strength pools. Legacy, current-new, and mixed engines select from the same enriched pool.",
             "entry_proxy": "NXT uses latest 1m price up to 20:00 when available, otherwise close fallback is flagged. KRX uses close proxy.",
             "exit_proxy": "NXT evaluates 08:00~08:10 sell-window high with Toss/Kiwoom minute data. KRX evaluates 09:00~09:10 sell-window high with strict intraday data first. Missing intraday windows stay unavailable.",
             "open_return": "open_return_pct uses the first candle/open price in the evaluation window. It is reported separately from the 10-minute sell-window high.",
@@ -1443,7 +1447,7 @@ def render_overnight_engine_compare_markdown(payload: dict) -> str:
         f"- 기간: **{payload.get('since')} ~ {payload.get('until')}** (요청 종료일: {payload.get('requested_until')})",
         f"- 생성시각: {payload.get('generated_at')}",
         f"- 후보군: 시총 유니버스 {payload.get('settings', {}).get('universe_size')}개 중 "
-        f"일별 최대 {payload.get('settings', {}).get('max_scan')}개 스캔, 모멘텀 후보 최대 "
+        f"일별 최대 {payload.get('settings', {}).get('max_scan')}개 스캔, 확장 후보 최대 "
         f"{payload.get('settings', {}).get('max_candidates')}개",
         "- 비교 엔진: 기존 엔진 / 현재 새 엔진 / 혼합형 엔진",
         "- 혼합형 기본식: 기존 점수 45% + 종가베팅 기대값 55%, 이후 NXT/KRX별 당일상승률 감점",

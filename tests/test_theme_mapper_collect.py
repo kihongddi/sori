@@ -62,3 +62,58 @@ def test_get_top_theme_stocks_expands_when_below_min_candidates(monkeypatch):
     out = tm.get_top_theme_stocks(top_themes=5, min_theme_diff=3.0, min_candidates=3)
     assert len(out) >= 3
     assert max(call_limits) >= 10
+
+
+def test_get_broad_swing_candidates_merges_market_sources(monkeypatch):
+    theme = _theme("A", "테마A", rank=1)
+    monkeypatch.setattr(tm, "get_rising_themes", lambda *a, **k: [theme])
+    monkeypatch.setattr(
+        tm,
+        "get_top_theme_stocks",
+        lambda *a, **k: [
+            {
+                "stock_code": "000001",
+                "name": "테마주",
+                "theme": "테마A",
+                "theme_diff": 5.0,
+                "stock_diff": 3.0,
+                "candidate_source": "theme",
+                "candidate_sources": ["theme"],
+                "candidate_source_labels": ["상승테마"],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        tm,
+        "_market_broad_candidates_today",
+        lambda: [
+            {
+                "stock_code": "000001",
+                "name": "테마주",
+                "theme": "주도주",
+                "theme_diff": 0.0,
+                "stock_diff": 3.0,
+                "candidate_source": "leader",
+                "candidate_sources": ["leader"],
+                "candidate_source_labels": ["주도주"],
+            },
+            {
+                "stock_code": "000002",
+                "name": "눌림주",
+                "theme": "눌림목",
+                "theme_diff": 0.0,
+                "stock_diff": -1.0,
+                "candidate_source": "pullback",
+                "candidate_sources": ["pullback"],
+                "candidate_source_labels": ["눌림목"],
+            },
+        ],
+    )
+    monkeypatch.setattr(tm, "_volume_candidates", lambda: [])
+
+    out = tm.get_broad_swing_candidates(top_themes=1, themes=[theme], max_candidates=10)
+    by_code = {row["stock_code"]: row for row in out}
+
+    assert set(by_code["000001"]["candidate_sources"]) == {"theme", "leader"}
+    assert by_code["000001"]["theme"] == "테마A"
+    assert by_code["000002"]["candidate_source"] == "pullback"

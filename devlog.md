@@ -2,6 +2,55 @@
 
 ---
 
+## 2026-07-02
+
+### 15시 추천 후보군 확장 및 장기 백테스트
+
+**변경 파일**
+- `stock/walkforward_daily_swing.py` - 과거 백테스트 후보 생성을 단순 모멘텀(+2% 이상)에서 주도주형, 거래대금 상위, 눌림목, 전일 강세 후 식힘, 모멘텀 후보를 합치는 확장 후보군으로 변경.
+- `stock/theme_mapper.py` - 운영 15:00 추천 후보를 상승 테마 구성종목에만 묶지 않고, 거래량 급증/갱신 후보와 시총 상위 확장 후보를 함께 병합하는 `get_broad_swing_candidates()` 추가.
+- `news/scheduler.py` - 15:00 오버나이트 추천이 기존 `get_top_theme_stocks()` 대신 확장 후보군을 사용하도록 연결.
+- `stock/overnight_engine_compare.py` - 비교 보고서의 후보군 설명을 확장 후보군 기준으로 갱신하고, 개별 평가 pick에 후보 출처 메타데이터를 남기도록 보강.
+- `tests/test_walkforward_daily_swing.py` - 확장 후보 생성기가 주도주/눌림목/거래대금 후보를 포함하는지 검증.
+- `tests/test_theme_mapper_collect.py` - 운영 후보 병합 시 같은 종목의 테마/시장 출처가 함께 보존되는지 검증.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 15:00 추천은 상승 테마 구성종목 안에서만 고르다 보니, 메인 후보가 없을 때 이미 오른 종목을 위험 후보로 억지 추천하는 구조가 남아 있었다.
+- 사용자는 매일 매매가 필요하므로 단순히 기준을 조여 추천 0개를 만드는 방식은 맞지 않는다.
+- 후보군 자체를 넓혀 거래대금 큰 종목, 눌림목, 전일 강세 후 과열이 식은 종목, 실제 주도주형 후보까지 같은 스캐너에서 비교하게 만들어야 한다.
+
+**리스크/롤백 포인트**
+- 운영 15:00 스캔 대상이 늘어 추천 작업 시간이 길어질 수 있다. 기본값은 `BROAD_SWING_MAX_CANDIDATES=80`, `BROAD_SWING_UNIVERSE_SIZE=180`, `BROAD_SWING_MAX_SCAN=120`, `BROAD_SWING_MARKET_CANDIDATES=45`로 환경변수 조정 가능하다.
+- 확장 후보는 테마 점수를 억지로 부여하지 않기 때문에, 최종 선택은 여전히 차트/수급/거래대금/오버나이트 점수에서 걸러진다.
+- 롤백하려면 `news/scheduler.py`를 `get_top_theme_stocks()` 호출로 되돌리고, `theme_mapper.py`의 확장 후보 함수와 `walkforward_daily_swing.py` 후보 생성 변경을 되돌리면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile stock\walkforward_daily_swing.py stock\theme_mapper.py stock\overnight_engine_compare.py news\scheduler.py tests\test_walkforward_daily_swing.py tests\test_theme_mapper_collect.py
+# 통과
+py -X utf8 -m pytest -q tests/test_walkforward_daily_swing.py tests/test_theme_mapper_collect.py tests/test_overnight_engine_compare.py
+# 18 passed
+py -X utf8 -m pytest -q
+# 177 passed
+py -X utf8 main.py --test
+# 테스트 완료
+py archive/tools/overnight_engine_compare.py --since 2025-01-01 --until 2026-07-01 --universe-size 200 --max-scan 140 --max-candidates 45 --out-dir data\broad_backtest_20260702 --checkpoint data\broad_backtest_20260702\overnight_engine_compare_broad_2025-01-01_2026-07-01_checkpoint.json
+# 저장: data\broad_backtest_20260702\overnight_engine_compare_2025-01-01_2026-07-01.json / .md
+# 기존 엔진 평균 +3.4601%, 승률 80.71%, -5% 터치 15.26%
+# 새 엔진 평균 +1.5011%, 승률 79.63%, -5% 터치 8.32%
+# 혼합형 평균 +2.4213%, 승률 79.68%, -5% 터치 10.33%
+# 방어 통과 최상위 그리드: lw35_ew65_base, 평균 +2.3137%, -5% 터치 8.68%
+```
+
+**Handoff**
+- **Done**: 운영 15:00 후보군을 상승 테마 중심에서 확장 후보군으로 바꾸고, 같은 후보군 기준으로 2025-01-01~2026-07-01 장기 비교 백테스트를 완료했다.
+- **Not done**: 백테스트 결과를 즉시 운영 파라미터로 강제 적용하지는 않았다. 수익률 우선과 -5% 방어 우선 중 선택 기준을 확정해야 한다.
+- **Next top 3**: 운영 선택 정책을 기존 엔진 우위/방어 그리드 우위 중 결정 / 매일매매 1픽 등급(A~D) 분리 / 실제 매도 기준 승패와 새 후보 출처를 연결한 복기 리포트 추가.
+
+---
+
 ## 2026-07-01
 
 ### 텔레그램 물음표 깨짐 메시지 전송 차단

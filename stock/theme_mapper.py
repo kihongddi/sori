@@ -9,6 +9,8 @@
 import logging
 import os
 import time as _time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from stock import kiwoom_api as kw
 
 logger = logging.getLogger("sori.stock.theme_mapper")
@@ -20,6 +22,11 @@ _KIWOOM_SKIP_LOGGED: set[str] = set()
 # 15:00 스크리너 최소 후보 — 이보다 적으면 테마·임계 확장
 MIN_THEME_CANDIDATES = int(os.getenv("THEME_MIN_CANDIDATES", "15"))
 MAX_THEME_EXPAND = int(os.getenv("THEME_MAX_EXPAND", "15"))
+BROAD_SWING_MAX_CANDIDATES = int(os.getenv("BROAD_SWING_MAX_CANDIDATES", "80"))
+BROAD_SWING_UNIVERSE_SIZE = int(os.getenv("BROAD_SWING_UNIVERSE_SIZE", "180"))
+BROAD_SWING_MAX_SCAN = int(os.getenv("BROAD_SWING_MAX_SCAN", "120"))
+BROAD_SWING_MARKET_CANDIDATES = int(os.getenv("BROAD_SWING_MARKET_CANDIDATES", "45"))
+_KST = ZoneInfo("Asia/Seoul")
 
 
 def _kiwoom_ready(feature: str) -> bool:
@@ -346,6 +353,9 @@ def _append_theme_stocks(
                 "theme_score": theme.get("score", 0),
                 "theme_rank": theme.get("rank", 0),
                 "stock_diff": s.get("change_pct", s.get("diff", 0)),
+                "candidate_source": "theme",
+                "candidate_sources": ["theme"],
+                "candidate_source_labels": ["상승테마"],
             })
             added += 1
         if added > 0:
@@ -447,3 +457,184 @@ def get_top_theme_stocks(
         unique_themes,
     )
     return result
+
+
+def _normalise_candidate_code(candidate: dict) -> str:
+    code = str(candidate.get("stock_code") or candidate.get("code") or "").strip()
+    if "_" in code:
+        code = code.split("_")[0]
+    return code.zfill(6) if code.isdigit() else code
+
+
+def _merge_candidate(target: dict, incoming: dict) -> None:
+    sources = [str(x) for x in (target.get("candidate_sources") or []) if str(x).strip()]
+    labels = [str(x) for x in (target.get("candidate_source_labels") or []) if str(x).strip()]
+    details = list(target.get("candidate_source_details") or [])
+    for source in incoming.get("candidate_sources") or [incoming.get("candidate_source") or "unknown"]:
+        source = str(source or "").strip()
+        if source and source not in sources:
+            sources.append(source)
+    for label in incoming.get("candidate_source_labels") or []:
+        label = str(label or "").strip()
+        if label and label not in labels:
+            labels.append(label)
+    details.extend(incoming.get("candidate_source_details") or [])
+    target["candidate_sources"] = sources
+    target["candidate_source_labels"] = labels
+    target["candidate_source"] = sources[0] if sources else target.get("candidate_source")
+    if details:
+        target["candidate_source_details"] = details
+    if not target.get("name") and incoming.get("name"):
+        target["name"] = incoming.get("name")
+
+
+def _dedupe_candidates(candidates: list[dict], *, limit: int) -> list[dict]:
+    by_code: dict[str, dict] = {}
+    out: list[dict] = []
+    for raw in candidates or []:
+        item = dict(raw)
+        code = _normalise_candidate_code(item)
+        if not code:
+            continue
+        item["stock_code"] = code
+        item.setdefault("candidate_source", "unknown")
+        item.setdefault("candidate_sources", [item["candidate_source"]])
+        item.setdefault("candidate_source_labels", [])
+        if code in by_code:
+            _merge_candidate(by_code[code], item)
+            continue
+        by_code[code] = item
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _volume_candidates() -> list[dict]:
+    out: list[dict] = []
+    try:
+        from stock.volume_screener import scan_volume_record, scan_volume_surge
+        scans = (
+            ("volume_surge", "거래량급증", scan_volume_surge(top_n=30)),
+            ("volume_record", "거래량갱신", scan_volume_record(top_n=30)),
+        )
+    except Exception as e:
+        logger.warning("거래량 후보 수집 실패: %s", e)
+        return out
+
+    for source, label, rows in scans:
+        for row in rows or []:
+            code = _normalise_candidate_code(row)
+            if not code:
+                continue
+            change_pct = float(row.get("change_pct") or 0.0)
+            out.append(
+                {
+                    "stock_code": code,
+                    "name": row.get("name", ""),
+                    "theme": label,
+                    "theme_diff": 0.0,
+                    "theme_score": 0.0,
+                    "theme_rank": 0,
+                    "stock_diff": change_pct,
+                    "candidate_source": source,
+                    "candidate_sources": [source],
+                    "candidate_source_labels": [label],
+                    "candidate_source_details": [
+                        {
+                            "source": source,
+                            "change_pct": change_pct,
+                            "now_volume": row.get("now_volume"),
+                            "prev_volume": row.get("prev_volume"),
+                            "surge_ratio": row.get("surge_ratio"),
+                        }
+                    ],
+                }
+            )
+    return out
+
+
+def _market_broad_candidates_today() -> list[dict]:
+    try:
+        from stock.data import resolve_code
+        from stock.walkforward_daily_swing import build_momentum_candidates_for_date, krx_marcap_universe
+
+        today = datetime.now(tz=_KST).date()
+        universe = krx_marcap_universe(BROAD_SWING_UNIVERSE_SIZE)
+        rows, diag = build_momentum_candidates_for_date(
+            today,
+            universe,
+            max_scan=BROAD_SWING_MAX_SCAN,
+            max_candidates=BROAD_SWING_MARKET_CANDIDATES,
+            diagnostics=True,
+        )
+        for row in rows:
+            code = _normalise_candidate_code(row)
+            if not code:
+                continue
+            if not row.get("name") or row.get("name") == code:
+                try:
+                    _code, name = resolve_code(code)
+                    if name:
+                        row["name"] = name
+                except Exception:
+                    pass
+        logger.info(
+            "시장 확장 후보 수집 완료: %d종목 source=%s",
+            len(rows),
+            (diag or {}).get("source_counts", {}),
+        )
+        return rows
+    except Exception as e:
+        logger.warning("시장 확장 후보 수집 실패: %s", e)
+        return []
+
+
+def get_broad_swing_candidates(
+    top_themes: int = 5,
+    min_theme_diff: float = 3.0,
+    stocks_per_theme: int = 10,
+    themes: list[dict] = None,
+    *,
+    max_candidates: int | None = None,
+) -> list[dict]:
+    """
+    Build the live 15:00 candidate pool.
+
+    It starts with rising-theme constituents, then adds volume-surge,
+    high-liquidity, pullback, cooled-off strength, and leader-like market
+    candidates. Final recommendation quality is still decided by screener.py.
+    """
+    max_candidates = BROAD_SWING_MAX_CANDIDATES if max_candidates is None else int(max_candidates)
+    if themes is None:
+        themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
+    theme_candidates = get_top_theme_stocks(
+        top_themes=top_themes,
+        min_theme_diff=min_theme_diff,
+        stocks_per_theme=stocks_per_theme,
+        themes=themes,
+    ) if themes else []
+    volume_candidates = _volume_candidates()
+    market_candidates = _market_broad_candidates_today()
+    theme_quota = max(20, max_candidates // 2)
+    market_quota = max(20, max_candidates // 2)
+    volume_quota = max(10, max_candidates // 4)
+    combined = []
+    combined.extend(theme_candidates[:theme_quota])
+    combined.extend(market_candidates[:market_quota])
+    combined.extend(volume_candidates[:volume_quota])
+    combined.extend(theme_candidates[theme_quota:])
+    combined.extend(market_candidates[market_quota:])
+    combined.extend(volume_candidates[volume_quota:])
+    out = _dedupe_candidates(combined, limit=max_candidates)
+    source_counts: dict[str, int] = {}
+    for item in out:
+        for source in item.get("candidate_sources") or [item.get("candidate_source") or "unknown"]:
+            source_counts[str(source)] = source_counts.get(str(source), 0) + 1
+    logger.info(
+        "15:00 후보 확장 완료: theme=%d total=%d source=%s",
+        len(theme_candidates),
+        len(out),
+        source_counts,
+    )
+    return out

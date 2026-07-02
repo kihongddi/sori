@@ -9,6 +9,64 @@ from stock import backtest as bt
 from stock import walkforward_daily_swing as wf
 
 
+def _ohlcv_frame(as_of: date, closes: list[float], volumes: list[float] | None = None) -> pd.DataFrame:
+    volumes = volumes or [100_000_000.0] * len(closes)
+    idx = pd.date_range(end=pd.Timestamp(as_of), periods=len(closes), freq="B")
+    return pd.DataFrame(
+        {
+            "Open": [c * 0.99 for c in closes],
+            "High": [c * 1.02 for c in closes],
+            "Low": [c * 0.98 for c in closes],
+            "Close": closes,
+            "Volume": volumes,
+        },
+        index=idx,
+    )
+
+
+def test_broad_candidate_builder_includes_non_theme_sources(monkeypatch):
+    as_of = date(2026, 2, 2)
+    frames = {
+        "000001": _ohlcv_frame(
+            as_of,
+            [90, 91, 92, 93, 94, 95, 96, 98, 100, 101, 102, 103, 104, 110],
+            [100_000_000.0] * 13 + [700_000_000.0],
+        ),
+        "000002": _ohlcv_frame(
+            as_of,
+            [90, 92, 94, 96, 98, 100, 103, 106, 109, 112, 110, 108, 106, 105],
+            [300_000_000.0] * 14,
+        ),
+        "000003": _ohlcv_frame(
+            as_of,
+            [99, 100, 101, 100, 101, 100, 101, 100, 101, 100, 100.5, 101, 100.8, 101],
+            [2_000_000_000.0] * 14,
+        ),
+    }
+
+    def fake_as_of(code, d, lookback=80):
+        assert d == as_of
+        return frames.get(code, pd.DataFrame())
+
+    monkeypatch.setattr(wf, "get_ohlcv_as_of", fake_as_of)
+
+    candidates, diag = wf.build_momentum_candidates_for_date(
+        as_of,
+        ("000001", "000002", "000003"),
+        max_scan=3,
+        max_candidates=10,
+        diagnostics=True,
+    )
+
+    by_code = {row["stock_code"]: row for row in candidates}
+    assert "leader" in by_code["000001"]["candidate_sources"]
+    assert "pullback" in by_code["000002"]["candidate_sources"]
+    assert "large_value" in by_code["000003"]["candidate_sources"]
+    assert diag["source_counts"]["leader"] >= 1
+    assert diag["source_counts"]["pullback"] >= 1
+    assert diag["source_counts"]["large_value"] >= 1
+
+
 def test_eval_t1_prices_for_rec_ohlcv_as_of_finds_historical_bar(monkeypatch):
     """워크포워드: '오늘'이 아닌 과거 T+1 봉을 쓰려면 ohlcv_as_of로 일봉을 잘라야 한다."""
     eval_d = date(2026, 1, 5)

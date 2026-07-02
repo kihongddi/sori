@@ -988,13 +988,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         NEWS_STALE_ALERT_SEC = 30 * 60
 
         # 1. 테마 목록 + 구성 종목 수집
-        from stock.theme_mapper import get_top_theme_stocks, get_rising_themes
+        from stock.theme_mapper import get_broad_swing_candidates, get_rising_themes
         from news.digest import get_digest_metrics
         themes = await loop.run_in_executor(
             None, lambda: get_rising_themes(min_diff=3.0, limit=5)
         )
         candidates = await loop.run_in_executor(
-            None, lambda: get_top_theme_stocks(top_themes=5, min_theme_diff=3.0, themes=themes)
+            None, lambda: get_broad_swing_candidates(top_themes=5, min_theme_diff=3.0, themes=themes)
         )
 
         if not candidates:
