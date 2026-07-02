@@ -721,6 +721,72 @@ def _set_stop_before_sell_loss(out: dict, sell_seen: bool) -> None:
         out["stop_touch_vs_sell_note"] = f"-5% 터치 {low_hhmm or '시각 미상'} 전 실제 매도 기록 없음"
 
 
+def _execution_qty(execution: dict | None) -> int:
+    try:
+        return int((execution or {}).get("qty") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _execution_cost_piece(execution: dict | None, key: str, qty: int, matched_qty: int) -> float:
+    value = _optional_float((execution or {}).get(key)) or 0.0
+    if value <= 0 or qty <= 0 or matched_qty <= 0 or matched_qty >= qty:
+        return value
+    return value * (matched_qty / qty)
+
+
+def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dict | None) -> dict:
+    buy_price = _optional_float((buy_execution or {}).get("price")) or 0.0
+    sell_price = _optional_float((sell_execution or {}).get("price")) or 0.0
+    buy_qty = _execution_qty(buy_execution)
+    sell_qty = _execution_qty(sell_execution)
+    matched_qty = min(buy_qty, sell_qty) if buy_qty > 0 and sell_qty > 0 else 0
+
+    empty = {
+        "actual_matched_qty": matched_qty or None,
+        "actual_gross_return_pct": None,
+        "actual_net_return_pct": None,
+        "actual_net_profit_amount": None,
+        "actual_buy_gross_amount": None,
+        "actual_buy_fee": None,
+        "actual_buy_tax": None,
+        "actual_buy_cost_amount": None,
+        "actual_sell_gross_amount": None,
+        "actual_sell_fee": None,
+        "actual_sell_tax": None,
+        "actual_sell_proceeds_amount": None,
+    }
+    if buy_price <= 0 or sell_price <= 0 or matched_qty <= 0:
+        return empty
+
+    gross_return = round((sell_price - buy_price) / buy_price * 100, 2)
+    buy_gross = buy_price * matched_qty
+    sell_gross = sell_price * matched_qty
+    buy_fee = _execution_cost_piece(buy_execution, "fee", buy_qty, matched_qty)
+    buy_tax = _execution_cost_piece(buy_execution, "tax", buy_qty, matched_qty)
+    sell_fee = _execution_cost_piece(sell_execution, "fee", sell_qty, matched_qty)
+    sell_tax = _execution_cost_piece(sell_execution, "tax", sell_qty, matched_qty)
+    buy_cost = buy_gross + buy_fee + buy_tax
+    sell_proceeds = sell_gross - sell_fee - sell_tax
+    net_profit = sell_proceeds - buy_cost
+    net_return = round(net_profit / buy_cost * 100, 2) if buy_cost > 0 else None
+
+    return {
+        "actual_matched_qty": matched_qty,
+        "actual_gross_return_pct": gross_return,
+        "actual_net_return_pct": net_return,
+        "actual_net_profit_amount": round(net_profit, 2),
+        "actual_buy_gross_amount": round(buy_gross, 2),
+        "actual_buy_fee": round(buy_fee, 2),
+        "actual_buy_tax": round(buy_tax, 2),
+        "actual_buy_cost_amount": round(buy_cost, 2),
+        "actual_sell_gross_amount": round(sell_gross, 2),
+        "actual_sell_fee": round(sell_fee, 2),
+        "actual_sell_tax": round(sell_tax, 2),
+        "actual_sell_proceeds_amount": round(sell_proceeds, 2),
+    }
+
+
 def _attach_sell_execution_to_feedback(result: dict) -> dict:
     """공식/수동 매수·매도 체결을 피드백 결과에 붙인다."""
     out = dict(result)
@@ -741,6 +807,18 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_sell_qty"] = None
     out["actual_sell_at"] = ""
     out["actual_return_pct"] = None
+    out["actual_gross_return_pct"] = None
+    out["actual_net_return_pct"] = None
+    out["actual_net_profit_amount"] = None
+    out["actual_buy_gross_amount"] = None
+    out["actual_buy_fee"] = None
+    out["actual_buy_tax"] = None
+    out["actual_buy_cost_amount"] = None
+    out["actual_sell_gross_amount"] = None
+    out["actual_sell_fee"] = None
+    out["actual_sell_tax"] = None
+    out["actual_sell_proceeds_amount"] = None
+    out["actual_matched_qty"] = None
     out["high_miss_pct"] = None
     out["high_miss_amount"] = None
     out["stop_touched_before_sell"] = False
@@ -794,8 +872,8 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         return out
 
     sell_price = _optional_float(execution.get("price")) or 0.0
-    buy_price = _optional_float(out.get("actual_buy_price")) or 0.0
-    actual_return = round((sell_price - buy_price) / buy_price * 100, 2) if buy_price > 0 and sell_price > 0 else None
+    net_result = _actual_execution_net_result(buy_execution, execution)
+    actual_return = net_result.get("actual_net_return_pct")
     if mark_price and sell_price > 0:
         out["high_miss_pct"] = round((float(mark_price) - sell_price) / float(mark_price) * 100, 2)
         out["high_miss_amount"] = round(float(mark_price) - sell_price, 2)
@@ -807,6 +885,7 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
     out["actual_sell_price"] = sell_price
     out["actual_sell_qty"] = int(execution.get("qty") or 0)
     out["actual_sell_at"] = str(execution.get("executed_at") or "")
+    out.update(net_result)
     out["actual_return_pct"] = actual_return
     out["return_pct"] = actual_return
     stop_before_sell = _stop_touched_before_actual_sell(out, execution)
@@ -2024,6 +2103,13 @@ def _fmt_money(value) -> str:
     return f"{v:,.0f}원"
 
 
+def _fmt_signed_money(value) -> str:
+    v = _optional_float(value)
+    if v is None:
+        return "보류"
+    return f"{v:+,.0f}원"
+
+
 def _fmt_pct(value) -> str:
     v = _optional_float(value)
     if v is None:
@@ -2161,6 +2247,17 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             if r.get("stop_touched_before_sell")
             else ""
         )
+        total_trade_cost = sum(
+            _optional_float(r.get(key)) or 0.0
+            for key in ("actual_buy_fee", "actual_buy_tax", "actual_sell_fee", "actual_sell_tax")
+        )
+        net_profit_line = (
+            f"- 실제 손익(비용 반영): {_fmt_signed_money(r.get('actual_net_profit_amount'))} "
+            f"| 가격수익률 {_fmt_pct(r.get('actual_gross_return_pct'))} "
+            f"| 세금·수수료 {_fmt_money(total_trade_cost)}"
+            if r.get("actual_net_profit_amount") is not None
+            else ""
+        )
         lines = [
             f"{icon} <b>[{title} {idx}] {tag} {name} ({code})</b>",
             f"- 추천일: {_html(r.get('rec_date',''))} | 평가구간: {eval_window}",
@@ -2170,7 +2267,8 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             sell_line,
             trace_line,
             manual_hint,
-            f"- 실제 수익률: {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
+            f"- 실제 수익률(비용 반영): {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
+            net_profit_line,
             stop_order_line,
             diff_line,
             "",

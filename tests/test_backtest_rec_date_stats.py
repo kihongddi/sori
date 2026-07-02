@@ -871,6 +871,52 @@ def test_feedback_actual_return_uses_official_buy_price(monkeypatch):
     assert out["buy_vs_recommend_pct"] == 10.0
 
 
+def test_feedback_actual_return_uses_net_proceeds_after_fee_and_tax(monkeypatch):
+    from stock import trade_review
+
+    monkeypatch.setattr(
+        trade_review,
+        "get_buy_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 672,
+            "price": 50643,
+            "fee": 0,
+            "tax": 0,
+            "executed_at": "2026-07-02T09:06:00+09:00",
+        },
+    )
+    monkeypatch.setattr(
+        trade_review,
+        "get_sell_execution_for_recommendation",
+        lambda rec_date, code: {
+            "source": "toss_order_detail",
+            "qty": 672,
+            "price": 50703,
+            "fee": 0,
+            "tax": 51109,
+            "executed_at": "2026-07-02T09:07:00+09:00",
+        },
+    )
+
+    out = bt._attach_sell_execution_to_feedback(
+        {
+            "rec_date": "2026-07-01",
+            "code": "028050",
+            "entry": 51500,
+            "t1_marks": 51300,
+            "return_pct": -0.39,
+        }
+    )
+
+    assert out["actual_gross_return_pct"] == 0.12
+    assert out["actual_return_pct"] == -0.03
+    assert out["actual_net_return_pct"] == -0.03
+    assert out["actual_net_profit_amount"] == -10789.0
+    assert out["actual_sell_proceeds_amount"] == 34021307.0
+    assert out["outcome"] == "패"
+
+
 def test_feedback_marks_loss_when_stop_touched_before_actual_sell(monkeypatch):
     from stock import trade_review
 
