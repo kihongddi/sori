@@ -23,6 +23,14 @@ SAFE_CHUNK_LEN = 3200
 # 텔레그램 HTML 태그 중 chunk 경계에서 균형을 맞춰야 하는 태그
 _BALANCE_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "tg-spoiler", "code", "pre"}
 _TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)(?:\s[^>]*)?>")
+_MODEL_SPECIAL_TOKEN_RE = re.compile(
+    r"(?i)(?:"
+    r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
+    r"|&lt;\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*&gt;"
+    r"|\[(?:PAD|UNK|MASK|EOS|BOS|CLS|SEP)\]"
+    r"|<\|[^>|]{1,40}\|>"
+    r")"
+)
 
 
 def _plain_text_from_html(text: str) -> str:
@@ -198,6 +206,27 @@ def _looks_encoding_corrupted(text: str) -> bool:
     return run_chars >= 12 and question_count > hangul_count * 2
 
 
+def _looks_model_artifact_corrupted(text: str) -> bool:
+    """모델 특수토큰/디코딩 찌꺼기가 보이면 전송 전에 차단한다."""
+    body = str(text or "")
+    if not body:
+        return False
+    if _MODEL_SPECIAL_TOKEN_RE.search(body):
+        return True
+    lowered = f" {body.lower()} "
+    standalone_de = len(re.findall(r"(?<![a-z])de(?![a-z])", lowered))
+    hangul_count = len(re.findall(r"[가-힣]", body))
+    return hangul_count >= 8 and standalone_de >= 4
+
+
+def _message_block_reason(text: str) -> str:
+    if _looks_encoding_corrupted(text):
+        return "인코딩 깨짐 의심"
+    if _looks_model_artifact_corrupted(text):
+        return "모델 특수토큰/디코딩 찌꺼기 의심"
+    return ""
+
+
 def _tg_url():
     return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -208,8 +237,9 @@ def _post_send_message_chunks(
     """청크별 전송. 모든 청크가 성공하면 True (일부 실패 시 False)."""
     import time
 
-    if _looks_encoding_corrupted(text):
-        logger.error("메시지 전송 차단: 인코딩 깨짐 의심: %r", str(text or "")[:160])
+    block_reason = _message_block_reason(text)
+    if block_reason:
+        logger.error("메시지 전송 차단: %s: %r", block_reason, str(text or "")[:160])
         return False
 
     ok_all = True
@@ -330,7 +360,7 @@ def send_status_alert(context: str, text: str):
     send_message(text)
 
 
-def send_message(text: str):
+def send_message(text: str) -> bool:
     """
     텔레그램으로 메시지를 보내는 함수예요 (동기 버전).
     스케줄러, 브리핑 등 어디서든 이벤트 루프 없이 안전하게 사용 가능.
@@ -338,11 +368,15 @@ def send_message(text: str):
     사용법:
         send_message("공시 알림: 삼성전자 대규모 수주 발표")
     """
-    _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
+    return _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
 
 
 async def send_message_async(text: str):
     """channel_reader 전용 — aiohttp로 순수 async 전송"""
+    block_reason = _message_block_reason(text)
+    if block_reason:
+        logger.error("비동기 메시지 전송 차단: %s: %r", block_reason, str(text or "")[:160])
+        return
     for chunk in split_and_balance_html(text):
         await _tg_post("sendMessage", json={
             "chat_id": TELEGRAM_CHAT_ID,

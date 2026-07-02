@@ -4,6 +4,49 @@
 
 ## 2026-07-02
 
+### DM 전송 시스템 점검 및 AI 특수토큰 누출 차단
+
+**변경 파일**
+- `telegram_bot/sender.py` - 모든 동기/비동기 텔레그램 전송 직전에 모델 특수토큰(`<pad>`, `[PAD]`, `&lt;pad&gt;`)과 반복 디코딩 찌꺼기(`de de ...`)를 차단하는 중앙 가드 추가.
+- `telegram_bot/sender.py` - `send_message()`가 성공 여부를 반환하도록 변경해 직접 호출 경로도 상태 확인이 가능하게 보강.
+- `news/scheduler.py` - 15:00 추천 AI 요약 단계에서 모델 특수토큰이 섞인 AI 응답은 승인 추천으로 보내지 않고, 깨끗한 보류 안내로 처리.
+- `news/scheduler.py` - 15:00 추천 시작/헤더/섹션/후보 없음/완료 메시지를 `_send_with_plain_fallback()` 경로로 통일.
+- `tests/test_sender.py` - `<pad>`/반복 `de` 찌꺼기가 있으면 텔레그램 API 호출 자체가 발생하지 않는 회귀 테스트 추가.
+- `tests/test_swing_prompt_leak_filter.py` - 대한항공 DM처럼 AI 요약에 `<pad>`가 섞인 경우 compact 단계에서 오염 줄을 제거하는 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 15:00 대한항공 추천 DM에 `이동평균선<pad><pad> de ...` 형태의 모델 특수토큰과 디코딩 찌꺼기가 그대로 노출됐다.
+- 기존 sender 가드는 `????` 인코딩 깨짐만 막았고, HTML escape된 `&lt;pad&gt;`나 AI 특수토큰은 정상 문장처럼 전송했다.
+- 추천 DM은 사용자가 바로 매매 판단에 쓰는 메시지이므로, 오염된 AI 문장은 “일단 보내고 나중에 수정”이 아니라 전송 직전에 차단되어야 한다.
+
+**리스크/롤백 포인트**
+- AI 응답 일부에 특수토큰이 섞이면 해당 후보는 보류 처리되므로, 추천 개수가 줄어들 수 있다.
+- `de` 반복 차단은 한국어 문장 안에 독립 `de` 토큰이 4회 이상 반복될 때만 작동한다. 정상 외국어 뉴스 문장은 대부분 영향을 받지 않는다.
+- 롤백하려면 `telegram_bot/sender.py`의 `_message_block_reason()` 적용과 `news/scheduler.py`의 `_has_model_artifact_text()` 보류 처리를 제거하면 된다.
+- 기존 무관 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증**
+```powershell
+py -X utf8 -m py_compile telegram_bot\sender.py news\scheduler.py tests\test_sender.py tests\test_swing_prompt_leak_filter.py tests\test_scheduler_swing_verdict.py
+# 통과
+py -X utf8 -m pytest -q tests/test_sender.py tests/test_swing_prompt_leak_filter.py tests/test_scheduler_swing_verdict.py tests/test_20h_recommendation_detail.py
+# 34 passed
+py -X utf8 -m pytest -q
+# 187 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: DM 전송 경로를 점검했고, 15:00 추천 AI 오염 응답은 승인 추천으로 보내지 않도록 중앙 sender와 scheduler 양쪽에 방어막을 추가했다.
+- **Not done**: 이미 발송된 대한항공 DM 정정본 재전송은 아직 하지 않았다. 필요하면 저장된 추천 기준으로 재전송하거나 해당 종목만 재분석해야 한다.
+- **Next top 3**: 대한항공 추천 재전송 여부 결정 / 15:00 실운영 로그에서 차단 이벤트 확인 / AI 모델 fallback별 특수토큰 발생 빈도 기록.
+
+---
+
+## 2026-07-02
+
 ### 실제 매도 체결 평균 합성 오류 수정
 
 **변경 파일**

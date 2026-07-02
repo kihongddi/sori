@@ -577,6 +577,27 @@ _PROMPT_LEAK_PATTERNS = (
     "답변해",
 )
 
+_MODEL_SPECIAL_TOKEN_RE = re.compile(
+    r"(?i)(?:"
+    r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
+    r"|&lt;\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*&gt;"
+    r"|\[(?:PAD|UNK|MASK|EOS|BOS|CLS|SEP)\]"
+    r"|<\|[^>|]{1,40}\|>"
+    r")"
+)
+
+
+def _has_model_artifact_text(text: str) -> bool:
+    body = str(text or "")
+    if not body:
+        return False
+    if _MODEL_SPECIAL_TOKEN_RE.search(body):
+        return True
+    lowered = f" {body.lower()} "
+    standalone_de = len(re.findall(r"(?<![a-z])de(?![a-z])", lowered))
+    hangul_count = len(re.findall(r"[가-힣]", body))
+    return hangul_count >= 8 and standalone_de >= 4
+
 
 def _strip_prompt_leak_lines(text: str) -> str:
     """AI가 내부 작성 규칙을 본문에 섞어 보내는 경우 전송 전에 제거한다."""
@@ -584,6 +605,8 @@ def _strip_prompt_leak_lines(text: str) -> str:
     for raw in str(text or "").splitlines():
         line = raw.strip()
         if not line:
+            continue
+        if _has_model_artifact_text(line):
             continue
         lower = line.lower()
         if any(token in lower for token in _PROMPT_LEAK_PATTERNS):
@@ -648,6 +671,8 @@ def _compact_point_from_line(line: str, *, max_chars: int = 160) -> str:
     raw = str(line or "").strip()
     if not raw or re.match(r"^(?:#{1,6}\s*|---+|\d+\s*[.)])", raw):
         return ""
+    if _has_model_artifact_text(raw):
+        return ""
 
     clean = raw.lstrip("-• ").strip()
     clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean)
@@ -666,6 +691,7 @@ def _compact_point_from_line(line: str, *, max_chars: int = 160) -> str:
 
 def _compact_swing_report(raw_report: str) -> str:
     """15시 추천 DM용 AI 리포트 압축. 내부 지시문 누출 줄은 제거한다."""
+    had_artifact = _has_model_artifact_text(raw_report)
     text = _strip_prompt_leak_lines(raw_report)
     if not text:
         return ""
@@ -684,15 +710,21 @@ def _compact_swing_report(raw_report: str) -> str:
         if len(points) >= 3:
             break
 
-    body = "\n".join(f"• {p}" for p in points) if points else "• 핵심 근거 요약 생성 실패"
+    if points:
+        body = "\n".join(f"• {p}" for p in points)
+    elif had_artifact:
+        body = "• AI 근거 문장 오염 감지로 상세 근거는 전송하지 않았습니다."
+    else:
+        body = "• 핵심 근거 요약 생성 실패"
     return f"{verdict}\n{body}"
 
 
 def _compact_swing_reject_reason(raw_reason: str) -> str:
     """15시 AI 보류 사유 압축. 내부 지시문 누출 줄은 제거한다."""
+    had_artifact = _has_model_artifact_text(raw_reason)
     text = _strip_prompt_leak_lines(raw_reason)
     if not text:
-        return "AI 보류 사유 요약 생성 실패"
+        return "AI 보류 사유 오염 감지: 상세 원문은 전송하지 않았습니다." if had_artifact else "AI 보류 사유 요약 생성 실패"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return text[:500]
@@ -705,7 +737,12 @@ def _compact_swing_reject_reason(raw_reason: str) -> str:
         points.append(clean)
         if len(points) >= 3:
             break
-    body = "\n".join(f"• {p}" for p in points) if points else "• 상세 사유 없음"
+    if points:
+        body = "\n".join(f"• {p}" for p in points)
+    elif had_artifact:
+        body = "• AI 보류 사유 오염 감지: 상세 원문은 전송하지 않았습니다."
+    else:
+        body = "• 상세 사유 없음"
     return f"{head}\n{body}"
 
 
@@ -979,7 +1016,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     loop = asyncio.get_event_loop()
     recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
 
-    await _run_sync(send_message, "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...")
+    await _send_with_plain_fallback(
+        "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...",
+        label="15:00 swing start",
+    )
 
     try:
         # 초기 운영에서 과민 경고를 줄이기 위해 임계치를 완화.
@@ -1013,7 +1053,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     f"· 테마 {len(themes)}개: {names or '(이름 없음)'}\n"
                     "· 키움 ka90002(테마 구성종목) 또는 네이버 폴백 실패 — sori.log 확인"
                 )
-            await _run_sync(send_message, _alert)
+            await _send_with_plain_fallback(_alert, label="15:00 no theme alert")
             return
 
         # 2. 오늘 상승 테마 뉴스를 먼저 수집하고 digest를 재생성해야
@@ -1131,10 +1171,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 filter_summary = "\n\n<b>필터링 사유:</b>\n" + "\n".join(
                     f"  ✗ {f['name']}: {f['reason']}" for f in filtered_out[:10]
                 )
-            await _run_sync(send_message,
+            await _send_with_plain_fallback(
                 f"⚠️ 오늘은 추천 후보가 없어요.\n"
                 f"(2-way 최적화 기준으로 메인/위험 후보를 찾지 못했습니다)"
-                f"{filter_summary}"
+                f"{filter_summary}",
+                label="15:00 no screened candidates",
             )
             db_date_count = 0
             try:
@@ -1213,7 +1254,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"📌 메인 {len(main_stocks)}종목"
             + (f" + ⚠️ 위험 {len(risk_stocks)}종목" if risk_stocks else "")
         )
-        await _run_sync(send_message, header)
+        if not await _send_with_plain_fallback(header, label="15:00 swing header"):
+            logger.error("15:00 추천 헤더 전송 실패")
 
         # 5. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
         from stock.analyzer import analyze_swing
@@ -1304,6 +1346,28 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 # AI 판정 결과는 첫 줄의 "오버나이트 진입 판단" 결론만 신뢰한다.
                 # 본문 리스크 설명의 "위험" 단어만으로 매수 적합 종목을 탈락시키지 않는다.
                 report_for_ai = _swing_ai_body_for_verdict(report)
+                if _has_model_artifact_text(report_for_ai or report):
+                    compact_reason = "AI 응답 오염 감지: 모델 특수토큰이 섞여 추천 판정을 보류했습니다."
+                    locked_price = int(stock.get("current_price") or 0)
+                    if locked_price > 0:
+                        stock["entry_price_locked"] = locked_price
+                        stock["current_price"] = locked_price
+                    held_ok = await _run_sync(record_held_candidate, stock, compact_reason)
+                    if not held_ok:
+                        logger.warning("AI 응답 오염 후보 DB 기록 실패: %s", tagged_stock_name)
+                    held_reports.append(
+                        {
+                            "name": tagged_stock_name,
+                            "code": _display_stock_code(stock.get("stock_code", "")),
+                            "bucket": "위험" if is_risk else "메인",
+                            "reason": compact_reason,
+                        }
+                    )
+                    await dispatch(
+                        f"⚠️ <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — AI 응답 오염으로 보류\n\n"
+                        f"{html.escape(compact_reason, quote=False)}"
+                    )
+                    return False
                 is_rejected = _is_swing_ai_rejected(report_for_ai or report)
 
                 if is_rejected:
@@ -1387,10 +1451,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # ── 메인 추천 (15:00 일괄) ──
         approved_main = 0
         if main_stocks:
-            await _run_sync(send_message,
+            await _send_with_plain_fallback(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📈 <b>메인 추천 — 오늘 중심 후보</b>\n"
-                f"(완전 안전이 아니라 오늘 추천 후보 중 우선 확인할 종목)"
+                f"(완전 안전이 아니라 오늘 추천 후보 중 우선 확인할 종목)",
+                label="15:00 main section header",
             )
             for i, stock in enumerate(main_stocks, 1):
                 ok = await _analyze_and_dispatch(stock, f"[메인 {i}/{len(main_stocks)}]")
@@ -1401,11 +1466,12 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # ── 위험 종목 (15:00 일괄) ──
         approved_risk = 0
         if risk_stocks:
-            await _run_sync(send_message,
+            await _send_with_plain_fallback(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ <b>위험 — 조건부 접근</b>\n"
                 f"(과열/유동성/수급/기술 조건 중 하나 이상 주의)\n"
-                f"<b>소액만 접근, 수익 구간은 짧게 정리 권장</b>"
+                f"<b>소액만 접근, 수익 구간은 짧게 정리 권장</b>",
+                label="15:00 risk section header",
             )
             for i, stock in enumerate(risk_stocks, 1):
                 ok = await _analyze_and_dispatch(
@@ -1451,7 +1517,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         f"  ✗ {f['name']}: {f['reason'][:80]}" for f in top_reasons
                     )
                 no_main_msg += "\n오늘은 쉬어가는 날!"
-                await _run_sync(send_message, no_main_msg)
+                await _send_with_plain_fallback(no_main_msg, label="15:00 no candidate message")
             else:
                 brief_lines: list[str] = []
                 for i, h in enumerate(held_reports[:4], 1):
@@ -1484,10 +1550,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     + ("\n".join(brief_lines) if brief_lines else "1) 보류 상세 사유 수집 실패")
                     + "\n\n※ 공통적으로 리스크/변동성/오버나이트 적합성 기준 미충족으로 판단되었습니다."
                 )
-                await _run_sync(send_message,
+                await _send_with_plain_fallback(
                     "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
                     "오늘은 쉬어가는 날!"
-                    + hold_report
+                    + hold_report,
+                    label="15:00 all held message",
                 )
         else:
             theme_div_block = ""
@@ -1514,7 +1581,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         f"/ 매도 난이도 {profile['grade']}({profile['label']})"
                     )
             seed_block = "\n".join(seed_lines)
-            await _run_sync(send_message,
+            await _send_with_plain_fallback(
                 f"✅ <b>추천 완료 (메인 {approved_main} + 위험 {approved_risk})</b>"
                 f"{theme_div_block}{seed_block}\n\n"
                 "📌 <b>매매 원칙 리마인드</b>\n"
@@ -1522,7 +1589,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 "2. 2종목 이상 추천일은 한 종목 쏠림을 피하고 <b>시드 배분표</b>를 우선 적용\n"
                 "3. 매도는 <b>최대 보유수량 20% 단위</b> 분할매도\n"
                 "4. 위험/저유동성 종목은 비중보다 <b>체결 가능성</b>을 먼저 보고 수익 구간 짧게 정리\n"
-                "5. 같은 테마에 몰리면 <b>테마당 1~2종목</b>만 실매수 권장"
+                "5. 같은 테마에 몰리면 <b>테마당 1~2종목</b>만 실매수 권장",
+                label="15:00 completion message",
             )
             logger.info(
                 "15:00 추천 완료: 승인=%d, 전체 소요 %.2f초",

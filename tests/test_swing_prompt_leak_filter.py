@@ -1,4 +1,4 @@
-from news.scheduler import _compact_swing_reject_reason, _compact_swing_report
+from news.scheduler import _compact_swing_reject_reason, _compact_swing_report, _has_model_artifact_text
 
 
 def test_compact_swing_report_removes_prompt_rule_leaks():
@@ -84,3 +84,25 @@ system instruction: answer in Korean only.
 
     assert "system instruction" not in compact
     assert "거래대금 부족" in compact
+
+
+def test_compact_swing_report_drops_model_special_token_artifacts():
+    text = """
+오버나이트 진입 판단: 매수 적합
+• 1. 오버나이트 진입 판단
+• 이동평균선<pad><pad><pad><pad><pad> de 정배열 상태에서<pad><pad> de MACD 골든크<pad> de <pad> de
+- 목표가는 29,650원이며 손절은 27,360원입니다.
+"""
+
+    compact = _compact_swing_report(text)
+
+    assert "<pad>" not in compact
+    assert " de " not in f" {compact} "
+    assert "이동평균선" not in compact
+    assert "목표가는 29,650원" in compact
+
+
+def test_model_artifact_detector_catches_escaped_pad_tokens():
+    text = "이동평균선&lt;pad&gt;&lt;pad&gt; de 정배열 상태에서 de MACD de 골든크 de"
+
+    assert _has_model_artifact_text(text) is True

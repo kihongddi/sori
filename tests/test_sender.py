@@ -91,3 +91,36 @@ def test_send_message_allows_normal_questions(monkeypatch):
 
     assert ok is True
     assert len(calls) == 1
+
+
+def test_send_message_blocks_model_special_tokens(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, json, timeout):
+        calls.append(json)
+        return _Resp(200, '{"ok":true}')
+
+    monkeypatch.setattr(sender.requests, "post", fake_post)
+
+    ok = sender.send_message_ok(
+        "오버나이트 진입 판단: 매수 적합\n"
+        "• 이동평균선&lt;pad&gt;&lt;pad&gt; de 정배열 상태에서 MACD 골든크 de"
+    )
+
+    assert ok is False
+    assert calls == []
+
+
+def test_send_message_blocks_repeated_decoder_artifacts(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, json, timeout):
+        calls.append(json)
+        return _Resp(200, '{"ok":true}')
+
+    monkeypatch.setattr(sender.requests, "post", fake_post)
+
+    ok = sender.send_message_ok("이동평균선 de 정배열 상태에서 de MACD de 골든크로스 de 조건입니다.")
+
+    assert ok is False
+    assert calls == []
