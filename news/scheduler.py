@@ -39,6 +39,16 @@ _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 _swing_reco_running: bool = False
 
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+_SWING_DM_SEND_GAP_SEC = _env_float("SORI_SWING_DM_SEND_GAP_SEC", 30.0)
+
 # Archived on 2026-06-09: keep job_morning_review available, but do not
 # schedule or catch it up until the user wants the morning news report back.
 ENABLE_MORNING_NEWS_REPORT = False
@@ -63,6 +73,28 @@ async def _send_with_plain_fallback(text: str, *, label: str = "telegram message
         return True
     logger.warning("%s HTML 전송 실패 — 일반 텍스트로 재전송", label)
     return bool(await _run_sync(send_message_ok, _plain_text_from_html(text)))
+
+
+async def _send_swing_dm_with_gap(
+    text: str,
+    *,
+    label: str = "15:00 swing message",
+    state: dict[str, float] | None = None,
+    gap_sec: float | None = None,
+) -> bool:
+    """15:00 오버나이트 추천 DM끼리만 최소 간격을 둔다."""
+    pacing = state if state is not None else {}
+    gap = _SWING_DM_SEND_GAP_SEC if gap_sec is None else float(gap_sec)
+    last_sent_at = float(pacing.get("last_sent_at") or 0.0)
+    if gap > 0 and last_sent_at > 0:
+        wait_sec = gap - (_time_module.monotonic() - last_sent_at)
+        if wait_sec > 0:
+            logger.info("15:00 DM 전송 간격 대기: %.1f초 (%s)", wait_sec, label)
+            await asyncio.sleep(wait_sec)
+
+    ok = await _send_with_plain_fallback(text, label=label)
+    pacing["last_sent_at"] = _time_module.monotonic()
+    return ok
 
 
 def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
@@ -385,6 +417,43 @@ def _compact_sell_tip(profile: dict) -> str:
     return "일반 분할매도 가능"
 
 
+def _saved_swing_recommendation_item_lines(
+    item: dict,
+    index: int,
+    allocation_map: dict[str, dict],
+) -> list[str]:
+    name = html.escape(str(item.get("name") or "?"), quote=False)
+    code = html.escape(_display_stock_code(item.get("stock_code")), quote=False)
+    bucket = "메인" if str(item.get("bucket") or "").lower() == "main" else "위험"
+    market_tag = html.escape(
+        _market_tag(str(item.get("name") or ""), str(item.get("stock_code") or ""), item),
+        quote=False,
+    )
+    theme = html.escape(str(item.get("theme") or ""), quote=False)
+    price = int(_to_float(item.get("current_price") or item.get("entry_price_locked")))
+    score = _to_float(item.get("screen_score"))
+    volume_ratio = _to_float(item.get("volume_ratio20"))
+    inv_foreign = int(_to_float(item.get("inv_foreign")))
+    inv_inst = int(_to_float(item.get("inv_inst")))
+    inv_indiv = int(_to_float(item.get("inv_indiv")))
+    warnings = item.get("risk_warnings") or []
+    warnings_text = " / ".join(html.escape(str(x), quote=False) for x in warnings[:2]) if warnings else "특이 없음"
+    map_key = _display_stock_code(item.get("stock_code"))
+    profile = (allocation_map.get(map_key) or {}).get("profile") or _exit_liquidity_profile(item)
+    tv = _fmt_money(profile.get("trading_value"), fallback="미확인")
+    row = allocation_map.get(map_key) or {}
+
+    return [
+        f"{index}. <b>[{bucket}] {market_tag} {name}({code})</b>" + (f" / {theme}" if theme else ""),
+        f"- 시드 {_fmt_seed_pct(row.get('pct'))} / 매도 {profile['grade']}({profile['label']})",
+        f"- 기준가 {price:,}원 / 점수 {score:.1f}",
+        f"- 유동성 {tv}, 거래량 {volume_ratio:.2f}배, 체결강도 {profile.get('execution_strength', 0):.1f}",
+        f"- 수급: 외국인 {inv_foreign:+,} / 기관 {inv_inst:+,} / 개인 {inv_indiv:+,}",
+        f"- 매도: {html.escape(_compact_sell_tip(profile), quote=False)}",
+        f"- 주의: {warnings_text}",
+    ]
+
+
 def _format_saved_swing_recommendations_summary(
     items: list[dict],
     *,
@@ -407,40 +476,28 @@ def _format_saved_swing_recommendations_summary(
     allocation_map = _seed_allocation_map(items)
 
     for i, item in enumerate(items, 1):
-        name = html.escape(str(item.get("name") or "?"), quote=False)
-        code = html.escape(_display_stock_code(item.get("stock_code")), quote=False)
-        bucket = "메인" if str(item.get("bucket") or "").lower() == "main" else "위험"
-        market_tag = html.escape(
-            _market_tag(str(item.get("name") or ""), str(item.get("stock_code") or ""), item),
-            quote=False,
-        )
-        theme = html.escape(str(item.get("theme") or ""), quote=False)
-        price = int(_to_float(item.get("current_price") or item.get("entry_price_locked")))
-        score = _to_float(item.get("screen_score"))
-        volume_ratio = _to_float(item.get("volume_ratio20"))
-        inv_foreign = int(_to_float(item.get("inv_foreign")))
-        inv_inst = int(_to_float(item.get("inv_inst")))
-        inv_indiv = int(_to_float(item.get("inv_indiv")))
-        warnings = item.get("risk_warnings") or []
-        warnings_text = " / ".join(html.escape(str(x), quote=False) for x in warnings[:2]) if warnings else "특이 없음"
-        profile = (allocation_map.get(_display_stock_code(item.get("stock_code"))) or {}).get("profile") or _exit_liquidity_profile(item)
-        tv = _fmt_money(profile.get("trading_value"), fallback="미확인")
-        row = allocation_map.get(_display_stock_code(item.get("stock_code"))) or {}
-
-        lines.extend(
-            [
-                f"{i}. <b>[{bucket}] {market_tag} {name}({code})</b>" + (f" / {theme}" if theme else ""),
-                f"- 시드 {_fmt_seed_pct(row.get('pct'))} / 매도 {profile['grade']}({profile['label']})",
-                f"- 기준가 {price:,}원 / 점수 {score:.1f}",
-                f"- 유동성 {tv}, 거래량 {volume_ratio:.2f}배, 체결강도 {profile.get('execution_strength', 0):.1f}",
-                f"- 수급: 외국인 {inv_foreign:+,} / 기관 {inv_inst:+,} / 개인 {inv_indiv:+,}",
-                f"- 매도: {html.escape(_compact_sell_tip(profile), quote=False)}",
-                f"- 주의: {warnings_text}",
-                "",
-            ]
-        )
+        lines.extend(_saved_swing_recommendation_item_lines(item, i, allocation_map))
+        lines.append("")
 
     lines.append("기준: 다음 거래일 장초반 짧게 정리.")
+    return "\n".join(lines)
+
+
+def _format_saved_swing_recommendation_item_message(
+    item: dict,
+    *,
+    index: int,
+    total: int,
+    rec_date_iso: str,
+    allocation_map: dict[str, dict],
+) -> str:
+    lines = [
+        f"📌 <b>[15:00 추천 재전송]</b> {html.escape(rec_date_iso, quote=False)} ({index}/{total})",
+        "",
+        *_saved_swing_recommendation_item_lines(item, index, allocation_map),
+        "",
+        "기준: 다음 거래일 장초반 짧게 정리.",
+    ]
     return "\n".join(lines)
 
 
@@ -453,11 +510,39 @@ async def resend_saved_swing_recommendations(rec_date_iso: str | None = None) ->
     rec_date_iso = rec_date_iso or datetime.now(tz=_KST).strftime("%Y-%m-%d")
     store = _load_daily_recommendations()
     items = (store.get(rec_date_iso) or {}).get("items") or []
-    text = _format_saved_swing_recommendations_summary(
-        items,
-        rec_date_iso=rec_date_iso,
+    if not items:
+        text = _format_saved_swing_recommendations_summary(
+            items,
+            rec_date_iso=rec_date_iso,
+        )
+        return await _send_with_plain_fallback(text, label="15:00 saved recommendation resend")
+
+    state: dict[str, float] = {}
+    gap = max(0.0, _SWING_DM_SEND_GAP_SEC)
+    header = (
+        f"📌 <b>[15:00 추천 재전송]</b> {html.escape(rec_date_iso, quote=False)}\n"
+        f"저장본 기준 {len(items)}종목을 {gap:.0f}초 간격으로 다시 보냅니다."
     )
-    return await _send_with_plain_fallback(text, label="15:00 saved recommendation resend")
+    ok_all = await _send_swing_dm_with_gap(
+        header,
+        label="15:00 saved recommendation resend header",
+        state=state,
+    )
+    allocation_map = _seed_allocation_map(items)
+    for i, item in enumerate(items, 1):
+        text = _format_saved_swing_recommendation_item_message(
+            item,
+            index=i,
+            total=len(items),
+            rec_date_iso=rec_date_iso,
+            allocation_map=allocation_map,
+        )
+        ok_all = bool(await _send_swing_dm_with_gap(
+            text,
+            label=f"15:00 saved recommendation resend {i}",
+            state=state,
+        )) and ok_all
+    return ok_all
 
 
 def _swing_ai_body_for_verdict(full_report: str) -> str:
@@ -566,6 +651,13 @@ _PROMPT_LEAK_PATTERNS = (
     "characters",
     "including spaces",
     "let's aim",
+    "let's draft",
+    "then sections",
+    "sections each",
+    "we must include",
+    "must include sections",
+    "including entry",
+    "targets",
     "incorporate data",
     "based on data",
     "current price",
@@ -1021,8 +1113,12 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     logger.info("[로컬] job_swing_recommendation 시작")
     loop = asyncio.get_event_loop()
     recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
+    swing_dm_state: dict[str, float] = {}
 
-    await _send_with_plain_fallback(
+    async def _send_15m_dm(text: str, *, label: str = "15:00 swing message") -> bool:
+        return await _send_swing_dm_with_gap(text, label=label, state=swing_dm_state)
+
+    await _send_15m_dm(
         "⏳ <b>[15:00 오버나이트 추천]</b> 오늘 테마 분석 중...",
         label="15:00 swing start",
     )
@@ -1059,7 +1155,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     f"· 테마 {len(themes)}개: {names or '(이름 없음)'}\n"
                     "· 키움 ka90002(테마 구성종목) 또는 네이버 폴백 실패 — sori.log 확인"
                 )
-            await _send_with_plain_fallback(_alert, label="15:00 no theme alert")
+            await _send_15m_dm(_alert, label="15:00 no theme alert")
             return
 
         # 2. 오늘 상승 테마 뉴스를 먼저 수집하고 digest를 재생성해야
@@ -1177,7 +1273,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 filter_summary = "\n\n<b>필터링 사유:</b>\n" + "\n".join(
                     f"  ✗ {f['name']}: {f['reason']}" for f in filtered_out[:10]
                 )
-            await _send_with_plain_fallback(
+            await _send_15m_dm(
                 f"⚠️ 오늘은 추천 후보가 없어요.\n"
                 f"(2-way 최적화 기준으로 메인/위험 후보를 찾지 못했습니다)"
                 f"{filter_summary}",
@@ -1203,7 +1299,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 db_date_count=db_date_count,
             )
             await _run_sync(_save_today_filter_audit, filter_audit, datetime.now(tz=_KST))
-            await _send_with_plain_fallback(
+            await _send_15m_dm(
                 format_filter_audit_message(filter_audit),
                 label="filter audit",
             )
@@ -1260,7 +1356,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             f"📌 메인 {len(main_stocks)}종목"
             + (f" + ⚠️ 위험 {len(risk_stocks)}종목" if risk_stocks else "")
         )
-        if not await _send_with_plain_fallback(header, label="15:00 swing header"):
+        if not await _send_15m_dm(header, label="15:00 swing header"):
             logger.error("15:00 추천 헤더 전송 실패")
 
         # 5. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
@@ -1283,7 +1379,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             tagged_stock_name = f"{_market_tag(stock_name, stock_code, stock)} {stock_name}"
 
             async def _default_dispatch(msg: str) -> bool:
-                return await _send_with_plain_fallback(
+                return await _send_15m_dm(
                     msg,
                     label="15:00 swing recommendation",
                 )
@@ -1457,7 +1553,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # ── 메인 추천 (15:00 일괄) ──
         approved_main = 0
         if main_stocks:
-            await _send_with_plain_fallback(
+            await _send_15m_dm(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📈 <b>메인 추천 — 오늘 중심 후보</b>\n"
                 f"(완전 안전이 아니라 오늘 추천 후보 중 우선 확인할 종목)",
@@ -1472,7 +1568,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         # ── 위험 종목 (15:00 일괄) ──
         approved_risk = 0
         if risk_stocks:
-            await _send_with_plain_fallback(
+            await _send_15m_dm(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"⚠️ <b>위험 — 조건부 접근</b>\n"
                 f"(과열/유동성/수급/기술 조건 중 하나 이상 주의)\n"
@@ -1523,7 +1619,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         f"  ✗ {f['name']}: {f['reason'][:80]}" for f in top_reasons
                     )
                 no_main_msg += "\n오늘은 쉬어가는 날!"
-                await _send_with_plain_fallback(no_main_msg, label="15:00 no candidate message")
+                await _send_15m_dm(no_main_msg, label="15:00 no candidate message")
             else:
                 brief_lines: list[str] = []
                 for i, h in enumerate(held_reports[:4], 1):
@@ -1561,7 +1657,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     + ("\n".join(brief_lines) if brief_lines else "1) 보류 상세 사유 수집 실패")
                     + "\n\n※ 공통적으로 리스크/변동성/오버나이트 적합성 기준 미충족으로 판단되었습니다."
                 )
-                await _send_with_plain_fallback(
+                await _send_15m_dm(
                     "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
                     "오늘은 쉬어가는 날!"
                     + hold_report,
@@ -1592,7 +1688,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         f"/ 매도 난이도 {profile['grade']}({profile['label']})"
                     )
             seed_block = "\n".join(seed_lines)
-            await _send_with_plain_fallback(
+            await _send_15m_dm(
                 f"✅ <b>추천 완료 (메인 {approved_main} + 위험 {approved_risk})</b>"
                 f"{theme_div_block}{seed_block}\n\n"
                 "📌 <b>매매 원칙 리마인드</b>\n"
@@ -1623,7 +1719,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 db_date_count=db_date_count,
             )
             await _run_sync(_save_today_filter_audit, filter_audit, datetime.now(tz=_KST))
-            await _send_with_plain_fallback(
+            await _send_15m_dm(
                 format_filter_audit_message(filter_audit),
                 label="filter audit",
             )

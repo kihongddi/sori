@@ -2,6 +2,50 @@
 
 ---
 
+## 2026-07-07
+
+### 15시 추천 DM 30초 간격 및 내부 작성 메모 차단
+
+**변경 파일 목록**
+- `news/scheduler.py` - 15:00 오버나이트 추천 전송 경로에 전용 DM 간격 제어를 추가. 기본값은 30초이며 `SORI_SWING_DM_SEND_GAP_SEC`로 조정 가능.
+- `news/scheduler.py` - 저장된 15시 추천 재전송을 헤더 1통 + 종목별 1통씩 보내도록 변경하고, 같은 간격 제어를 적용.
+- `news/scheduler.py` - `Then sections`, `Let's draft`, `We must include sections` 같은 AI 내부 작성 메모 문구를 15시 추천 요약에서 제거하도록 필터 보강.
+- `tests/test_scheduler_swing_verdict.py` - 15시 DM 간격 대기와 저장본 종목별 재전송 회귀 테스트 추가.
+- `tests/test_swing_prompt_leak_filter.py` - 사용자가 받은 영어 작성 메모 누수 형태를 재현하는 회귀 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 15:00 추천 DM이 헤더/섹션/종목 메시지를 거의 동시에 여러 통 보내면서 텔레그램 전송과 AI 응답 품질이 흔들릴 수 있었다.
+- 사용자가 받은 메시지에 `Then sections each 2-3 sentences`, `Let's draft`, `We must include sections` 같은 내부 작성 메모가 노출됐다.
+- 전송 속도는 종목 추천 작업에 한정해 늦추고, 문장 필터는 같은 형태의 AI 메모가 다시 보이지 않도록 막았다.
+
+**리스크/롤백 포인트**
+- 15시 추천이 여러 통으로 나가는 날은 전체 발송 시간이 종목 수만큼 길어진다. 기본 30초 간격이 너무 길면 `.env`에서 `SORI_SWING_DM_SEND_GAP_SEC`를 낮추면 된다.
+- 저장본 재전송은 이제 한 통 요약이 아니라 종목별 DM으로 나뉜다. 이전처럼 한 통만 보내고 싶으면 `resend_saved_swing_recommendations()`의 종목별 루프를 기존 요약 전송 방식으로 되돌리면 된다.
+- 영어 문구 필터가 보수적으로 동작하므로, 15시 추천 본문에 의도적으로 영어 매매 용어를 넣으면 제거될 수 있다. 현재 15시 DM은 한국어 본문만 허용하는 방향이라 의도한 제한이다.
+- 기존 미커밋 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m py_compile news\scheduler.py tests\test_scheduler_swing_verdict.py tests\test_swing_prompt_leak_filter.py
+# 통과
+py -X utf8 -m pytest -q tests/test_scheduler_swing_verdict.py tests/test_swing_prompt_leak_filter.py tests/test_sender.py
+# 30 passed
+py -X utf8 -m pytest -q
+# 193 passed
+py -X utf8 main.py --test
+# 테스트 완료
+py -X utf8 -c "import asyncio; from news.scheduler import resend_saved_swing_recommendations; print(asyncio.run(resend_saved_swing_recommendations('2026-07-07')))"
+# True, 2026-07-07 저장본 3종목 종목별 DM 재전송 성공
+```
+
+**Handoff**
+- **Done**: 15:00 오버나이트 추천 DM끼리 30초 간격을 두도록 적용했고, 오늘 저장본 3종목을 종목별 DM으로 재전송했다.
+- **Not done**: 운영 중인 장기 실행 봇 프로세스 재시작 여부는 확인하지 않았다. 다음 정규 15:00 스케줄에 반영하려면 실행 중 프로세스가 새 코드로 재시작되어야 한다.
+- **Next top 3**: 운영 봇 재시작 / 다음 15:00 DM 타임스탬프가 30초 간격인지 확인 / AI 내부 메모 문구가 추가로 보이면 `_PROMPT_LEAK_PATTERNS`에 회귀 테스트와 함께 추가.
+
+---
+
 ## 2026-07-02
 
 ### AI 응답 생성 단계 품질검사 및 문장 절단 방지

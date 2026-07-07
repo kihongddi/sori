@@ -39,6 +39,27 @@ We need to produce answer in Korean, following constraints: total length 700-900
     assert "종가 진입 점수 79점" in compact
 
 
+def test_compact_swing_report_removes_section_draft_leaks():
+    text = """
+Then sections each 2-3 sentences. Let's draft:
+오버나이트 진입 판단: 매수 적합
+• 오버나이트 진입 판단: 매수 적합 (종가 진입 점수 75/100, 상승 추세 유지).
+We must include sections: 1) 판단 + 근거, 2) 테마 모멘텀, 3) 단기 기술 분석, 4) 거래량/체결강도 해석, 5) 매매 전략 (including entry, targets, stop, sell timing), 6) 뉴스/이슈 연결, 7) 리스크 요인.
+• 테마 모멘텀: 라면 테마 상승세가 이어지고 있습니다.
+• 단기 기술 분석: RSI 47.1로 과열은 아닙니다.
+"""
+
+    compact = _compact_swing_report(text)
+
+    assert "Then sections" not in compact
+    assert "Let's draft" not in compact
+    assert "We must include" not in compact
+    assert "including entry" not in compact
+    assert "오버나이트 진입 판단: 매수 적합" in compact
+    assert "라면 테마 상승세" in compact
+    assert "RSI 47.1" in compact
+
+
 def test_compact_swing_report_keeps_complete_sentence_boundaries():
     text = """
 오버나이트 진입 판단: 매수 적합
