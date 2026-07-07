@@ -76,7 +76,7 @@ def test_swing_ai_verdict_rejects_hold_or_risk_first_line():
     assert _is_swing_ai_rejected(risk) is True
 
 
-def test_send_swing_dm_with_gap_waits_between_messages(monkeypatch):
+def test_send_swing_dm_with_gap_waits_before_next_build_start(monkeypatch):
     sent = []
     sleeps = []
     now = [100.0]
@@ -104,6 +104,32 @@ def test_send_swing_dm_with_gap_waits_between_messages(monkeypatch):
 
     assert sleeps == [25.0]
     assert sent == [("첫 DM", "first", 100.0), ("두번째 DM", "second", 130.0)]
+    assert state["last_build_started_at"] == 130.0
+
+
+def test_swing_dm_build_window_waits_remaining_time_before_send(monkeypatch):
+    sleeps = []
+    now = [200.0]
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(scheduler.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(scheduler._time_module, "monotonic", lambda: now[0])
+
+    started_at = now[0]
+    now[0] += 7
+    asyncio.run(
+        scheduler._wait_until_swing_dm_build_window_elapsed(
+            started_at,
+            label="stock build",
+            gap_sec=30,
+        )
+    )
+
+    assert sleeps == [23.0]
+    assert now[0] == 230.0
 
 
 def test_resend_saved_swing_recommendations_uses_item_messages_with_shared_gap(monkeypatch):
@@ -111,7 +137,7 @@ def test_resend_saved_swing_recommendations_uses_item_messages_with_shared_gap(m
 
     async def fake_send(text, *, label, state, **kwargs):
         calls.append((text, label, id(state)))
-        state["last_sent_at"] = float(len(calls))
+        state["last_build_started_at"] = float(len(calls))
         return True
 
     monkeypatch.setattr(

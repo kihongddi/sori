@@ -4,6 +4,47 @@
 
 ## 2026-07-07
 
+### 15시 추천 DM 대기를 발송 전이 아닌 생성 슬롯 기준으로 정정
+
+**변경 파일 목록**
+- `news/scheduler.py` - 15:00 오버나이트 추천의 30초 대기 기준을 `발송 시각`에서 `DM 생성 작업 시작 시각`으로 변경.
+- `news/scheduler.py` - 종목별 추천 DM은 `생성 시작 → 가격/뉴스/AI 분석/요약 생성 → 30초 생성 슬롯이 남으면 마저 대기 → 발송` 순서로 변경.
+- `news/scheduler.py` - 새 환경변수 `SORI_SWING_DM_BUILD_GAP_SEC`를 추가하고, 기존 `SORI_SWING_DM_SEND_GAP_SEC`는 하위 호환값으로만 사용.
+- `tests/test_scheduler_swing_verdict.py` - 생성 시작 간격 대기와 30초 생성 슬롯 마무리 대기를 검증하는 회귀 테스트 추가/수정.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 이전 수정은 사용자의 의도와 다르게 DM 본문을 만든 뒤 발송 간격만 늦추는 구조였다.
+- 실제 의도는 한꺼번에 분석/생성하지 말고, DM 하나마다 30초짜리 생성 시간을 확보한 뒤 보내는 것이었다.
+- 종목별 AI 분석 시작 자체를 30초 단위로 늦추고, 분석이 빨리 끝나도 남은 시간을 채운 뒤 보내도록 바꿨다.
+
+**리스크/롤백 포인트**
+- 추천 종목이 여러 개면 전체 15시 추천 발송 시간이 더 길어진다. 너무 길면 `.env`에서 `SORI_SWING_DM_BUILD_GAP_SEC`를 낮추면 된다.
+- 정적 메시지와 저장본 재전송은 생성 시작 간격 정책만 공유한다. 실제 AI 오류를 줄이는 핵심 변경은 종목별 `_analyze_and_dispatch()` 경로에 적용됐다.
+- 롤백하려면 `news/scheduler.py`의 `_wait_before_swing_dm_build()`, `_wait_until_swing_dm_build_window_elapsed()` 적용을 제거하고 기존 `_send_swing_dm_with_gap()` 발송 간격 방식으로 되돌리면 된다.
+- 기존 미커밋 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m py_compile news\scheduler.py tests\test_scheduler_swing_verdict.py
+# 통과
+py -X utf8 -m pytest -q tests/test_scheduler_swing_verdict.py tests/test_swing_prompt_leak_filter.py tests/test_sender.py
+# 31 passed
+py -X utf8 -m pytest -q
+# 194 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 15시 종목별 DM은 이제 생성 시작부터 최소 30초짜리 슬롯을 가진 뒤 전송된다.
+- **Not done**: 이미 저장된 2026-07-07 추천본을 다시 AI 재생성하지는 않았다. 저장본 재전송은 AI 생성이 아니라 저장 데이터 발송이므로 이번 의도 검증에는 맞지 않는다.
+- **Next top 3**: 운영 봇 재시작 / 다음 15:00 로그에서 `DM 생성 시작 간격 대기`, `DM 생성 슬롯 마무리 대기` 확인 / 실제 DM에 내부 작성 메모가 남는지 확인.
+
+---
+
+## 2026-07-07
+
 ### 15시 추천 DM 30초 간격 및 내부 작성 메모 차단
 
 **변경 파일 목록**

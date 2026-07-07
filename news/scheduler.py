@@ -47,7 +47,10 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-_SWING_DM_SEND_GAP_SEC = _env_float("SORI_SWING_DM_SEND_GAP_SEC", 30.0)
+_SWING_DM_BUILD_GAP_SEC = _env_float(
+    "SORI_SWING_DM_BUILD_GAP_SEC",
+    _env_float("SORI_SWING_DM_SEND_GAP_SEC", 30.0),
+)
 
 # Archived on 2026-06-09: keep job_morning_review available, but do not
 # schedule or catch it up until the user wants the morning news report back.
@@ -75,6 +78,41 @@ async def _send_with_plain_fallback(text: str, *, label: str = "telegram message
     return bool(await _run_sync(send_message_ok, _plain_text_from_html(text)))
 
 
+async def _wait_before_swing_dm_build(
+    *,
+    label: str = "15:00 swing message",
+    state: dict[str, float] | None = None,
+    gap_sec: float | None = None,
+) -> float:
+    """15:00 오버나이트 DM은 생성 작업 시작 자체를 일정 간격으로 늦춘다."""
+    pacing = state if state is not None else {}
+    gap = _SWING_DM_BUILD_GAP_SEC if gap_sec is None else float(gap_sec)
+    last_started_at = float(pacing.get("last_build_started_at") or 0.0)
+    if gap > 0 and last_started_at > 0:
+        wait_sec = gap - (_time_module.monotonic() - last_started_at)
+        if wait_sec > 0:
+            logger.info("15:00 DM 생성 시작 간격 대기: %.1f초 (%s)", wait_sec, label)
+            await asyncio.sleep(wait_sec)
+    pacing["last_build_started_at"] = _time_module.monotonic()
+    return float(pacing["last_build_started_at"])
+
+
+async def _wait_until_swing_dm_build_window_elapsed(
+    started_at: float,
+    *,
+    label: str = "15:00 swing message",
+    gap_sec: float | None = None,
+) -> None:
+    """종목별 15:00 DM은 최소 생성 시간을 채운 뒤 전송한다."""
+    gap = _SWING_DM_BUILD_GAP_SEC if gap_sec is None else float(gap_sec)
+    if gap <= 0:
+        return
+    wait_sec = gap - (_time_module.monotonic() - float(started_at or 0.0))
+    if wait_sec > 0:
+        logger.info("15:00 DM 생성 슬롯 마무리 대기: %.1f초 (%s)", wait_sec, label)
+        await asyncio.sleep(wait_sec)
+
+
 async def _send_swing_dm_with_gap(
     text: str,
     *,
@@ -82,19 +120,10 @@ async def _send_swing_dm_with_gap(
     state: dict[str, float] | None = None,
     gap_sec: float | None = None,
 ) -> bool:
-    """15:00 오버나이트 추천 DM끼리만 최소 간격을 둔다."""
+    """정적/저장본 DM도 같은 생성 시작 간격 정책을 거친 뒤 보낸다."""
     pacing = state if state is not None else {}
-    gap = _SWING_DM_SEND_GAP_SEC if gap_sec is None else float(gap_sec)
-    last_sent_at = float(pacing.get("last_sent_at") or 0.0)
-    if gap > 0 and last_sent_at > 0:
-        wait_sec = gap - (_time_module.monotonic() - last_sent_at)
-        if wait_sec > 0:
-            logger.info("15:00 DM 전송 간격 대기: %.1f초 (%s)", wait_sec, label)
-            await asyncio.sleep(wait_sec)
-
-    ok = await _send_with_plain_fallback(text, label=label)
-    pacing["last_sent_at"] = _time_module.monotonic()
-    return ok
+    await _wait_before_swing_dm_build(label=label, state=pacing, gap_sec=gap_sec)
+    return await _send_with_plain_fallback(text, label=label)
 
 
 def _dedupe_stocks_by_code(items: list[dict]) -> list[dict]:
@@ -518,7 +547,7 @@ async def resend_saved_swing_recommendations(rec_date_iso: str | None = None) ->
         return await _send_with_plain_fallback(text, label="15:00 saved recommendation resend")
 
     state: dict[str, float] = {}
-    gap = max(0.0, _SWING_DM_SEND_GAP_SEC)
+    gap = max(0.0, _SWING_DM_BUILD_GAP_SEC)
     header = (
         f"📌 <b>[15:00 추천 재전송]</b> {html.escape(rec_date_iso, quote=False)}\n"
         f"저장본 기준 {len(items)}종목을 {gap:.0f}초 간격으로 다시 보냅니다."
@@ -1115,6 +1144,18 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
     swing_dm_state: dict[str, float] = {}
 
+    async def _begin_15m_dm(label: str = "15:00 swing message") -> float:
+        return await _wait_before_swing_dm_build(label=label, state=swing_dm_state)
+
+    async def _send_15m_dm_after_build(
+        text: str,
+        *,
+        label: str = "15:00 swing message",
+        started_at: float,
+    ) -> bool:
+        await _wait_until_swing_dm_build_window_elapsed(started_at, label=label)
+        return await _send_with_plain_fallback(text, label=label)
+
     async def _send_15m_dm(text: str, *, label: str = "15:00 swing message") -> bool:
         return await _send_swing_dm_with_gap(text, label=label, state=swing_dm_state)
 
@@ -1377,11 +1418,15 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             stock_name = stock.get("name", "?")
             stock_code = stock.get("stock_code", "")
             tagged_stock_name = f"{_market_tag(stock_name, stock_code, stock)} {stock_name}"
+            build_started_at = await _begin_15m_dm(
+                f"15:00 swing recommendation build {label_prefix} {stock_name}"
+            )
 
             async def _default_dispatch(msg: str) -> bool:
-                return await _send_15m_dm(
+                return await _send_15m_dm_after_build(
                     msg,
                     label="15:00 swing recommendation",
+                    started_at=build_started_at,
                 )
 
             dispatch = dispatch or _default_dispatch
