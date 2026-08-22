@@ -668,11 +668,15 @@ def test_v3_shadow_mode_guarantees_one_pick_without_changing_default(monkeypatch
     assert buckets["filter_audit"]["mode"] == "v3_shadow"
     assert buckets["filter_audit"]["thresholds"]["status"] == "shadow_only"
     assert buckets["filter_audit"]["thresholds"]["minimum_daily_picks"] == 1
-    assert set(buckets["v3_shadow_variants"]) == {"score_only", "gain_2_6"}
+    assert set(buckets["v3_shadow_variants"]) == {
+        "score_only",
+        "gain_2_6",
+        "gain_2_6_t80",
+    }
 
 
-def test_mixed_v2_can_attach_two_unsent_v3_shadow_variants(monkeypatch):
-    """운영 V2 결과를 바꾸지 않고 같은 보강 후보로 V3 A/B를 함께 계산한다."""
+def test_mixed_v2_can_attach_three_unsent_v3_shadow_variants(monkeypatch):
+    """운영 V2를 바꾸지 않고 같은 후보로 V3 A/B/C를 함께 계산한다."""
 
     def fake_enrich(stock, investor_cache=None, as_of=None):
         return _attach_entry_guidance(dict(stock), None)
@@ -719,6 +723,8 @@ def test_mixed_v2_can_attach_two_unsent_v3_shadow_variants(monkeypatch):
     variants = buckets["v3_shadow_variants"]
     assert variants["score_only"]["selected"][0]["v3_tier"] == "regular"
     assert variants["gain_2_6"]["selected"][0]["v3_tier"] == "rescue"
+    assert variants["gain_2_6_t80"]["selected"][0]["v3_tier"] == "rescue"
+    assert variants["gain_2_6_t80"]["policy"]["regular_threshold"] == 80.0
 
 
 def test_v3_shadow_failure_never_breaks_operational_mixed_v2(monkeypatch):

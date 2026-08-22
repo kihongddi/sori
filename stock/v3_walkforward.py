@@ -262,9 +262,21 @@ def build_v3_candidate_rows(
     후보로 사용한다. 현재 종목 목록을 과거 전체에 적용하는 생존편향을
     피하기 위한 연구 경로이며, 전달하지 않으면 기존 동작을 유지한다.
     """
+    normalised_universe = None
+    allowed_dates_by_code: dict[str, set[str]] = defaultdict(set)
+    if universe_codes_by_date is not None:
+        normalised_universe = {
+            str(day): {str(code).zfill(6) for code in codes}
+            for day, codes in universe_codes_by_date.items()
+        }
+        for day, codes in normalised_universe.items():
+            for code in codes:
+                allowed_dates_by_code[code].add(day)
+
     rows_by_day: dict[str, list[dict]] = defaultdict(list)
     usable_codes = 0
     for code, raw_frame in histories.items():
+        code6 = str(code).zfill(6)
         frame = _normalise_history(raw_frame)
         if len(frame) < 23:
             continue
@@ -273,7 +285,10 @@ def build_v3_candidate_rows(
             row_date = pd.Timestamp(timestamp).date()
             if row_date < since or row_date > until:
                 continue
-            row = _feature_row(code, frame, position)
+            row_date_iso = row_date.isoformat()
+            if normalised_universe is not None and row_date_iso not in allowed_dates_by_code.get(code6, set()):
+                continue
+            row = _feature_row(code6, frame, position)
             if row is not None:
                 rows_by_day[row["rec_date"]].append(row)
 
@@ -281,11 +296,8 @@ def build_v3_candidate_rows(
     per_day: list[dict] = []
     for day in sorted(rows_by_day):
         raw_rows = rows_by_day[day]
-        if universe_codes_by_date is not None:
-            allowed = {
-                str(code).zfill(6)
-                for code in universe_codes_by_date.get(day, set())
-            }
+        if normalised_universe is not None:
+            allowed = normalised_universe.get(day, set())
             raw_rows = [row for row in raw_rows if row["stock_code"] in allowed]
             if not raw_rows:
                 continue

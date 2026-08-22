@@ -439,7 +439,8 @@ def build_v3_shadow_comparison(
     }
     approved_days = {day for day, _value in daily_by_group.get("v2_approved", [])}
     common_days: dict[str, int] = {}
-    for variant in ("v3_score_only", "v3_gain_2_6"):
+    variant_names = sorted(name for name in daily_by_group if name.startswith("v3_"))
+    for variant in variant_names:
         variant_days = {day for day, _value in daily_by_group.get(variant, [])}
         common_days[f"v2_approved_vs_{variant}"] = len(approved_days & variant_days)
     return {

@@ -52,6 +52,7 @@ from stock.v3_engine import (
     V3_MAX_REGULAR_PICKS,
     V3_MINIMUM_DAILY_PICKS,
     V3_REGULAR_THRESHOLD,
+    V3_STRICT_SHADOW_THRESHOLD,
     V3_WEIGHTS,
     select_live_v3_candidates,
 )
@@ -1400,6 +1401,11 @@ def screen_stocks(
                 "score_only": select_live_v3_candidates(all_enriched),
                 "gain_2_6": select_live_v3_candidates(
                     all_enriched,
+                    regular_gain_range=(V3_GAIN_BAND_MIN_PCT, V3_GAIN_BAND_MAX_PCT),
+                ),
+                "gain_2_6_t80": select_live_v3_candidates(
+                    all_enriched,
+                    regular_threshold=V3_STRICT_SHADOW_THRESHOLD,
                     regular_gain_range=(V3_GAIN_BAND_MIN_PCT, V3_GAIN_BAND_MAX_PCT),
                 ),
             }

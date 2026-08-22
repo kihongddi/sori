@@ -178,6 +178,7 @@ def test_comparison_requires_twenty_common_approved_days(tmp_path):
                     "v2_approved": group(0.1),
                     "v3_score_only": group(0.2),
                     "v3_gain_2_6": group(0.3),
+                    "v3_gain_2_6_t80": group(0.25),
                 }
             }
         }
@@ -190,4 +191,5 @@ def test_comparison_requires_twenty_common_approved_days(tmp_path):
 
     assert report["ready_for_decision"] is True
     assert report["common_days"]["v2_approved_vs_v3_score_only"] == 20
+    assert report["common_days"]["v2_approved_vs_v3_gain_2_6_t80"] == 20
     assert report["groups"]["v3_gain_2_6"]["avg_pct"] == 0.3
