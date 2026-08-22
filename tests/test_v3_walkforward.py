@@ -123,6 +123,20 @@ def test_selector_does_not_use_hard_block_when_safe_reserve_exists():
     assert selected[0]["v3_tier"] == "rescue"
 
 
+def test_selector_gain_band_is_only_for_regular_tier():
+    outside = _candidate("000001", gain=1.5)
+    selected = select_v3_for_day(
+        [outside],
+        weights={"trend": 0, "liquidity": 60, "entry": 40, "stability": 0, "source": 0},
+        regular_threshold=0.0,
+        regular_gain_min_pct=2.0,
+        regular_gain_max_pct=6.0,
+    )
+
+    assert len(selected) == 1
+    assert selected[0]["v3_tier"] == "rescue"
+
+
 def test_optimizer_keeps_test_period_out_of_policy_selection():
     rows = []
     days = pd.bdate_range("2026-01-01", periods=10)

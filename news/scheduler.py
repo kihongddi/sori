@@ -1007,6 +1007,23 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
 
         await _run_sync(mark_auto_trace_failures_for_rec_date, rec_date)
         results = await _run_sync(evaluate_pending_for_rec_date, rec_date)
+        try:
+            from stock.v3_shadow_tracker import (
+                build_v3_shadow_comparison,
+                evaluate_pending_v3_shadow_days,
+            )
+
+            shadow_updated = await _run_sync(evaluate_pending_v3_shadow_days)
+            shadow_compare = await _run_sync(build_v3_shadow_comparison)
+            logger.info(
+                "V3 shadow first-price evaluation: updated=%d recorded=%d ready=%s common=%s",
+                shadow_updated,
+                int(shadow_compare.get("recorded_days") or 0),
+                bool(shadow_compare.get("ready_for_decision")),
+                shadow_compare.get("common_days") or {},
+            )
+        except Exception as _shadow_e:
+            logger.warning("V3 shadow 정오 평가 실패 (기존 피드백 계속): %s", _shadow_e)
         if not results:
             results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date)
         if not results:
@@ -1148,6 +1165,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     logger.info("[로컬] job_swing_recommendation 시작")
     loop = asyncio.get_event_loop()
     recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
+    rec_date_iso = recommend_anchor_kst.date().isoformat()
     swing_dm_state: dict[str, float] = {}
 
     async def _begin_15m_dm(label: str = "15:00 swing message") -> float:
@@ -1187,6 +1205,18 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         )
 
         if not candidates:
+            try:
+                from stock.v3_shadow_tracker import record_v3_shadow_data_unavailable
+
+                await _run_sync(
+                    partial(
+                        record_v3_shadow_data_unavailable,
+                        rec_date_iso,
+                        reason="15:00 후보 수집 결과 0건",
+                    )
+                )
+            except Exception as _shadow_e:
+                logger.warning("V3 shadow 데이터 없음 기록 실패: %s", _shadow_e)
             if not themes:
                 _alert = (
                     "⚠️ <b>[15:00 오버나이트 추천]</b> 오늘 상승 테마를 찾지 못했어요.\n"
@@ -1259,7 +1289,12 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         from stock.screener import screen_stocks
         screen_started = _time_module.monotonic()
         buckets = await loop.run_in_executor(
-            None, lambda: screen_stocks(candidates, bucket_mode="mixed_v2")
+            None,
+            lambda: screen_stocks(
+                candidates,
+                bucket_mode="mixed_v2",
+                include_v3_shadow=True,
+            ),
         )
         logger.info("15:00 스크리닝 완료: %.2f초", _time_module.monotonic() - screen_started)
 
@@ -1267,6 +1302,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         risk_stocks    = buckets.get("risk", [])
         filtered_out   = buckets.get("filtered_out", [])
         filter_audit   = dict(buckets.get("filter_audit") or {})
+        v3_shadow_variants = dict(buckets.get("v3_shadow_variants") or {})
 
         # 버킷 내부 중복 종목 제거 (동일 코드 중복 분석 방지)
         main_stocks = _dedupe_stocks_by_code(main_stocks)
@@ -1276,6 +1312,25 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             "risk": len(risk_stocks),
             "total": len(main_stocks) + len(risk_stocks),
         }
+
+        try:
+            from stock.v3_shadow_tracker import record_v3_shadow_screen
+
+            await _run_sync(
+                partial(
+                    record_v3_shadow_screen,
+                    rec_date_iso,
+                    v2_screened=main_stocks + risk_stocks,
+                    v3_variants=v3_shadow_variants,
+                )
+            )
+            logger.info(
+                "V3 shadow 무발송 기록 완료: variants=%s v2=%d",
+                sorted(v3_shadow_variants),
+                len(main_stocks) + len(risk_stocks),
+            )
+        except Exception as _shadow_e:
+            logger.warning("V3 shadow 스크린 기록 실패 (V2 발송 계속): %s", _shadow_e)
 
         try:
             from stock.theme_diversify import concentration_stats
@@ -1649,6 +1704,19 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             except Exception as _json_e:
                 logger.warning("추천 JSON 저장 확인 실패: %s", _json_e)
                 json_saved_count = len(to_save_items)
+
+        try:
+            from stock.v3_shadow_tracker import record_v3_shadow_approved
+
+            await _run_sync(
+                partial(
+                    record_v3_shadow_approved,
+                    rec_date_iso,
+                    approved_items,
+                )
+            )
+        except Exception as _shadow_e:
+            logger.warning("V3 shadow V2 최종승인 기록 실패: %s", _shadow_e)
 
         total_approved = approved_main + approved_risk
         ai_candidate_count = len(main_stocks) + len(risk_stocks)

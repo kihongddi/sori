@@ -25,6 +25,8 @@ V3_WEIGHTS = {
 V3_REGULAR_THRESHOLD = 75.0
 V3_MAX_REGULAR_PICKS = 2
 V3_MINIMUM_DAILY_PICKS = 1
+V3_GAIN_BAND_MIN_PCT = 2.0
+V3_GAIN_BAND_MAX_PCT = 6.0
 
 
 def _number(value: Any, default: float = 0.0) -> float:
@@ -129,6 +131,7 @@ def select_live_v3_candidates(
     regular_threshold: float = V3_REGULAR_THRESHOLD,
     max_regular_picks: int = V3_MAX_REGULAR_PICKS,
     minimum_daily_picks: int = V3_MINIMUM_DAILY_PICKS,
+    regular_gain_range: tuple[float, float] | None = None,
 ) -> dict:
     """Score live candidates and return regular/rescue/emergency selections.
 
@@ -165,6 +168,8 @@ def select_live_v3_candidates(
         regular_threshold=regular_threshold,
         max_regular_picks=max_regular_picks,
         minimum_daily_picks=minimum_daily_picks,
+        regular_gain_min_pct=regular_gain_range[0] if regular_gain_range else None,
+        regular_gain_max_pct=regular_gain_range[1] if regular_gain_range else None,
     ) if rows else []
 
     for item in selected:
@@ -201,5 +206,6 @@ def select_live_v3_candidates(
             "regular_threshold": float(regular_threshold),
             "max_regular_picks": int(max_regular_picks),
             "minimum_daily_picks": int(minimum_daily_picks),
+            "regular_gain_range": list(regular_gain_range) if regular_gain_range else None,
         },
     }

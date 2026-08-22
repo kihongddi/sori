@@ -65,6 +65,18 @@ def test_live_selector_marks_safe_minimum_pick_as_rescue():
     assert any("최소 1종목 보충" in note for note in result["risk"][0]["risk_warnings"])
 
 
+def test_gain_band_keeps_outside_candidate_only_as_rescue():
+    result = select_live_v3_candidates(
+        [_live_candidate("000001", stock_diff=1.5)],
+        regular_threshold=0.0,
+        regular_gain_range=(2.0, 6.0),
+    )
+
+    assert result["main"] == []
+    assert result["risk"][0]["v3_tier"] == "rescue"
+    assert result["policy"]["regular_gain_range"] == [2.0, 6.0]
+
+
 def test_live_selector_uses_safe_reserve_before_legacy_hard_block():
     blocked = _live_candidate(
         "000001",

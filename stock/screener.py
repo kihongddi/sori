@@ -47,6 +47,8 @@ from stock.theme_diversify import select_with_theme_diversify
 from stock.filter_audit import build_filter_audit
 from stock.v3_engine import (
     V3_ENGINE_NAME,
+    V3_GAIN_BAND_MAX_PCT,
+    V3_GAIN_BAND_MIN_PCT,
     V3_MAX_REGULAR_PICKS,
     V3_MINIMUM_DAILY_PICKS,
     V3_REGULAR_THRESHOLD,
@@ -1154,6 +1156,7 @@ def screen_stocks(
     bucket_mode: str = "two_way",
     as_of: date | None = None,
     use_adaptive_weights: bool = True,
+    include_v3_shadow: bool = False,
 ) -> dict:
     """
     기본은 2-way 스크리닝이다.
@@ -1377,12 +1380,27 @@ def screen_stocks(
     high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
     ultra_high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
 
-    if str(bucket_mode or "two_way").lower() == V3_ENGINE_NAME:
+    selected_mode = str(bucket_mode or "two_way").lower()
+    v3_shadow_variants: dict[str, dict] = {}
+    if include_v3_shadow or selected_mode == V3_ENGINE_NAME:
+        try:
+            all_enriched = main_pool + high_risk_pool + ultra_high_risk_pool
+            v3_shadow_variants = {
+                "score_only": select_live_v3_candidates(all_enriched),
+                "gain_2_6": select_live_v3_candidates(
+                    all_enriched,
+                    regular_gain_range=(V3_GAIN_BAND_MIN_PCT, V3_GAIN_BAND_MAX_PCT),
+                ),
+            }
+        except Exception as exc:
+            if selected_mode == V3_ENGINE_NAME:
+                raise
+            logger.warning("V3 shadow 계산 실패 (V2 결과 유지): %s", exc)
+
+    if selected_mode == V3_ENGINE_NAME:
         # 연구 정책을 현재 후보 형식에 연결하는 명시적 그림자 모드다.
         # scheduler 기본값은 계속 mixed_v2이며, 사용자 확인 전 발송에는 쓰지 않는다.
-        shadow = select_live_v3_candidates(
-            main_pool + high_risk_pool + ultra_high_risk_pool,
-        )
+        shadow = v3_shadow_variants["score_only"]
         main_selected = shadow["main"]
         risk_selected = shadow["risk"]
         scored = shadow["scored_candidates"]
@@ -1429,9 +1447,10 @@ def screen_stocks(
             "ultra_high_risk": [],
             "filtered_out": [],
             "filter_audit": filter_audit,
+            "v3_shadow_variants": v3_shadow_variants,
         }
 
-    if str(bucket_mode or "two_way").lower() in ("mixed_v2", "hybrid_v2"):
+    if selected_mode in ("mixed_v2", "hybrid_v2"):
         # Mixed v2 is the operational engine picked from the broad 2025-01-01~2026-07-01
         # walk-forward: legacy score 35% + overnight-edge score 65%, then day-gain penalty.
         all_pool = main_pool + high_risk_pool
@@ -1582,7 +1601,7 @@ def screen_stocks(
                 "chase_max_when_no_safe": CHASE_MAX_WHEN_NO_SAFE,
             },
         )
-        return {
+        result = {
             "main": main_selected,
             "risk": risk_selected,
             "high_risk": risk_selected,
@@ -1590,8 +1609,11 @@ def screen_stocks(
             "filtered_out": [],
             "filter_audit": filter_audit,
         }
+        if v3_shadow_variants:
+            result["v3_shadow_variants"] = v3_shadow_variants
+        return result
 
-    if str(bucket_mode or "two_way").lower() == "two_way":
+    if selected_mode == "two_way":
         # Ultra-high-risk rows are hard blocks: thin liquidity, bad news,
         # broken trend, or other reasons that should never refill an empty slot.
         all_pool = main_pool + high_risk_pool

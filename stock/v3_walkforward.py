@@ -47,6 +47,8 @@ class V3WalkforwardConfig:
     validation_shortlist: int = 25
     train_ratio: float = 0.60
     validation_ratio: float = 0.20
+    regular_gain_min_pct: float | None = None
+    regular_gain_max_pct: float | None = None
 
 
 def _bounded(value: float, low: float = 0.0, high: float = 100.0) -> float:
@@ -455,6 +457,8 @@ def select_v3_for_day(
     regular_threshold: float,
     max_regular_picks: int = 3,
     minimum_daily_picks: int = 1,
+    regular_gain_min_pct: float | None = None,
+    regular_gain_max_pct: float | None = None,
 ) -> list[dict]:
     scored: list[dict] = []
     for row in rows:
@@ -470,6 +474,14 @@ def select_v3_for_day(
         item
         for item in scored
         if not item["v3_hard_block_reasons"] and item["v3_score"] >= regular_threshold
+        and (
+            regular_gain_min_pct is None
+            or _safe_float(item.get("stock_diff")) >= regular_gain_min_pct
+        )
+        and (
+            regular_gain_max_pct is None
+            or _safe_float(item.get("stock_diff")) < regular_gain_max_pct
+        )
     ]
     selected = regular[: max(1, max_regular_picks)]
     for item in selected:
@@ -547,6 +559,8 @@ def evaluate_v3_policy(
                 regular_threshold=regular_threshold,
                 max_regular_picks=config.max_regular_picks,
                 minimum_daily_picks=config.minimum_daily_picks,
+                regular_gain_min_pct=config.regular_gain_min_pct,
+                regular_gain_max_pct=config.regular_gain_max_pct,
             )
         )
 
