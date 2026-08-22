@@ -10,6 +10,7 @@ import hashlib
 import re
 from datetime import date
 from openai import OpenAI
+from utils.ai_output_guard import has_prompt_draft_artifacts
 from config import OPENROUTER_API_KEY, GROQ_API_KEY
 
 logger = logging.getLogger("sori.llm")
@@ -163,6 +164,8 @@ def _ai_output_quality_error(text: str) -> str:
         return "empty_output"
     if _contains_model_artifacts(body):
         return "model_artifact_output"
+    if has_prompt_draft_artifacts(body):
+        return "prompt_draft_output"
     return ""
 
 
@@ -306,7 +309,11 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
     cache_key = _cache_key(system, user, max_tokens)
     cached = _cache_get(cache_key)
     if cached:
-        return cached
+        quality_error = _ai_output_quality_error(cached)
+        if not quality_error:
+            return cached
+        _ai_cache.pop(cache_key, None)
+        logger.warning("AI 캐시 출력 품질 미달로 폐기: %s", quality_error)
 
     if _openrouter_client and _has_budget(max_tokens):
         models = _model_chain()

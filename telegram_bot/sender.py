@@ -12,6 +12,7 @@ import logging
 import re
 import requests
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+from utils.ai_output_guard import has_prompt_draft_artifacts
 
 logger = logging.getLogger("sori.sender")
 
@@ -224,6 +225,8 @@ def _message_block_reason(text: str) -> str:
         return "인코딩 깨짐 의심"
     if _looks_model_artifact_corrupted(text):
         return "모델 특수토큰/디코딩 찌꺼기 의심"
+    if has_prompt_draft_artifacts(text):
+        return "AI 내부 작성 메모 노출 의심"
     return ""
 
 

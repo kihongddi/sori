@@ -31,6 +31,7 @@ from news.scheduler_state import save_today_recommendations as _save_today_recom
 from news.summarizer import summarize_catchup
 from telegram_bot.sender import send_message, send_message_ok, send_status_alert
 from utils.market_calendar import is_market_day
+from utils.ai_output_guard import has_prompt_draft_artifacts
 import pytz
 
 logger = logging.getLogger("sori.scheduler")
@@ -599,27 +600,30 @@ def _parse_swing_entry_verdict(report: str) -> str:
     if not body:
         return "unknown"
 
+    verdict_re = re.compile(
+        r"^\s*(?:[-*•#]+\s*)?오버나이트\s+진입\s+판단\s*:\s*"
+        r"(매수\s*적합|보류|위험|매수\s*부적합|진입\s*부적합)"
+    )
     for raw_line in body.splitlines():
         line = re.sub(r"<[^>]*>", "", raw_line).strip()
         if not line:
             continue
-        if "오버나이트 진입 판단" not in line:
+        match = verdict_re.match(line)
+        if not match:
             continue
-        _, _, verdict_text = line.partition(":")
-        verdict_text = verdict_text.strip()
-        if verdict_text.startswith("매수 적합"):
+        verdict_text = re.sub(r"\s+", " ", match.group(1)).strip()
+        if verdict_text == "매수 적합":
             return "buy"
-        if verdict_text.startswith("보류") or "매수 부적합" in verdict_text or "진입 부적합" in verdict_text:
+        if verdict_text in {"보류", "매수 부적합", "진입 부적합"}:
             return "hold"
-        if verdict_text.startswith("위험"):
+        if verdict_text == "위험":
             return "risk"
-        return "unknown"
     return "unknown"
 
 
 def _is_swing_ai_rejected(report: str) -> bool:
-    """AI 첫 줄 결론이 보류/위험일 때만 최종 추천에서 제외한다."""
-    return _parse_swing_entry_verdict(report) in {"hold", "risk"}
+    """정확한 매수 적합 형식만 승인하고 보류/위험/형식오류는 제외한다."""
+    return _parse_swing_entry_verdict(report) != "buy"
 
 
 def _extract_reject_reason(report: str) -> str:
@@ -728,6 +732,8 @@ def _strip_prompt_leak_lines(text: str) -> str:
         if not line:
             continue
         if _has_model_artifact_text(line):
+            continue
+        if has_prompt_draft_artifacts(line):
             continue
         lower = line.lower()
         if any(token in lower for token in _PROMPT_LEAK_PATTERNS):
@@ -1493,8 +1499,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 # AI 판정 결과는 첫 줄의 "오버나이트 진입 판단" 결론만 신뢰한다.
                 # 본문 리스크 설명의 "위험" 단어만으로 매수 적합 종목을 탈락시키지 않는다.
                 report_for_ai = _swing_ai_body_for_verdict(report)
-                if _has_model_artifact_text(report_for_ai or report):
-                    compact_reason = "AI 응답 오염 감지: 모델 특수토큰이 섞여 추천 판정을 보류했습니다."
+                if (
+                    _has_model_artifact_text(report_for_ai or report)
+                    or has_prompt_draft_artifacts(report_for_ai or report)
+                ):
+                    compact_reason = "AI 응답 오염 감지: 내부 작성 메모나 모델 찌꺼기가 섞여 추천 판정을 보류했습니다."
                     locked_price = int(stock.get("current_price") or 0)
                     if locked_price > 0:
                         stock["entry_price_locked"] = locked_price

@@ -76,6 +76,16 @@ def test_swing_ai_verdict_rejects_hold_or_risk_first_line():
     assert _is_swing_ai_rejected(risk) is True
 
 
+def test_swing_ai_verdict_fails_closed_on_prompt_draft_line():
+    report = (
+        "Structure: We must start with 오버나이트 진입 판단: 매수 적합. "
+        "Let's outline the full report."
+    )
+
+    assert _parse_swing_entry_verdict(report) == "unknown"
+    assert _is_swing_ai_rejected(report) is True
+
+
 def test_send_swing_dm_with_gap_waits_before_next_build_start(monkeypatch):
     sent = []
     sleeps = []

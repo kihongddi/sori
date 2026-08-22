@@ -2,6 +2,51 @@
 
 ---
 
+## 2026-08-22
+
+### 실제 텔레그램 작성 메모 누출 재현 및 전 구간 차단
+
+**변경 파일 목록**
+- `utils/ai_output_guard.py` - 실제 DM에서 확인된 `Structure`, `We must`, `Let's outline`, `Thus start`, `First line` 등 AI 내부 작성 메모를 공통 감지하는 가드 추가.
+- `news/summarizer.py` - 내부 작성 메모가 섞인 AI 응답과 오염된 캐시를 성공으로 인정하지 않고 폐기한 뒤 다음 모델로 재시도하도록 변경.
+- `news/scheduler.py` - 정확히 `오버나이트 진입 판단: 매수 적합`으로 시작하는 판정만 승인하고, 형식 오류·내부 메모·모델 찌꺼기는 보류하도록 fail-closed 적용.
+- `telegram_bot/sender.py` - 모든 동기/비동기 텔레그램 발송 직전에 내부 작성 메모 노출을 마지막으로 차단.
+- `tests/test_summarizer_quality.py` - 작성 메모 응답의 다음 모델 재시도와 오염 캐시 폐기 회귀 테스트 추가.
+- `tests/test_sender.py` - 실제 Telegram에서 확인한 여러 작성 메모 표현의 중앙 발송 차단 테스트 추가.
+- `tests/test_swing_prompt_leak_filter.py` - 실제 유출 문장과 같은 줄 단위 작성 메모 제거 테스트 추가.
+- `tests/test_scheduler_swing_verdict.py` - 작성 메모 속 가짜 `매수 적합` 문구를 승인하지 않는 테스트 추가.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 최근 소리 봇 DM 500개를 읽어 보니 2026-08-05~2026-08-20 추천 메시지에 영어 작성 계획이 반복 노출됐고, 2026-08-20에도 기존 여섯 차례 수정 후 재발했다.
+- 기존 방식은 알려진 금칙어가 있는 줄만 제거해 새로운 표현이 한글 분석과 같은 줄에 섞이면 통과했다.
+- 판정 파서는 작성 메모 안에 인용된 `오버나이트 진입 판단`도 읽을 수 있었고, 형식이 불명확한 `unknown` 결과를 승인하는 fail-open 구조였다.
+- 생성 단계, 캐시, 판정 단계, 최종 발송 단계에 독립 안전망을 두어 한 곳을 빠져나와도 사용자 DM으로 도착하지 않게 했다.
+
+**리스크/롤백 포인트**
+- 작성 메모로 의심되는 AI 응답은 다음 모델을 더 호출하므로 해당 시간대 AI 호출 횟수와 응답 시간이 늘 수 있다.
+- 모든 모델이 같은 문제를 내면 규칙 기반 한국어 리포트가 사용되거나 해당 후보가 보류되어 추천 수가 줄 수 있다. 잘못된 승인보다 보수적인 방향을 선택했다.
+- 의도적으로 `Structure:` 같은 영어 작성 용어를 사용자 DM에 넣으면 중앙 발송 가드가 차단한다. 현재 자동 DM은 한국어 투자 요약만 보내는 정책이라 허용한 제한이다.
+- 롤백하려면 `utils/ai_output_guard.py` 사용부와 scheduler의 strict verdict 정규식을 이전 방식으로 되돌리면 된다.
+- 기존 사용자 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -m pytest tests/test_summarizer_quality.py tests/test_sender.py tests/test_swing_prompt_leak_filter.py tests/test_scheduler_swing_verdict.py -q
+# 41 passed
+py -m pytest -q
+# 200 passed
+py main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: 실제 Telegram 최근 500개에서 영어 작성 메모 누출을 재현했고, AI 생성·캐시·추천 판정·최종 발송 네 단계에 재발 방지를 적용했다.
+- **Not done**: 불필요하거나 긴 DM의 ON/OFF와 새 축약 문구는 사용자와 항목별로 확정해야 하므로 아직 변경하지 않았다. V3 지표와 추천 엔진도 아직 구현하지 않았다.
+- **Next top 3**: 발송 ON DM 유지/삭제/축약표 확정 / 추천 전용 통계에서 V2의 상승테마·강제 1픽 편향을 정식 보고 / 실제 체결과 분리된 현실적 V3 평가 지표 확정.
+
+---
+
 ## 2026-07-07
 
 ### 15시 추천 DM 대기를 발송 전이 아닌 생성 슬롯 기준으로 정정

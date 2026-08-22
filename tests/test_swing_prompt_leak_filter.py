@@ -60,6 +60,22 @@ We must include sections: 1) 판단 + 근거, 2) 테마 모멘텀, 3) 단기 기
     assert "RSI 47.1" in compact
 
 
+def test_compact_swing_report_removes_live_structure_draft_leak():
+    text = """
+오버나이트 진입 판단: 매수 적합
+Structure: We must keep each section 2-3 sentences. Let's outline the full report.
+Then theme momentum: 반도체 테마가 이어질 가능성을 설명한다.
+- 거래량과 종가 위치가 양호합니다.
+"""
+
+    compact = _compact_swing_report(text)
+
+    assert "Structure:" not in compact
+    assert "We must" not in compact
+    assert "Then theme momentum" not in compact
+    assert "거래량과 종가 위치가 양호합니다." in compact
+
+
 def test_compact_swing_report_keeps_complete_sentence_boundaries():
     text = """
 오버나이트 진입 판단: 매수 적합

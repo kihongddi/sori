@@ -124,3 +124,37 @@ def test_send_message_blocks_repeated_decoder_artifacts(monkeypatch):
 
     assert ok is False
     assert calls == []
+
+
+def test_send_message_blocks_prompt_draft_leak(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, json, timeout):
+        calls.append(json)
+        return _Resp(200, '{"ok":true}')
+
+    monkeypatch.setattr(sender.requests, "post", fake_post)
+
+    ok = sender.send_message_ok(
+        "[위험 1/1] 현대건설\n"
+        "Structure: We must keep each section 2-3 sentences. Let's outline the full report."
+    )
+
+    assert ok is False
+    assert calls == []
+
+
+def test_send_message_blocks_additional_live_prompt_draft_phrases(monkeypatch):
+    monkeypatch.setattr(
+        sender.requests,
+        "post",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not send")),
+    )
+
+    samples = [
+        "Thus start: 오버나이트 진입 판단: 보류. 핵심 근거를 요약한다.",
+        'First line: "오버나이트 진입 판단: 매수 적합". Need justification: use technical data.',
+        "Then maybe a paragraph about theme momentum. We'll write the full report.",
+    ]
+
+    assert all(sender.send_message_ok(sample) is False for sample in samples)
