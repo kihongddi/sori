@@ -9,8 +9,10 @@
 import asyncio
 import html
 import logging
+import os
 import re
 import requests
+import time
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from utils.ai_output_guard import has_prompt_draft_artifacts
 
@@ -318,49 +320,124 @@ def deliver_shutdown_notice(text: str) -> bool:
     return _post_send_message_chunks(text, max_attempts=18, timeout_sec=15)
 
 
-_ERROR_COOLDOWN_SECONDS = 60
+_ERROR_REPEAT_WINDOW_SECONDS = 15 * 60
+_ERROR_COOLDOWN_SECONDS = 6 * 60 * 60
+_ERROR_REPEAT_THRESHOLD = 3
 _error_last_sent: dict[str, float] = {}
+_error_events: dict[str, list[float]] = {}
 
-_STATUS_COOLDOWN_SECONDS = 60
+_STATUS_COOLDOWN_SECONDS = 6 * 60 * 60
 _status_last_sent: dict[str, float] = {}
 
 
-def send_error_alert(context: str, error: Exception, tb_str: str = ""):
-    """
-    오류 발생 시 텔레그램으로 전송.
-    동일 context는 1분에 1번만 전송 (쿨다운)
-    """
-    import time
-    now = time.time()
-    last = _error_last_sent.get(context, 0)
-    if now - last < _ERROR_COOLDOWN_SECONDS:
-        logger.warning("오류 알림 쿨다운 (%s): %s", context, str(error)[:100])
-        return
-    _error_last_sent[context] = now
+def _error_alert_group(context: str) -> tuple[str, str, bool]:
+    """Return stable key, Korean user label, and whether the whole scheduled job failed."""
+    raw = str(context or "").strip()
+    lowered = raw.lower()
+    if "15:00" in raw and "추천" in raw:
+        return "job_swing", "15시 추천 생성", True
+    if "12:00" in raw and ("피드백" in raw or "복기" in raw):
+        return "job_noon", "정오 추천 복기", True
+    if "07:00" in raw or "아침 뉴스" in raw:
+        return "job_morning", "아침 뉴스 요약", True
+    if "20:00" in raw or "야간" in raw:
+        return "job_night", "야간 추천 점검", True
+    if "월말" in raw:
+        return "job_monthly", "월말 추천 보고", True
+    if any(word in lowered for word in ("openrouter", "groq", "summar", "analy")) or "AI" in raw:
+        return "ai_analysis", "AI 종목 분석", False
+    if any(word in lowered for word in ("channel_reader", "news_db", "theme_news", "news")) or "뉴스" in raw:
+        return "news_collection", "뉴스 수집", False
+    if any(word in lowered for word in ("screener", "kiwoom", "toss", "ohlcv", "investor", "data.")) or any(
+        word in raw for word in ("시세", "수급", "스크리너", "키움", "토스")
+    ):
+        return "market_data", "시세·종목 자료 조회", False
+    if any(word in lowered for word in ("save", "database", "sqlite", "db")) or "저장" in raw:
+        return "data_storage", "분석 자료 저장", False
+    return "general", "일부 보조 기능", False
 
-    detail = html.escape(str(error)[:300])
-    tb_part = f"\n<pre>{html.escape(tb_str[:400])}</pre>" if tb_str else ""
-    text = (
-        f"🚨 <b>[오류 알림]</b> {html.escape(context)}\n\n"
-        f"<code>{detail}</code>"
-        f"{tb_part}"
+
+def _diagnostic_status_dm_enabled() -> bool:
+    return str(os.getenv("SORI_TELEGRAM_DIAGNOSTIC_ALERTS", "0")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def send_error_alert(context: str, error: Exception, tb_str: str = "") -> bool:
+    """
+    Keep raw exceptions/tracebacks in sori.log only.
+
+    A whole scheduled-job failure is sent immediately as one short Korean DM.
+    Granular fallback errors are sent only after the same functional group fails
+    three times inside 15 minutes, then at most once per six hours.
+    """
+    logger.error(
+        "기능 오류 context=%s error=%r%s",
+        context,
+        error,
+        f"\n{tb_str}" if tb_str else "",
     )
-    send_message(text)
-
-
-def send_status_alert(context: str, text: str):
-    """
-    상태 알림 (오류 아님) — 상한 도달, 0건 결과 등.
-    동일 context는 1분에 1번만 전송 (쿨다운)
-    """
-    import time
+    group, label, critical = _error_alert_group(context)
     now = time.time()
-    last = _status_last_sent.get(context, 0)
-    if now - last < _STATUS_COOLDOWN_SECONDS:
+    recent = [
+        timestamp
+        for timestamp in _error_events.get(group, [])
+        if now - timestamp <= _ERROR_REPEAT_WINDOW_SECONDS
+    ]
+    recent.append(now)
+    _error_events[group] = recent
+    threshold = 1 if critical else _ERROR_REPEAT_THRESHOLD
+    if len(recent) < threshold:
+        logger.info(
+            "세부 오류 DM 생략 (%s %d/%d): %s",
+            group,
+            len(recent),
+            threshold,
+            context,
+        )
+        return False
+
+    last = _error_last_sent.get(group)
+    if last is not None and now - last < _ERROR_COOLDOWN_SECONDS:
+        logger.info("오류 DM 장시간 쿨다운 (%s): %s", group, context)
+        return False
+
+    text = (
+        f"⚠️ <b>[작업 실패]</b> {label} 작업을 완료하지 못했습니다. 다음 실행 전 확인이 필요합니다."
+        if critical
+        else f"⚠️ <b>[일부 기능 제한]</b> {label} 기능이 반복 실패해 오늘 자료가 일부 빠질 수 있습니다."
+    )
+    sent = bool(send_message(text))
+    if sent:
+        _error_last_sent[group] = now
+    return sent
+
+
+def send_status_alert(context: str, text: str) -> bool:
+    """
+    Developer diagnostics are log-only by default.
+
+    Set SORI_TELEGRAM_DIAGNOSTIC_ALERTS=1 only while actively debugging to
+    restore their Telegram delivery. Investment/market alerts do not use this
+    helper and are unaffected.
+    """
+    logger.warning("진단 상태 context=%s: %s", context, _plain_text_from_html(text))
+    if not _diagnostic_status_dm_enabled():
+        logger.info("진단 상태 DM 생략 (%s)", context)
+        return False
+
+    now = time.time()
+    last = _status_last_sent.get(context)
+    if last is not None and now - last < _STATUS_COOLDOWN_SECONDS:
         logger.info("상태 알림 쿨다운 (%s)", context)
-        return
-    _status_last_sent[context] = now
-    send_message(text)
+        return False
+    sent = bool(send_message(text))
+    if sent:
+        _status_last_sent[context] = now
+    return sent
 
 
 def send_message(text: str) -> bool:

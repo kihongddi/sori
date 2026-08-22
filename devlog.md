@@ -4,6 +4,51 @@
 
 ## 2026-08-22
 
+### 영문 개발 오류 DM 제거와 반복 장애 한국어 한 줄 정책
+
+**변경 파일 목록**
+- `telegram_bot/sender.py` - Python 예외명·HTTP 원문·traceback을 Telegram에서 제거하고 로그에만 보존. 전체 정기 작업 실패는 즉시 한국어 한 줄, 종목별 보강 오류는 같은 기능군이 15분 내 3회 실패할 때 한 줄만 보내고 6시간 중복 억제하도록 중앙화.
+- `telegram_bot/sender.py` - 채널 상한·뉴스 0건·다이제스트 품질 같은 개발 상태 알림은 기본 로그 전용으로 변경. 필요 시 `SORI_TELEGRAM_DIAGNOSTIC_ALERTS=1`로 임시 활성화 가능.
+- `news/summarizer.py` - OpenRouter 실패 후 Groq 전환 성공과 모든 AI 모델 실패에 보내던 provider 이름 포함 기술 DM 제거. 호출 작업의 기존 한국어 대체/실패 처리에 맡기고 상세는 로그에만 기록.
+- `tests/test_sender.py` - 세부 오류 3회 전 무발송, 기능군 합산, 한국어 한 줄, 영문 원문 미포함, 6시간 쿨다운, 개발 상태 기본 무발송·임시 활성화 테스트 추가.
+- `tests/test_summarizer_quality.py` - Groq 전환 성공과 전체 모델 실패가 기술 DM을 전송하지 않는 회귀 테스트 추가.
+- `docs/telegram_dm_inventory_2026-08-22.md` - AI 모델 상태·일반 오류 항목을 적용 완료로 표시하고 현재 중앙 정책 기록.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- `send_error_alert()`가 호출 문맥, `RuntimeError` 같은 영문 예외 원문, 최대 400자의 traceback을 그대로 DM으로 보내고 있어 AI 프롬프트 누출과 별개로 영문 개발 문장이 계속 도착할 수 있었다.
+- 종목별 시세·뉴스·수급 보강 실패는 네이버/키움 등 대체 경로로 정상 복구되는 경우가 많은데도 종목마다 다른 context를 써서 기존 1분 쿨다운을 우회하고 여러 통이 발송됐다.
+- OpenRouter→Groq 전환은 정상 복구인데도 `fallback` 영문과 오타가 포함된 DM을 별도로 보냈고, 뉴스 0건·채널 상한·다이제스트 내부 품질 수치도 사용자가 조치하기 어려운 개발 정보였다.
+- 사용자가 필요한 것은 매매 리포트와 실제 정기 작업 장애 여부이므로, 원인은 로그에 남기고 Telegram은 기능 단위의 짧은 한국어 결과만 보도록 역할을 분리했다.
+
+**리스크/롤백 포인트**
+- 단발성 종목 보강 오류는 Telegram에 오지 않는다. `sori.log`에는 context·예외·traceback이 그대로 남아 개발 점검에는 영향이 없다.
+- 같은 기능군 오류가 15분 안에 3회 누적돼야 일부 기능 제한 DM이 한 번 온다. 15시 추천·12시 복기·아침/야간/월말 작업 전체 실패는 첫 발생에 즉시 전송한다.
+- 개발 상태 DM이 꼭 필요한 점검 시간에는 `.env`의 `SORI_TELEGRAM_DIAGNOSTIC_ALERTS=1`로 되돌릴 수 있다. 기본값은 0이다.
+- 오류 문맥에 새 정기 작업 이름이 추가되면 `_error_alert_group()`의 한국어 분류도 함께 추가해야 전체 작업 즉시 알림으로 취급된다.
+- 실행 중 봇은 재시작 전까지 이전 발송 정책을 사용한다. 이번 작업에서는 운영 프로세스를 임의 종료·재시작하지 않았다.
+- 롤백하려면 `send_error_alert()`의 반복 집계와 `send_status_alert()`의 로그 전용 조건을 제거하고 `news/summarizer.py`의 provider 상태 전송 블록을 복원하면 된다.
+- 기존 사용자 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest tests/test_sender.py tests/test_summarizer_quality.py tests/test_swing_prompt_leak_filter.py tests/test_scheduler_swing_verdict.py -q
+# 48 passed
+py -X utf8 -m pytest -q
+# 236 passed
+py -X utf8 main.py --test
+# 테스트 완료
+```
+
+**Handoff**
+- **Done**: AI 작성 메모 차단에 더해 일반 오류 경로의 영문 예외·traceback과 AI provider·개발 품질 상태 DM도 제거했다. 반복되는 실제 기능 장애만 짧은 한국어로 제한했다.
+- **Not done**: 아침·정오·15시·20시·월말 투자 리포트 본문의 최종 유지/삭제/축약안은 사용자와 항목별 확정 전이라 변경하지 않았다. 실행 중 봇 재시작도 하지 않았다.
+- **Next top 3**: 사용자와 15시 한 통 문구 확정 / 나머지 정기 투자 DM을 시간대별로 하나씩 확정 / 운영 봇 재시작 후 실제 Telegram에서 영문 개발 DM 0건과 V3 그림자 기록 생성 확인.
+
+---
+
+## 2026-08-22
+
 ### V2·V3 A/B 무발송 그림자 비교와 첫 가격 자동 채점 연결
 
 **변경 파일 목록**

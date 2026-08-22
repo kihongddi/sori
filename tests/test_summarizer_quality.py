@@ -114,3 +114,41 @@ def test_model_chain_skips_openrouter_free_by_default(monkeypatch):
 
     assert "openrouter/free" not in chain
     assert chain
+
+
+def test_groq_fallback_success_never_sends_provider_status_dm(monkeypatch):
+    import telegram_bot.sender as sender
+
+    summarizer._ai_cache.clear()
+    monkeypatch.setattr(summarizer, "_openrouter_client", None)
+    monkeypatch.setattr(summarizer, "_groq_client", object())
+    monkeypatch.setattr(
+        summarizer,
+        "_call_groq",
+        lambda *args, **kwargs: "한국어 대체 분석 결과입니다.",
+    )
+    monkeypatch.setattr(
+        sender,
+        "send_message",
+        lambda _text: (_ for _ in ()).throw(AssertionError("provider status must stay in log")),
+    )
+
+    out = summarizer.call_ai("system", "groq-log-only", max_tokens=100, alert_on_fail=True)
+
+    assert out == "한국어 대체 분석 결과입니다."
+
+
+def test_all_model_failure_returns_none_without_technical_dm(monkeypatch):
+    import telegram_bot.sender as sender
+
+    summarizer._ai_cache.clear()
+    monkeypatch.setattr(summarizer, "_openrouter_client", None)
+    monkeypatch.setattr(summarizer, "_groq_client", object())
+    monkeypatch.setattr(summarizer, "_call_groq", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        sender,
+        "send_message",
+        lambda _text: (_ for _ in ()).throw(AssertionError("technical failure must stay in log")),
+    )
+
+    assert summarizer.call_ai("system", "all-failed-log-only", max_tokens=100, alert_on_fail=True) is None

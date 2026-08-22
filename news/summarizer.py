@@ -39,8 +39,6 @@ OPENROUTER_WARN_THRESHOLD = int(OPENROUTER_DAILY_LIMIT * 0.8)
 _token_count = 0
 _token_date = date.today()
 _provider_health: dict[str, dict[str, str | bool | None]] = {}
-_critical_alert_sent = False
-_fallback_alert_sent = False
 _last_success_provider = ""
 _last_success_model = ""
 _ai_cache: dict[str, dict[str, float | str]] = {}
@@ -355,17 +353,6 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
                 _set_last_success("groq", os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"))
                 _cache_set(cache_key, out)
                 logger.info("Groq fallback 성공")
-
-                # 2순위 fallback 성공 시 알람 (OpenRouter 실패 → Groq 사용 중)
-                if alert_on_fail:
-                    try:
-                        global _fallback_alert_sent
-                        if not _fallback_alert_sent:
-                            from telegram_bot.sender import send_message
-                            send_message("⚠️ AI 폭백: OpenRouter 모두 실패 → Groq fallback 응답 수신.")
-                            _fallback_alert_sent = True
-                    except Exception:
-                        pass
                 return out
             raise ValueError(f"AI 출력 품질 미달: {quality_error}")
         except Exception as e:
@@ -380,16 +367,10 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
             logger.warning("Groq fallback 실패: %s", e)
             break
 
-    # 3순위까지 실패
+    # 모든 모델 실패는 호출부가 해당 작업의 성공/실패 문맥으로 처리한다.
+    # 모델명·provider 상태는 사용자 판단에 필요하지 않으므로 Telegram으로 보내지 않는다.
     if alert_on_fail:
-        try:
-            global _critical_alert_sent
-            if not _critical_alert_sent:
-                from telegram_bot.sender import send_message
-                send_message("🚨 AI 긴급: OpenRouter/Groq 모두 실패. 즉시 확인 필요.")
-                _critical_alert_sent = True
-        except Exception:
-            pass
+        logger.error("AI 모델 체인 전체 실패 — 호출 작업의 한국어 대체 경로로 전환")
     return None
 
 
