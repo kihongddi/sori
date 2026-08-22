@@ -25,6 +25,12 @@ def _pick(code="000001", entry=100.0, tier="regular"):
         "v3_axes": {"liquidity": 85.0, "entry": 80.0},
         "news_issues": ["신규 공급 계약", "실적 개선"],
         "news_summary": "직접 뉴스가 확인됨",
+        "inv_foreign": 120_000,
+        "inv_inst": -30_000,
+        "inv_indiv": -90_000,
+        "investor_flow_source": "naver",
+        "program_net": 45_000_000,
+        "program_ratio": 12.5,
         "overnight_technical": {"large": "not persisted"},
     }
 
@@ -61,6 +67,9 @@ def test_shadow_screen_persists_compact_variants_without_large_analysis(tmp_path
     assert day["v3_variants"]["score_only"]["selected"][0]["entry_price"] == 100.0
     assert day["v3_variants"]["score_only"]["selected"][0]["news_issue_count"] == 2
     assert day["v3_variants"]["score_only"]["selected"][0]["news_summary"] == "직접 뉴스가 확인됨"
+    assert day["v3_variants"]["score_only"]["selected"][0]["inv_foreign"] == 120_000
+    assert day["v3_variants"]["score_only"]["selected"][0]["investor_flow_source"] == "naver"
+    assert day["v3_variants"]["score_only"]["selected"][0]["program_ratio"] == 12.5
     assert "overnight_technical" not in text
     assert "scored_candidates" not in text
 

@@ -127,6 +127,12 @@ def _compact_pick(item: dict) -> dict:
         "news_issues": news_issues,
         "news_issue_count": len(news_issues),
         "news_summary": str(item.get("news_summary") or "")[:300],
+        "inv_foreign": int(_float(item.get("inv_foreign"))),
+        "inv_inst": int(_float(item.get("inv_inst"))),
+        "inv_indiv": int(_float(item.get("inv_indiv"))),
+        "investor_flow_source": str(item.get("investor_flow_source") or ""),
+        "program_net": int(_float(item.get("program_net"))),
+        "program_ratio": _float(item.get("program_ratio")),
         "risk_warnings": _text_list(item.get("risk_warnings")),
         "hard_block_reasons": _text_list(item.get("v3_hard_block_reasons")),
     }
