@@ -1,0 +1,130 @@
+from stock.v3_engine import live_candidate_to_v3_row, select_live_v3_candidates
+
+
+def _live_candidate(code: str, **extra) -> dict:
+    base = {
+        "stock_code": code,
+        "name": f"종목{code}",
+        "candidate_source": "volume_surge",
+        "candidate_sources": ["volume_surge"],
+        "current_price": 10_000,
+        "stock_diff": 4.0,
+        "trading_value": 150_000_000_000,
+        "volume_ratio20": 2.5,
+        "rsi": 60.0,
+        "ma5": 9_800,
+        "legacy_bucket": "main",
+        "risk_warnings": [],
+        "is_sanghan": False,
+        "overnight_technical": {
+            "axes": {
+                "trend": {"ema20": 9_600, "ema50": 9_300},
+                "volatility": {"atr": {"atr_pct": 4.0}},
+            },
+            "levels": {"resistance_20d_high": 10_500},
+            "raw": {"atr_pct": 4.0},
+        },
+    }
+    base.update(extra)
+    return base
+
+
+def test_live_mapping_uses_close_only_inputs_and_source_alias():
+    row = live_candidate_to_v3_row(_live_candidate("1234"))
+
+    assert row["stock_code"] == "001234"
+    assert row["entry_close"] == 10_000
+    assert row["candidate_source"] == "momentum"
+    assert round(row["near_high_pct"], 2) == 4.76
+    assert row["atr_pct"] == 4.0
+
+
+def test_live_selector_prefers_calm_entry_over_chase():
+    calm = _live_candidate("000001", stock_diff=4.0)
+    chase = _live_candidate("000002", stock_diff=12.0, trading_value=300_000_000_000)
+
+    result = select_live_v3_candidates(
+        [chase, calm],
+        regular_threshold=0.0,
+        max_regular_picks=1,
+    )
+
+    assert result["selected"][0]["stock_code"] == "000001"
+    assert result["selected"][0]["v3_tier"] == "regular"
+
+
+def test_live_selector_marks_safe_minimum_pick_as_rescue():
+    result = select_live_v3_candidates(
+        [_live_candidate("000001", stock_diff=-2.0)],
+        regular_threshold=99.0,
+    )
+
+    assert result["minimum_pick_satisfied"] is True
+    assert result["main"] == []
+    assert result["risk"][0]["v3_tier"] == "rescue"
+    assert any("최소 1종목 보충" in note for note in result["risk"][0]["risk_warnings"])
+
+
+def test_live_selector_uses_safe_reserve_before_legacy_hard_block():
+    blocked = _live_candidate(
+        "000001",
+        legacy_bucket="ultra_high_risk",
+        risk_warnings=["악재 뉴스 감지: 횡령"],
+    )
+    safe = _live_candidate("000002", stock_diff=-2.0, trading_value=20_000_000_000)
+
+    result = select_live_v3_candidates(
+        [blocked, safe],
+        regular_threshold=99.0,
+    )
+
+    assert result["selected"][0]["stock_code"] == "000002"
+    assert result["selected"][0]["v3_tier"] == "rescue"
+
+
+def test_live_selector_keeps_minimum_one_as_emergency_when_all_are_blocked():
+    result = select_live_v3_candidates(
+        [
+            _live_candidate(
+                "000001",
+                legacy_bucket="ultra_high_risk",
+                risk_warnings=["거래대금 부족"],
+                trading_value=1_000_000_000,
+            )
+        ],
+        regular_threshold=99.0,
+    )
+
+    assert result["minimum_pick_satisfied"] is True
+    assert result["risk"][0]["v3_tier"] == "emergency"
+    assert any("매수 전 위험 확인 필수" in note for note in result["risk"][0]["risk_warnings"])
+
+
+def test_emergency_prefers_mild_liquidity_block_over_bad_news():
+    bad_news = _live_candidate(
+        "000001",
+        legacy_bucket="ultra_high_risk",
+        risk_warnings="악재 뉴스 감지: 횡령",
+    )
+    thin_value = _live_candidate(
+        "000002",
+        legacy_bucket="ultra_high_risk",
+        risk_warnings=["거래대금 부족 (90억)"],
+        trading_value=9_000_000_000,
+    )
+
+    result = select_live_v3_candidates(
+        [bad_news, thin_value],
+        regular_threshold=99.0,
+    )
+
+    assert result["selected"][0]["stock_code"] == "000002"
+    assert result["selected"][0]["v3_tier"] == "emergency"
+
+
+def test_empty_live_input_is_reported_without_fabricating_a_stock():
+    result = select_live_v3_candidates([])
+
+    assert result["selected"] == []
+    assert result["data_unavailable"] is True
+    assert result["minimum_pick_satisfied"] is False

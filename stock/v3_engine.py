@@ -1,0 +1,205 @@
+"""V3 연구 점수를 운영 후보 형식에 적용하는 그림자 선택기.
+
+이 모듈은 발송 스케줄을 바꾸지 않는다. ``screen_stocks``의 명시적인
+``v3_shadow`` 모드에서만 사용하며, 운영 전환 전 점수와 최소 1픽 동작을
+기록하고 비교하기 위한 단계다.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from stock.v3_walkforward import score_v3_row, select_v3_for_day, v3_hard_block_reasons
+
+
+V3_ENGINE_NAME = "v3_shadow"
+V3_ENGINE_VERSION = "v3_research_20260822"
+V3_WEIGHTS = {
+    "trend": 0,
+    "liquidity": 60,
+    "entry": 40,
+    "stability": 0,
+    "source": 0,
+}
+V3_REGULAR_THRESHOLD = 75.0
+V3_MAX_REGULAR_PICKS = 2
+V3_MINIMUM_DAILY_PICKS = 1
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _nested(mapping: dict, *path: str, default: Any = None) -> Any:
+    current: Any = mapping
+    for key in path:
+        if not isinstance(current, dict):
+            return default
+        current = current.get(key)
+    return default if current is None else current
+
+
+def _source_for_research(candidate: dict) -> str:
+    """Map live collector labels to the historical research source vocabulary."""
+    raw_sources = candidate.get("candidate_sources") or [candidate.get("candidate_source")]
+    if isinstance(raw_sources, str):
+        raw_sources = [raw_sources]
+    sources = [
+        str(value or "").strip().lower()
+        for value in raw_sources
+        if str(value or "").strip()
+    ]
+    aliases = (
+        (("pullback", "눌림"), "pullback"),
+        (("cooldown", "식힘"), "cooldown"),
+        (("value_rank", "large_value", "거래대금"), "large_value"),
+        (("leader", "market_leader", "theme", "상승테마"), "leader"),
+        (("momentum", "volume_surge", "volume_record", "condition"), "momentum"),
+    )
+    for needles, label in aliases:
+        if any(any(needle in source for needle in needles) for source in sources):
+            return label
+    return "broad_fallback"
+
+
+def live_candidate_to_v3_row(candidate: dict) -> dict:
+    """Translate one enriched screener candidate into leakage-free V3 inputs."""
+    item = dict(candidate)
+    technical = item.get("overnight_technical") or {}
+    price = _number(item.get("current_price") or item.get("close_price"))
+    ema20 = _number(_nested(technical, "axes", "trend", "ema20"))
+    ema50 = _number(_nested(technical, "axes", "trend", "ema50"))
+    ma5 = _number(item.get("ma5"))
+    resistance = _number(_nested(technical, "levels", "resistance_20d_high"))
+    near_high_pct = (resistance - price) / resistance * 100.0 if resistance > 0 and price > 0 else 0.0
+
+    execution_source = str(item.get("execution_strength_source") or "")
+    close_position = (
+        _number(item.get("execution_strength"), 50.0)
+        if execution_source in {"ohlcv_as_of", "ohlcv"}
+        else 50.0
+    )
+    atr_pct = _number(_nested(technical, "raw", "atr_pct"))
+    if atr_pct <= 0:
+        atr_pct = _number(_nested(technical, "axes", "volatility", "atr", "atr_pct"))
+
+    code = str(item.get("stock_code") or item.get("code") or "").strip().split("_")[0]
+    row = {
+        **item,
+        "stock_code": code.zfill(6) if code else "",
+        "entry_close": price,
+        "return_5d_pct": _number(item.get("return_5d_pct")),
+        "return_20d_pct": _number(item.get("return_20d_pct")),
+        "trading_value": _number(item.get("trading_value")),
+        "volume_ratio20": _number(item.get("volume_ratio20")),
+        "above_ma20": bool(price > 0 and ema20 > 0 and price >= ema20),
+        "ma5_above_ma20": bool(ma5 > 0 and ema20 > 0 and ma5 >= ema20),
+        "ma20_above_ma60": bool(ema20 > 0 and ema50 > 0 and ema20 >= ema50),
+        "near_high_pct": near_high_pct,
+        "close_position_pct": close_position,
+        "rsi14": _number(item.get("rsi"), 50.0),
+        "atr_pct": atr_pct,
+        "candidate_source": _source_for_research(item),
+    }
+
+    hard_reasons = v3_hard_block_reasons(row)
+    # 기존 스크리너가 악재/매도 쏠림/추세 이탈 등으로 막은 후보는 V3에서도
+    # 정상 또는 안전 보충 후보로 승격하지 않는다. 전 후보가 막혔을 때에만
+    # 사용자 요청의 최소 1픽을 지키기 위한 '비상' 후보가 될 수 있다.
+    if str(item.get("legacy_bucket") or item.get("bucket") or "") == "ultra_high_risk":
+        raw_warnings = item.get("risk_warnings") or []
+        if isinstance(raw_warnings, str):
+            raw_warnings = [raw_warnings]
+        hard_reasons.extend(str(reason) for reason in raw_warnings if str(reason).strip())
+    if bool(item.get("is_sanghan")):
+        hard_reasons.append("상한가 종목")
+    row["_v3_hard_block_reasons"] = list(dict.fromkeys(hard_reasons))
+    return row
+
+
+def select_live_v3_candidates(
+    candidates: list[dict],
+    *,
+    weights: dict[str, int] | None = None,
+    regular_threshold: float = V3_REGULAR_THRESHOLD,
+    max_regular_picks: int = V3_MAX_REGULAR_PICKS,
+    minimum_daily_picks: int = V3_MINIMUM_DAILY_PICKS,
+) -> dict:
+    """Score live candidates and return regular/rescue/emergency selections.
+
+    A non-empty input guarantees at least ``minimum_daily_picks`` selections.
+    An empty market-data input is reported explicitly rather than fabricating a stock.
+    """
+    rows_by_code: dict[str, dict] = {}
+    for candidate in candidates or []:
+        row = live_candidate_to_v3_row(candidate)
+        code = str(row.get("stock_code") or "")
+        if not code:
+            continue
+        previous = rows_by_code.get(code)
+        if previous is None or _number(row.get("trading_value")) > _number(previous.get("trading_value")):
+            rows_by_code[code] = row
+
+    rows = list(rows_by_code.values())
+    scored_candidates: list[dict] = []
+    for row in rows:
+        item = dict(row)
+        result = score_v3_row(item, weights or V3_WEIGHTS)
+        item["v3_score"] = result["score"]
+        item["v3_axes"] = result["axes"]
+        item["v3_chase_penalty"] = result["chase_penalty"]
+        item["v3_hard_block_reasons"] = result["hard_block_reasons"]
+        scored_candidates.append(item)
+    scored_candidates.sort(
+        key=lambda item: (item.get("v3_score", 0), item.get("trading_value", 0)),
+        reverse=True,
+    )
+    selected = select_v3_for_day(
+        rows,
+        weights=weights or V3_WEIGHTS,
+        regular_threshold=regular_threshold,
+        max_regular_picks=max_regular_picks,
+        minimum_daily_picks=minimum_daily_picks,
+    ) if rows else []
+
+    for item in selected:
+        tier = str(item.get("v3_tier") or "")
+        item["selection_engine"] = V3_ENGINE_NAME
+        item["selection_engine_version"] = V3_ENGINE_VERSION
+        item["bucket"] = "main" if tier == "regular" else "risk"
+        item["two_way_bucket"] = item["bucket"]
+        item["main_selection_reason"] = f"v3_{tier}"
+        raw_notes = item.get("risk_warnings") or []
+        if isinstance(raw_notes, str):
+            raw_notes = [raw_notes]
+        notes = [str(value) for value in raw_notes if str(value).strip()]
+        if tier == "rescue":
+            notes.append("V3 최소 1종목 보충: 정상 기준 미달")
+        elif tier == "emergency":
+            notes.append("V3 비상 1종목: 안전 후보 없음·매수 전 위험 확인 필수")
+        item["risk_warnings"] = list(dict.fromkeys(notes))
+
+    regular = [item for item in selected if item.get("v3_tier") == "regular"]
+    reserve = [item for item in selected if item.get("v3_tier") in {"rescue", "emergency"}]
+    return {
+        "main": regular,
+        "risk": reserve,
+        "selected": selected,
+        "scored_candidates": scored_candidates,
+        "candidate_count": len(rows),
+        "minimum_pick_satisfied": len(selected) >= minimum_daily_picks,
+        "data_unavailable": not rows,
+        "policy": {
+            "engine": V3_ENGINE_NAME,
+            "version": V3_ENGINE_VERSION,
+            "weights": dict(weights or V3_WEIGHTS),
+            "regular_threshold": float(regular_threshold),
+            "max_regular_picks": int(max_regular_picks),
+            "minimum_daily_picks": int(minimum_daily_picks),
+        },
+    }

@@ -45,6 +45,14 @@ from stock.overnight_technical import analyze_overnight_setup
 from stock.sori_discipline import analyze_entry_discipline
 from stock.theme_diversify import select_with_theme_diversify
 from stock.filter_audit import build_filter_audit
+from stock.v3_engine import (
+    V3_ENGINE_NAME,
+    V3_MAX_REGULAR_PICKS,
+    V3_MINIMUM_DAILY_PICKS,
+    V3_REGULAR_THRESHOLD,
+    V3_WEIGHTS,
+    select_live_v3_candidates,
+)
 
 _KSTZ = ZoneInfo("Asia/Seoul")
 
@@ -1368,6 +1376,60 @@ def screen_stocks(
     main_pool.sort(     key=lambda x: x["overnight_edge_score"], reverse=True)
     high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
     ultra_high_risk_pool.sort(key=lambda x: x["overnight_edge_score"], reverse=True)
+
+    if str(bucket_mode or "two_way").lower() == V3_ENGINE_NAME:
+        # 연구 정책을 현재 후보 형식에 연결하는 명시적 그림자 모드다.
+        # scheduler 기본값은 계속 mixed_v2이며, 사용자 확인 전 발송에는 쓰지 않는다.
+        shadow = select_live_v3_candidates(
+            main_pool + high_risk_pool + ultra_high_risk_pool,
+        )
+        main_selected = shadow["main"]
+        risk_selected = shadow["risk"]
+        scored = shadow["scored_candidates"]
+        regular_pool = [
+            item
+            for item in scored
+            if not item.get("v3_hard_block_reasons")
+            and float(item.get("v3_score") or 0.0) >= V3_REGULAR_THRESHOLD
+        ]
+        reserve_pool = [item for item in scored if item not in regular_pool]
+        logger.info(
+            "-- v3 shadow selected regular=%d rescue=%d candidates=%d min1=%s --",
+            len(main_selected),
+            len(risk_selected),
+            shadow["candidate_count"],
+            shadow["minimum_pick_satisfied"],
+        )
+        filter_audit = build_filter_audit(
+            mode=V3_ENGINE_NAME,
+            scanned_count=total,
+            strict_main_pool=main_pool,
+            warning_pool=high_risk_pool,
+            blocked_pool=ultra_high_risk_pool,
+            two_way_main_pool=regular_pool,
+            risk_pool=reserve_pool,
+            main_selected=main_selected,
+            risk_selected=risk_selected,
+            filtered_out=filtered_out,
+            thresholds={
+                "engine": V3_ENGINE_NAME,
+                "status": "shadow_only",
+                "weights": dict(V3_WEIGHTS),
+                "regular_threshold": V3_REGULAR_THRESHOLD,
+                "max_regular_picks": V3_MAX_REGULAR_PICKS,
+                "minimum_daily_picks": V3_MINIMUM_DAILY_PICKS,
+                "minimum_pick_satisfied": shadow["minimum_pick_satisfied"],
+                "data_unavailable": shadow["data_unavailable"],
+            },
+        )
+        return {
+            "main": main_selected,
+            "risk": risk_selected,
+            "high_risk": risk_selected,
+            "ultra_high_risk": [],
+            "filtered_out": [],
+            "filter_audit": filter_audit,
+        }
 
     if str(bucket_mode or "two_way").lower() in ("mixed_v2", "hybrid_v2"):
         # Mixed v2 is the operational engine picked from the broad 2025-01-01~2026-07-01

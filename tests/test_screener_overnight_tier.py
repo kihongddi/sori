@@ -622,3 +622,49 @@ def test_mixed_v2_uses_daily_fill_to_avoid_empty_recommendation(monkeypatch):
     assert buckets["risk"][0]["mixed_v2_bucket"] == "daily_fill"
     assert buckets["risk"][0]["main_selection_reason"] == "mixed_v2_daily_fill"
     assert any("매일매매" in x for x in buckets["risk"][0]["risk_warnings"])
+
+
+def test_v3_shadow_mode_guarantees_one_pick_without_changing_default(monkeypatch):
+    """V3는 명시적인 그림자 모드에서만 현재 후보를 고르고 최소 1픽을 기록한다."""
+
+    def fake_enrich(stock, investor_cache=None, as_of=None):
+        return _attach_entry_guidance(dict(stock), None)
+
+    monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
+    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
+    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
+    monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 70.0})
+    monkeypatch.setattr(
+        "stock.screener._overnight_edge_score",
+        lambda _s: {"total": 70.0, "components": {}, "notes": []},
+    )
+
+    candidate = _minimal_candidate(
+        stock_code="000201",
+        name="V3 Shadow",
+        current_price=10_000,
+        stock_diff=4.0,
+        trading_value=150_000_000_000,
+        volume_ratio20=2.5,
+        overnight_verdict="양호",
+        overnight_score=70.0,
+        execution_strength=100,
+        execution_strength_source="trade_strength",
+        ma5=9_800,
+        overnight_technical={
+            "axes": {
+                "trend": {"ema20": 9_600, "ema50": 9_300},
+                "volatility": {"atr": {"atr_pct": 4.0}},
+            },
+            "levels": {"resistance_20d_high": 10_500},
+            "raw": {"atr_pct": 4.0},
+        },
+    )
+
+    buckets = screen_stocks([candidate], bucket_mode="v3_shadow")
+
+    assert len(buckets["main"]) + len(buckets["risk"]) >= 1
+    assert buckets["filter_audit"]["mode"] == "v3_shadow"
+    assert buckets["filter_audit"]["thresholds"]["status"] == "shadow_only"
+    assert buckets["filter_audit"]["thresholds"]["minimum_daily_picks"] == 1
