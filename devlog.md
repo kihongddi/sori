@@ -4,6 +4,42 @@
 
 ## 2026-08-22
 
+### 실제 종목을 넣은 15시 추천 한 통 미리보기 작성
+
+**변경 파일 목록**
+- `docs/telegram_15h_compact_preview_2026-08-22.md` - 2026-08-20 실제 V2 승인 종목과 같은 날짜 V3 B안 후보를 나란히 놓고 정상·보충·비상 한 통 문구를 실제 숫자로 작성.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 시간대별 ON/OFF 표만으로는 사용자가 실제 Telegram에서 얼마나 짧아지는지 판단하기 어렵다.
+- 2026-08-20 V2는 당일 +6.95%, +11.63%, +10.30%인 위험 후보 세 종목을 승인했고, 같은 날짜 V3 B안은 +5.53%, +5.03%인 두 종목을 정상 후보로 골랐다. 사용자가 지적한 급등 추격 차이가 가장 잘 보이는 실제 날짜를 예시로 택했다.
+- 시작·진행률·테마 목록·섹션 제목·AI 장문·완료·시드·원칙·필터 감사를 빼고 한 통 안에 종목·가격·등락·핵심 지표·주의만 남긴 모습을 문장 단위로 확인할 수 있게 했다.
+
+**리스크/롤백 포인트**
+- V3 예시는 과거 일봉 시뮬레이션 후보이므로 당시 실시간 뉴스·수급까지 재현한 실제 운영 추천으로 해석하면 안 된다. 문장과 배치 확인용임을 문서 첫머리에 명시했다.
+- HPSP의 RSI 86.4처럼 점수는 높아도 과열된 값은 숨기지 않고 주의 문장으로 표시했다.
+- 이 문서는 미리보기일 뿐 scheduler의 실제 발송 형식과 ON/OFF를 바꾸지 않는다.
+- 사용자가 제목·등급명·남길 지표·공통 매매 문장을 확정하면 그 문구 그대로 formatter와 회귀 테스트를 만든다.
+- 롤백은 미리보기 문서와 이번 devlog 항목만 제거하면 된다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -c "import json; from pathlib import Path; from stock.v3_walkforward import load_v3_candidate_dataset,select_v3_for_day; from stock.v3_engine import V3_WEIGHTS; d=json.loads(Path('data/daily_recommendations.json').read_text(encoding='utf-8')); print('V2',[(x['name'],x['stock_diff']) for x in d['2026-08-20']['items']]); rows,_=load_v3_candidate_dataset('data/v3_daily_bar_candidates_2025-01-01_2026-08-20.json'); s=select_v3_for_day([x for x in rows if x['rec_date']=='2026-08-20'],weights=V3_WEIGHTS,regular_threshold=75,max_regular_picks=2,minimum_daily_picks=1,regular_gain_min_pct=2,regular_gain_max_pct=6); print('V3',[(x['stock_code'],x['v3_score'],x['stock_diff'],x['rsi14']) for x in s])"
+# V2 [('마크로젠', 6.95), ('카카오페이', 11.63), ('삼성전자', 10.3)]
+# V3 [('035420', 84.6823, 5.5288, 61.9461), ('403870', 84.2404, 5.0328, 86.3551)]
+git diff --check -- docs/telegram_15h_compact_preview_2026-08-22.md devlog.md
+# 통과
+```
+
+**Handoff**
+- **Done**: 실제 최근 종목과 수치를 넣어 15시 정상 2종목, 보충 1종목, 비상 관찰 1종목의 한 통 미리보기를 작성했다.
+- **Not done**: 사용자가 문장을 확정하기 전이므로 실제 Telegram formatter와 scheduler 발송 수는 변경하지 않았다.
+- **Next top 3**: 사용자에게 미리보기 문장 확인 / 확정 문구를 formatter에 구현 / 운영 봇 재시작 후 DM 수와 V3 그림자 기록 확인.
+
+---
+
+## 2026-08-22
+
 ### 영문 개발 오류 DM 제거와 반복 장애 한국어 한 줄 정책
 
 **변경 파일 목록**
