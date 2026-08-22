@@ -1198,7 +1198,7 @@ def _eval_t1_prices_for_rec(
     - NXT: 08:00~08:10 고가
     - KRX: 09:00~09:10 고가
     - 분봉이 없으면 일봉 fallback으로 점수를 만들지 않고 보류한다.
-    - 시작가는 진입가로 고정 (요청 반영: 진입가=시작가)
+    - 시작가는 평가일 첫 분봉의 실제 시가를 저장한다.
     """
     entry = rec.entry_price
     if entry <= 0:
@@ -1209,7 +1209,7 @@ def _eval_t1_prices_for_rec(
         rec.stock_code,
     )
     intraday = _get_t1_intraday_window(rec.stock_code, eval_date, market_tag=market_tag)
-    day_open = float(entry)
+    day_open = None
 
     if not intraday:
         start_s, end_s = ("08:00", "08:10") if market_tag == "[NXT]" else ("09:00", "09:10")
@@ -1228,6 +1228,7 @@ def _eval_t1_prices_for_rec(
                         eval_row = row
                         break
                 if eval_row is not None:
+                    day_open = float(eval_row["Open"])
                     t1_high = float(eval_row["High"])
                     t1_low = float(eval_row["Low"])
                     t1_close = float(eval_row["Close"])
@@ -1239,6 +1240,7 @@ def _eval_t1_prices_for_rec(
                     hit_stop = 1 if t1_min <= -5.0 else 0
                     return {
                         "day_open": day_open,
+                        "t1_open_return": round((day_open - entry) / entry * 100, 2),
                         "t1_high": t1_high,
                         "t1_low": t1_low,
                         "t1_close": t1_close,
@@ -1265,6 +1267,7 @@ def _eval_t1_prices_for_rec(
                 logger.info("walkforward 일봉 fallback 실패 (%s): %s", rec.stock_code, e)
         return {
             "day_open": day_open,
+            "t1_open_return": None,
             "t1_high": None,
             "t1_low": None,
             "t1_close": None,
@@ -1291,6 +1294,7 @@ def _eval_t1_prices_for_rec(
     t1_high = intraday["window_high"]
     t1_low = intraday["window_low"]
     t1_close = intraday["window_close"]
+    day_open = float(intraday["start_price"])
     mnote = f"T+1 {intraday['eval_window']} {intraday['source_note']}"
 
     t1_max = round((t1_high - entry) / entry * 100, 2) if t1_high else None
@@ -1307,6 +1311,7 @@ def _eval_t1_prices_for_rec(
 
     return {
         "day_open": day_open,
+        "t1_open_return": round((day_open - entry) / entry * 100, 2),
         "t1_high": t1_high,
         "t1_low": t1_low,
         "t1_close": t1_close,

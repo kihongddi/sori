@@ -90,6 +90,35 @@ def test_parse_intraday_rows_adds_early_sell_window_high():
     assert (out["sell_high_hh"], out["sell_high_mm"]) == (9, 9)
 
 
+def test_eval_t1_prices_stores_actual_first_candle_open(monkeypatch):
+    rec = type(
+        "Rec",
+        (),
+        {"entry_price": 100.0, "stock_code": "005930", "trading_hours_json": None},
+    )()
+    monkeypatch.setattr(
+        bt,
+        "_get_t1_intraday_window",
+        lambda *args, **kwargs: {
+            "start_price": 98.0,
+            "window_high": 105.0,
+            "window_low": 97.0,
+            "window_close": 102.0,
+            "sell_window_high": 104.0,
+            "sell_high_hh": 9,
+            "sell_high_mm": 3,
+            "eval_window": "09:00~09:10",
+            "source_note": "test",
+        },
+    )
+
+    out = bt._eval_t1_prices_for_rec(rec, date(2026, 1, 5), "2026-01-02")
+
+    assert out["day_open"] == 98.0
+    assert out["t1_open_return"] == -2.0
+    assert out["mark_price"] == 104.0
+
+
 def test_clean_learning_report_removes_markdown_table_and_liquidation_word():
     raw = """**1. 승패 원인 분석**
 | 종목 | 결과 | 상세 |
