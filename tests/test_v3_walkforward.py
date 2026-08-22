@@ -93,6 +93,25 @@ def test_candidate_builder_keeps_pullback_and_momentum_sources():
     assert "momentum" in sources
 
 
+def test_candidate_builder_respects_point_in_time_universe():
+    large_volume = [500_000_000] * 31
+    first = _history(changes=[0.2] * 28 + [5.0, 0.1], volumes=large_volume)
+    second = _history(start_price=200.0, changes=[0.2] * 28 + [4.0, 0.1], volumes=large_volume)
+    target = first.index[-2].date()
+
+    rows, summary = build_v3_candidate_rows(
+        {"000001": first, "000002": second},
+        target,
+        target,
+        max_candidates=10,
+        universe_codes_by_date={target.isoformat(): {"000002"}},
+    )
+
+    assert {row["stock_code"] for row in rows} == {"000002"}
+    assert summary["universe_mode"] == "point_in_time_by_date"
+    assert all("생존편향" not in item for item in summary["known_limitations"])
+
+
 def test_entry_axis_penalises_chase_above_seven_percent():
     calm = v3_axis_scores(_candidate("000001", gain=4.0))["entry"]
     chase = v3_axis_scores(_candidate("000002", gain=12.0))["entry"]

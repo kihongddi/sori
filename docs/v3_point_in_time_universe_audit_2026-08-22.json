@@ -1,0 +1,54 @@
+{
+  "format_version": "sori_v3_point_in_time_audit_v1",
+  "source": {
+    "repository": "https://github.com/FinanceData/marcap",
+    "files": [
+      "data/marcap-2024.parquet",
+      "data/marcap-2025.parquet",
+      "data/marcap-2026.parquet"
+    ],
+    "primary_market_rows": 1754769,
+    "historical_union_codes": 303,
+    "universe_size_per_day": 200
+  },
+  "period": {
+    "since": "2025-01-01",
+    "until_with_next_open_available": "2026-08-19",
+    "trading_days": 396,
+    "candidate_rows": 15415,
+    "price_gap_anomalies": 9
+  },
+  "policy": {
+    "weights": {
+      "trend": 0,
+      "liquidity": 60,
+      "entry": 40,
+      "stability": 0,
+      "source": 0
+    },
+    "regular_threshold": 75.0,
+    "regular_gain_range_pct": [2.0, 6.0],
+    "maximum_daily_picks": 2,
+    "minimum_daily_picks": 1,
+    "friction_pct": 0.3
+  },
+  "selection_overlap": {
+    "exact_same_pick_days": 345,
+    "exact_same_pick_day_pct": 87.12,
+    "mean_daily_jaccard_pct": 91.37
+  },
+  "fixed_policy_on_point_in_time_universe": {
+    "train": {"days": 237, "avg_pct": 0.2513, "median_pct": 0.1454, "win_rate_pct": 54.01, "max_drawdown_pct": -12.1931},
+    "validation": {"days": 79, "avg_pct": 0.8141, "median_pct": 0.8259, "win_rate_pct": 67.09, "max_drawdown_pct": -6.8869},
+    "test": {"days": 80, "avg_pct": 0.6540, "median_pct": 0.5505, "win_rate_pct": 56.25, "max_drawdown_pct": -11.6117}
+  },
+  "reoptimized_policy": {
+    "weights": {"trend": 40, "liquidity": 20, "entry": 20, "stability": 20, "source": 0},
+    "threshold": 75.0,
+    "test_used_for_selection": false,
+    "train": {"avg_pct": 0.2662, "median_pct": 0.1454, "win_rate_pct": 54.43, "max_drawdown_pct": -9.3345},
+    "validation": {"avg_pct": 0.7363, "median_pct": 0.6018, "win_rate_pct": 63.29, "max_drawdown_pct": -8.3445},
+    "test": {"avg_pct": 0.0906, "median_pct": -0.3654, "win_rate_pct": 41.25, "max_drawdown_pct": -24.6153}
+  },
+  "decision": "keep_liquidity_60_entry_40_shadow_policy_and_do_not_retune_on_point_in_time_results"
+}

@@ -254,8 +254,14 @@ def build_v3_candidate_rows(
     until: date,
     *,
     max_candidates: int = 45,
+    universe_codes_by_date: dict[str, set[str]] | None = None,
 ) -> tuple[list[dict], dict]:
-    """Build a broad, daily capped candidate pool from preloaded histories."""
+    """Build a broad, daily capped candidate pool from preloaded histories.
+
+    ``universe_codes_by_date``가 있으면 해당 날짜에 실제 포함됐던 종목만
+    후보로 사용한다. 현재 종목 목록을 과거 전체에 적용하는 생존편향을
+    피하기 위한 연구 경로이며, 전달하지 않으면 기존 동작을 유지한다.
+    """
     rows_by_day: dict[str, list[dict]] = defaultdict(list)
     usable_codes = 0
     for code, raw_frame in histories.items():
@@ -275,6 +281,14 @@ def build_v3_candidate_rows(
     per_day: list[dict] = []
     for day in sorted(rows_by_day):
         raw_rows = rows_by_day[day]
+        if universe_codes_by_date is not None:
+            allowed = {
+                str(code).zfill(6)
+                for code in universe_codes_by_date.get(day, set())
+            }
+            raw_rows = [row for row in raw_rows if row["stock_code"] in allowed]
+            if not raw_rows:
+                continue
         selected = _candidate_pool_for_day(raw_rows, max_candidates)
         candidates.extend(selected)
         counts = Counter(source for row in selected for source in row.get("candidate_sources", []))
@@ -293,13 +307,22 @@ def build_v3_candidate_rows(
         "usable_codes": usable_codes,
         "candidate_days": len(per_day),
         "candidate_rows": len(candidates),
+        "universe_mode": (
+            "point_in_time_by_date"
+            if universe_codes_by_date is not None
+            else "fixed_current_universe"
+        ),
         "per_day": per_day,
         "known_limitations": [
-            "현재 시점 종목 유니버스를 과거로 적용하므로 상장폐지 종목이 빠지는 생존편향이 있음",
             "다음 거래일 일봉 시가를 공통 매도 기준으로 사용하며 NXT 08:00 첫 가격과 다를 수 있음",
             "뉴스와 당시 투자자 수급은 과거 시점으로 재현하지 않아 V3 핵심 가격·거래량 점수만 검증함",
         ],
     }
+    if universe_codes_by_date is None:
+        metadata["known_limitations"].insert(
+            0,
+            "현재 시점 종목 유니버스를 과거로 적용하므로 상장폐지 종목이 빠지는 생존편향이 있음",
+        )
     return candidates, _enrich_dataset_metadata(candidates, metadata)
 
 
