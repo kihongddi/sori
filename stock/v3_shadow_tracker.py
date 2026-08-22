@@ -105,6 +105,7 @@ def _compact_pick(item: dict) -> dict:
         or item.get("entry_close")
     )
     axes = item.get("v3_axes") if isinstance(item.get("v3_axes"), dict) else {}
+    news_issues = _text_list(item.get("news_issues"))[:5]
     return {
         "stock_code": code,
         "name": str(item.get("name") or item.get("stock_name") or code),
@@ -123,6 +124,9 @@ def _compact_pick(item: dict) -> dict:
         "volume_ratio20": _float(item.get("volume_ratio20")),
         "rsi": _float(item.get("rsi") or item.get("rsi14"), 50.0),
         "candidate_source": str(item.get("candidate_source") or ""),
+        "news_issues": news_issues,
+        "news_issue_count": len(news_issues),
+        "news_summary": str(item.get("news_summary") or "")[:300],
         "risk_warnings": _text_list(item.get("risk_warnings")),
         "hard_block_reasons": _text_list(item.get("v3_hard_block_reasons")),
     }

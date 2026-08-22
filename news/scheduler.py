@@ -1463,7 +1463,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
         # 5. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
         from stock.analyzer import analyze_swing
-        from news.news_db import search_news
+        from news.news_db import search_company_news, search_news
         from stock.backtest import record_held_candidate, record_recommendation
         _analysis_cache: dict[str, str] = {}
         held_reports: list[dict] = []
@@ -1519,7 +1519,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
                 theme_name = stock.get("theme", "")
                 news_by_stock = await loop.run_in_executor(
-                    None, lambda n=stock_name: search_news(n, limit=4)
+                    None,
+                    lambda c=stock.get("stock_code", ""), n=stock_name: search_company_news(
+                        c, n, limit=4
+                    ),
                 )
                 news_by_theme = await loop.run_in_executor(
                     None, lambda t=theme_name: search_news(t, limit=3)

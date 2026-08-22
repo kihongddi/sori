@@ -23,6 +23,8 @@ def _pick(code="000001", entry=100.0, tier="regular"):
         "v3_tier": tier,
         "v3_score": 82.0,
         "v3_axes": {"liquidity": 85.0, "entry": 80.0},
+        "news_issues": ["신규 공급 계약", "실적 개선"],
+        "news_summary": "직접 뉴스가 확인됨",
         "overnight_technical": {"large": "not persisted"},
     }
 
@@ -57,6 +59,8 @@ def test_shadow_screen_persists_compact_variants_without_large_analysis(tmp_path
     day = payload["days"]["2026-01-02"]
     assert set(day["v3_variants"]) == {"score_only", "gain_2_6"}
     assert day["v3_variants"]["score_only"]["selected"][0]["entry_price"] == 100.0
+    assert day["v3_variants"]["score_only"]["selected"][0]["news_issue_count"] == 2
+    assert day["v3_variants"]["score_only"]["selected"][0]["news_summary"] == "직접 뉴스가 확인됨"
     assert "overnight_technical" not in text
     assert "scored_candidates" not in text
 

@@ -38,7 +38,7 @@ from stock.data import (
     _norm_stk_cd,
 )
 from news.digest import lookup_stock as lookup_news_digest
-from news.news_db import search_news
+from news.news_db import search_company_news, search_news
 from stock.strategy_score import score_stock, issues_to_news_texts
 from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
@@ -612,6 +612,7 @@ def _is_etf(name: str) -> bool:
 def _fallback_issues_from_news_search(
     name: str,
     theme: str = "",
+    code: str = "",
     limit: int = 3,
     until_dt: datetime | None = None,
 ) -> list[str]:
@@ -619,8 +620,14 @@ def _fallback_issues_from_news_search(
     digest 이슈가 비었을 때 news_db 검색 결과에서 짧은 이슈 키워드를 뽑아 보강한다.
     until_dt: 주어지면 그 시각 이전 뉴스만 사용(워크포워드용).
     """
-    query = f"{name} {theme}".strip() if theme else str(name or "").strip()
-    rows = search_news(query, limit=max(1, limit), until_dt=until_dt)
+    rows = search_company_news(
+        code,
+        name,
+        limit=max(1, limit),
+        until_dt=until_dt,
+    )
+    if not rows and theme:
+        rows = search_news(theme, limit=max(1, limit), until_dt=until_dt)
     issues: list[str] = []
     seen: set[str] = set()
 
@@ -1283,7 +1290,11 @@ def screen_stocks(
                     issues = [f"감성:{sentiment}"]
         if not issues and as_of is None:
             issues = _fallback_issues_from_news_search(
-                name, stock.get("theme", ""), limit=3, until_dt=news_cutoff
+                name,
+                stock.get("theme", ""),
+                code=str(stock.get("stock_code") or ""),
+                limit=3,
+                until_dt=news_cutoff,
             )
         e["news_issues"] = issues
         e["news_summary"] = str(news_info.get("summary", "")) if news_info else ""

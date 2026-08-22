@@ -11,9 +11,46 @@
 #   #    {"code": "042510", "name": "라온시큐어", "start": 13, "end": 18}]
 
 import logging
+import re
 from typing import Optional
 
 logger = logging.getLogger("sori.ner")
+
+
+_KOREAN_PARTICLES = (
+    "으로부터", "에서부터", "에게서는", "한테서는", "께서는",
+    "으로는", "에서는", "에게서", "한테서", "로부터",
+    "으로도", "으로만", "이라도", "이라고", "이라는",
+    "까지는", "부터는", "보다는", "처럼은",
+    "으로", "에서", "에게", "한테", "께서", "보다", "처럼",
+    "이라", "라고", "이며", "이고", "에는", "에도", "에만",
+    "까지", "부터", "마저", "조차",
+    "은", "는", "이", "가", "을", "를", "의", "와", "과",
+    "도", "만", "에", "로", "께", "랑",
+)
+_HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _is_valid_company_span(text: str, start: int, end: int) -> bool:
+    """회사명이 다른 단어의 일부로 우연히 걸린 경우를 제외한다."""
+    if start > 0 and text[start - 1].isalnum():
+        return False
+    next_index = end + 1
+    if next_index >= len(text):
+        return True
+    next_char = text[next_index]
+    if not next_char.isalnum():
+        return True
+    if not _HANGUL_RE.fullmatch(next_char):
+        return False
+    suffix = text[next_index:]
+    for particle in _KOREAN_PARTICLES:
+        if not suffix.startswith(particle):
+            continue
+        after_particle = len(particle)
+        if after_particle >= len(suffix) or not suffix[after_particle].isalnum():
+            return True
+    return False
 
 
 class CompanyExtractor:
@@ -67,6 +104,8 @@ class CompanyExtractor:
             # Aho-Corasick으로 모든 매칭 위치 탐색
             for end_index, (code, name) in self._automaton.iter(text):
                 start_index = end_index - len(name) + 1
+                if not _is_valid_company_span(text, start_index, end_index):
+                    continue
                 raw.append({
                     "code": code,
                     "name": name,

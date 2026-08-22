@@ -112,11 +112,11 @@ def scan_volume_record(market: str = "000", cycle: str = "5", qty_tp: str = "5",
 
 def filter_no_news(candidates: list[dict], hours: int = 1) -> list[dict]:
     """뉴스 없는 종목만 필터링."""
-    from news.news_db import search_news
+    from news.news_db import search_company_news
     results = []
     for c in candidates:
         try:
-            news = search_news(c["name"], limit=3)
+            news = search_company_news(c.get("code", ""), c["name"], limit=3)
             if not news:
                 c["news_flag"] = "none"
                 results.append(c)
