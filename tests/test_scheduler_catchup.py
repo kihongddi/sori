@@ -5,6 +5,7 @@ import pytz
 
 from scheduler import jobs
 from scheduler import state as scheduler_state
+from utils import market_calendar
 
 
 _KST = pytz.timezone("Asia/Seoul")
@@ -80,6 +81,7 @@ def test_catchup_runs_due_jobs_in_order_and_retries_unrecorded_failure(monkeypat
 
 def test_setup_jobs_checks_catchup_after_five_seconds_then_every_ten_minutes():
     repeating_calls = []
+    daily_calls = []
 
     class FakeJobQueue:
         def get_jobs_by_name(self, name):
@@ -89,7 +91,7 @@ def test_setup_jobs_checks_catchup_after_five_seconds_then_every_ten_minutes():
             repeating_calls.append((callback, kwargs))
 
         def run_daily(self, callback, **kwargs):
-            return None
+            daily_calls.append((callback, kwargs))
 
     class FakeApplication:
         job_queue = FakeJobQueue()
@@ -106,3 +108,72 @@ def test_setup_jobs_checks_catchup_after_five_seconds_then_every_ten_minutes():
         "coalesce": True,
         "misfire_grace_time": 300,
     }
+
+    weekdays_by_callback = {
+        callback: options["days"]
+        for callback, options in daily_calls
+        if callback in {
+            jobs.job_noon_feedback,
+            jobs.job_swing_recommendation,
+            jobs.job_close_issue_check,
+        }
+    }
+    assert weekdays_by_callback == {
+        jobs.job_noon_feedback: (1, 2, 3, 4, 5),
+        jobs.job_swing_recommendation: (1, 2, 3, 4, 5),
+        jobs.job_close_issue_check: (1, 2, 3, 4, 5),
+    }
+    assert all(options["name"] != "휴장일안내" for _, options in daily_calls)
+    assert all(name != "job_holiday_notice" for name, _, _ in jobs._CATCHUP_JOBS)
+
+
+def test_monthly_holiday_update_logs_without_sending_management_dm(monkeypatch):
+    fixed_now = _KST.localize(datetime(2026, 8, 25, 10, 0))
+    sent_messages = []
+    updated_at = []
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+    async def fake_run_sync(func, *args):
+        return func(*args)
+
+    def fake_update_next_month(now):
+        updated_at.append(now)
+        return ["2026-09-25"]
+
+    monkeypatch.setattr(jobs, "datetime", FixedDateTime)
+    monkeypatch.setattr(jobs, "_run_sync", fake_run_sync)
+    monkeypatch.setattr(jobs, "send_message", sent_messages.append)
+    monkeypatch.setattr(market_calendar, "update_next_month", fake_update_next_month)
+    monkeypatch.setattr(market_calendar, "is_tomorrow_market_day", lambda: True)
+
+    asyncio.run(jobs.job_update_holidays(None))
+
+    assert updated_at == [fixed_now]
+    assert sent_messages == []
+
+
+def test_ten_am_holiday_notice_sends_one_message(monkeypatch):
+    fixed_now = _KST.localize(datetime(2026, 8, 14, 10, 0))
+    sent_messages = []
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+    async def fake_run_sync(func, *args):
+        return func(*args)
+
+    monkeypatch.setattr(jobs, "datetime", FixedDateTime)
+    monkeypatch.setattr(jobs, "_run_sync", fake_run_sync)
+    monkeypatch.setattr(jobs, "send_message", sent_messages.append)
+    monkeypatch.setattr(market_calendar, "is_tomorrow_market_day", lambda: False)
+
+    asyncio.run(jobs.job_update_holidays(None))
+
+    assert len(sent_messages) == 1
+    assert "내일 휴장 안내(10시)" in sent_messages[0]

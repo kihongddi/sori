@@ -39,13 +39,13 @@ import pytz
 logger = logging.getLogger("sori.scheduler")
 
 _KST = pytz.timezone("Asia/Seoul")
-_WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
+_PYTHON_WEEKDAYS = (0, 1, 2, 3, 4)  # datetime.weekday(): 월=0, 금=4
+_TELEGRAM_WEEKDAYS = (1, 2, 3, 4, 5)  # JobQueue: 일=0, 월=1, 금=5
 _swing_reco_running: bool = False
 _CATCHUP_JOBS = (
     ("job_noon_feedback", time(12, 0), "정오 피드백"),
     ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
     ("job_close_issue_check", time(20, 0), "20시 추천 상세 점검"),
-    ("job_holiday_notice", time(20, 0), "휴장 안내"),
 )
 
 
@@ -1889,7 +1889,7 @@ def _format_20h_recommendation_summary(items: list[dict], contexts: list[dict], 
 async def job_close_issue_check(context: ContextTypes.DEFAULT_TYPE):
     """20:00 — 15시 추천 종목 상세 점검(실제 매수/종가/내일 기준)."""
     now = datetime.now(tz=_KST)
-    if now.weekday() not in _WEEKDAYS or not is_market_day(now):
+    if now.weekday() not in _PYTHON_WEEKDAYS or not is_market_day(now):
         return
     key = now.strftime("%Y-%m-%d")
     store = _load_daily_recommendations()
@@ -1989,17 +1989,7 @@ async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
         # 1) 매월 25일: 다음 달 공휴일 갱신
         if now.day == 25:
             updated = await _run_sync(update_next_month, now)
-            if updated:
-                await _run_sync(send_message,
-                    f"📅 <b>[공휴일 업데이트]</b>\n"
-                    f"다음 달 공휴일 {len(updated)}건이 등록되었습니다.\n"
-                    f"{', '.join(updated[:5])}" +
-                    (" …" if len(updated) > 5 else "")
-                )
-            else:
-                await _run_sync(send_message,
-                    "📅 <b>[공휴일 업데이트]</b>\n다음 달은 등록된 공휴일이 없습니다."
-                )
+            logger.info("다음 달 공휴일 갱신 완료: %d건", len(updated))
 
         # 2) 매일: 다음날 휴장 여부 DM 안내
         if not is_tomorrow_market_day():
@@ -2012,26 +2002,6 @@ async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
             )
     except Exception as e:
         logger.error("공휴일 업데이트 오류: %s", e, exc_info=True)
-
-
-async def job_holiday_notice(context: ContextTypes.DEFAULT_TYPE):
-    """매일 20:00 — 내일이 휴장일이면 알람."""
-    try:
-        from utils.market_calendar import is_tomorrow_market_day
-        if is_tomorrow_market_day():
-            _record_job_run("job_holiday_notice")
-            return
-        tomorrow = datetime.now(tz=_KST) + timedelta(days=1)
-        date_str = tomorrow.strftime("%m월 %d일")
-        await _run_sync(send_message,
-            f"📅 <b>[휴장 안내]</b>\n\n"
-            f"내일 {date_str}은 휴장일입니다.\n"
-            f"아침 브리핑과 실시간 알림은 발송되지 않습니다.\n\n"
-            f"편안한 밤 되세요 🌙"
-        )
-        _record_job_run("job_holiday_notice")
-    except Exception as e:
-        logger.error("휴장 안내 오류: %s", e, exc_info=True)
 
 
 async def _send_month_end_report(*, now_kst: datetime, force: bool = False) -> bool:
@@ -2201,7 +2171,6 @@ def setup_jobs(application):
         "20시추천상세점검",
         "월말리포트",
         "공휴일업데이트",
-        "휴장일안내",
     ]
     # 재초기화/재연결 시 동일 이름 잡이 누적되지 않도록 선제 제거.
     for name in job_names:
@@ -2223,13 +2192,12 @@ def setup_jobs(application):
         name="놓친스케줄복구",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 300},
     )
-    job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
-    job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="20시추천상세점검")
+    job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_TELEGRAM_WEEKDAYS, name="정오피드백")
+    job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_TELEGRAM_WEEKDAYS, name="오버나이트추천")
+    job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_TELEGRAM_WEEKDAYS, name="20시추천상세점검")
     job_queue.run_daily(job_month_end_report,     time=time(20, 0,  tzinfo=_KST), days=tuple(range(7)), name="월말리포트")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
-    job_queue.run_daily(job_holiday_notice,       time=time(20, 0, tzinfo=_KST), days=tuple(range(7)), name="휴장일안내")
     logger.info("자동 스케줄 등록 완료 (로컬 단일봇)")
     logger.info(" - 12:00 정오 피드백")
     logger.info(" - 15:00 오버나이트 스윙 추천 (선정 종목 전체)")
@@ -2237,5 +2205,4 @@ def setup_jobs(application):
     logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
     logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")
     logger.info(" - 시작 5초 후·이후 10분마다 당일 누락 스케줄 복구")
-    logger.info(" - 매월 25일 10:00 공휴일 업데이트")
-    logger.info(" - 매일 20:00 휴장일 안내")
+    logger.info(" - 매일 10:00 휴장 여부 확인·매월 25일 공휴일 업데이트")
