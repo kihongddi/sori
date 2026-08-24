@@ -2,6 +2,48 @@
 
 ---
 
+## 2026-08-24
+
+### 토스 API·사용자 직접 매매 원칙을 AGENTS.md에 최신화
+
+**변경 파일 목록**
+- `AGENTS.md` - A·D·E 실제 사용 경로 재점검 표시, 토스·키움 데이터 경로와 토스 주문/체결 조회 현황 추가, 사용자 직접 매매 원칙과 V2·V3 우선 목표 반영.
+- `devlog.md`
+
+**변경 이유 (왜)**
+- 기존 문서는 국내 주식 데이터가 키움 우선인 것으로 적혀 있었지만 실제 `stock/data.py`는 설정 시 토스 Open API를 먼저 사용하고 실패하면 키움·기존 소스로 대체한다.
+- `stock/toss_api.py`, `stock/toss_order_tracker.py`, `stock/trade_review.py`와 `news/scheduler.py`에는 토스 시세·분봉·계좌·주문/체결 조회와 추천 종목 체결 추적 경로가 구현되어 있어 미구현 설명을 최신 코드와 맞출 필요가 있었다.
+- 실제 매매는 앞으로도 사용자가 직접 수행하고 SORI는 데이터 조회·추천·복기만 담당한다는 영구 원칙을 명확히 했다.
+- A 뉴스 수집, D AI 정리, E 뉴스/감성 분석은 문서의 운영 완료 표시를 그대로 확정하지 않고 이후 실제 호출과 결과 사용 경로를 다시 점검하도록 상태를 바꿨다.
+
+**리스크/롤백 포인트**
+- 이번 변경은 작업 지침 문서만 수정하며 프로그램 실행, Telegram DM, 추천 결과, 데이터와 주문 기능은 바꾸지 않는다.
+- `stock/kiwoom_api.py`에 남아 있는 과거 주문 함수는 이번 작업에서 삭제하지 않았다. 실제 삭제는 stock 폴더 점검에서 호출 관계와 영향 범위를 확인한 뒤 사용자 지시에 따라 별도로 진행해야 한다.
+- 토스 공식 주문·체결 추적의 실제 운영 누락률과 A·D·E의 정상 사용 여부는 아직 확정하지 않았으므로 `재점검 필요`로 표시했다.
+- 롤백은 `AGENTS.md`의 프로젝트 방향, 로드맵 A·D·E 상태, 2번·4번 파트, 파일 구조, 금지사항, 미완료 이슈 문구를 이전 내용으로 되돌리면 된다.
+- 기존 사용자 변경 파일 `data/backtest_compare_2025-01-01_2026-05-20.*`, `sori-program-guide-local.html`은 이번 커밋 대상에서 제외한다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest tests/test_toss_api.py tests/test_toss_order_tracker.py tests/test_trade_review.py tests/test_stock_data_nxt.py -q
+# 22 passed
+py -X utf8 -m pytest -q
+# 246 passed
+py -X utf8 main.py --test
+# 뉴스 DB 18,077건 확인 후 테스트 완료
+Test-Path로 AGENTS.md 신규 참조 경로 확인
+# 5개 경로 모두 존재
+git diff --check -- AGENTS.md devlog.md
+# 통과
+```
+
+**Handoff**
+- **Done**: 사용자의 다섯 댓글에 따라 A·D·E 재점검 표시, 토스 API 추가, 데이터·체결 조회 현황 최신화, 실제 주문 운영 문구 삭제와 사용자 직접 매매 원칙 반영을 완료했다.
+- **Not done**: A·D·E 전체 코드 감사, 토스 운영 로그 검증, 키움 과거 주문 함수 삭제, 실행 중 봇 재시작은 하지 않았다.
+- **Next top 3**: `sori-program-guide-local.html` 구조 점검 / 순서에 따라 A·D·E 실제 사용 경로 확인 / stock 단계에서 주문 함수 호출 관계와 안전한 삭제 범위 확정.
+
+---
+
 ## 2026-08-22
 
 ### 최소 1종목 기준·75/80점 컷 비교와 세 번째 그림자 추가
