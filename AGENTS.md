@@ -43,7 +43,6 @@ SORI는 사용자가 직접 매매할 종목을 고르는 데 필요한 수치, 
 - `telegram_bot/`: 명령어와 메시지 전송
 - `utils/`: AI 설명과 거래일 계산
 - `tests/`: 자동 오류 검사
-- `docs/program-guide.md`: 사용자용 프로그램 안내
 
 ## 실행과 검사
 
