@@ -69,6 +69,7 @@ def _find_sori_process_ids() -> list[int]:
         pass
     root_ps = str(_SORI_ROOT).replace("'", "''")
     command = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
         f"$root = '{root_ps}'; $claimedPid = {claimed_pid}; "
         "Get-CimInstance Win32_Process "
         "| Where-Object { $_.Name -in @('python.exe','pythonw.exe') -and "
@@ -84,6 +85,8 @@ def _find_sori_process_ids() -> list[int]:
             ["powershell", "-NoProfile", "-Command", command],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except OSError as exc:
@@ -128,7 +131,6 @@ def _prepare_single_instance(*, replace: bool) -> bool:
         result = subprocess.run(
             ["taskkill", "/F", "/PID", str(pid)],
             capture_output=True,
-            text=True,
             check=False,
         )
         if result.returncode != 0:
