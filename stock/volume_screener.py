@@ -4,9 +4,8 @@
 # 흐름:
 #   1. ka10023 (거래량급증) → 상위 30개 종목
 #   2. ka10024 (거래량갱신) → 추가 종목
-#   3. 뉴스 필터 → "뉴스 없는데 거래량 폭발" 종목만
-#   4. 호가잔량 필터 → 매수잔량 > 매도잔량 2배
-#   5. 텔레그램 속보
+#   3. 호가잔량 필터 → 매수잔량 우위 종목
+#   4. 텔레그램 보고서
 
 import logging
 from stock import kiwoom_api as kw
@@ -110,23 +109,6 @@ def scan_volume_record(market: str = "000", cycle: str = "5", qty_tp: str = "5",
     return results
 
 
-def filter_no_news(candidates: list[dict], hours: int = 1) -> list[dict]:
-    """뉴스 없는 종목만 필터링."""
-    from news.news_db import search_company_news
-    results = []
-    for c in candidates:
-        try:
-            news = search_company_news(c.get("code", ""), c["name"], limit=3)
-            if not news:
-                c["news_flag"] = "none"
-                results.append(c)
-            else:
-                c["news_flag"] = "exist"
-        except Exception:
-            results.append(c)
-    return results
-
-
 def filter_strong_buy_ratio(candidates: list[dict], min_ratio: float = 65.0) -> list[dict]:
     """매수호가잔량 우위 필터링 (ka10004 호가잔량 조회)."""
     if not _kiwoom_ready("호가잔량 조회"):
@@ -157,17 +139,14 @@ def scan_and_report(top_n: int = 10) -> str:
     if not raw:
         return "📭 거래량 급증 종목 없음 (실제 데이터 없음)"
 
-    # 뉴스 無 필터
-    no_news = filter_no_news(raw)
     # 호가잔량 우위 필터
-    strong_buy = filter_strong_buy_ratio(no_news)
+    strong_buy = filter_strong_buy_ratio(raw)
 
     lines = [f"📊 <b>거래량 급증 속보</b> (스캔 {len(raw)}건 → 필터 후 {len(strong_buy)}건)\n"]
     for i, r in enumerate(strong_buy[:top_n], 1):
-        news_tag = " 🚫뉴스無" if r.get("news_flag") == "none" else ""
         lines.append(
             f"{i}. <b>{r['name']}</b>({r['code']}) | 현재가 {r['price']:,}원 ({r['change_pct']:+.1f}%)\n"
-            f"   거래량: {r['now_volume']:,} (전일 {r['prev_volume']:,}) | 급증율 {r['surge_ratio']:.0f}%{news_tag}\n"
+            f"   거래량: {r['now_volume']:,} (전일 {r['prev_volume']:,}) | 급증율 {r['surge_ratio']:.0f}%\n"
             f"   매수잔량비: {r.get('buy_ratio', 50):.0f}%"
         )
 

@@ -149,25 +149,6 @@ def _select_with_theme_diversify_by_score(pool: list[dict], top_n: int, score_fi
     return selected
 
 
-def _bad_news(row: dict) -> bool:
-    joined = " ".join(str(x) for x in (row.get("risk_warnings") or []))
-    joined += " " + " ".join(str(x) for x in (row.get("news_issues") or []))
-    return any(
-        token in joined
-        for token in (
-            "악재",
-            "유상증자",
-            "유증",
-            "소송",
-            "상장폐지",
-            "횡령",
-            "배임",
-            "적자",
-            "파산",
-        )
-    )
-
-
 @lru_cache(maxsize=4096)
 def _cached_is_nxt_eligible(code: str) -> bool:
     try:
@@ -318,8 +299,6 @@ def _mixed_main_decision(row: dict, params: dict | None = None, *, rec_date: dat
         blockers.append(f"嫄곕옒??遺議?({volume_ratio:.2g}諛?)")
     if inv_foreign < 0 and inv_inst < 0:
         blockers.append("?몄씤+湲곌? ?숈떆留ㅻ룄")
-    if _bad_news(item):
-        blockers.append("?낆옱 ?댁뒪")
     if "데이터" in overnight_verdict:
         blockers.append("기술 데이터 부족")
 
@@ -388,8 +367,6 @@ def _mixed_diversification_decision(item: dict, params: dict | None = None, *, r
         blockers.append(f"거래대금 부족 ({trading_value // 100_000_000}억)")
     if volume_ratio < min_volume:
         blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
-    if _bad_news(item):
-        blockers.append("악재 뉴스")
     if "데이터" in overnight_verdict:
         blockers.append("기술 데이터 부족")
 
@@ -439,8 +416,6 @@ def _old_main_decision(row: dict) -> tuple[bool, str, list[str]]:
         blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
     if inv_foreign < 0 and inv_inst < 0:
         blockers.append("외인+기관 동시매도")
-    if _bad_news(row):
-        blockers.append("악재 뉴스")
     if overnight_verdict == "데이터 부족":
         blockers.append("기술 데이터 부족")
 
@@ -485,8 +460,6 @@ def _old_fallback_main_decision(row: dict) -> tuple[bool, list[str]]:
         blockers.append(f"당일 +{stock_gain:.1f}% 과열")
     if trading_value < MIN_TRADING_VALUE:
         blockers.append(f"거래대금 부족 ({trading_value // 100_000_000}억)")
-    if _bad_news(row):
-        blockers.append("악재 뉴스")
     if overnight_verdict == "데이터 부족":
         blockers.append("기술 데이터 부족")
     if score_total < OLD_MAIN_FALLBACK_SCORE_THRESHOLD:
@@ -539,8 +512,6 @@ def _new_main_decision(row: dict) -> tuple[bool, str, list[str]]:
         blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
     if inv_foreign < 0 and inv_inst < 0:
         blockers.append("외인+기관 동시매도")
-    if _bad_news(row):
-        blockers.append("악재 뉴스")
     if overnight_verdict == "데이터 부족":
         blockers.append("기술 데이터 부족")
 

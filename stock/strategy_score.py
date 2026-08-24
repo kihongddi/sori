@@ -1,69 +1,36 @@
-# Optimized on 2026-01-01~2026-05-20 strict T+1 intraday simulation.
-# Positive components can add up to 80 points; risk is a separate penalty up to -20.
-BASE_WEIGHTS = {
-    "news": 0.0,
-    "flow": 25.0,
-    "quant": 5.0,
-    "theme": 50.0,
-}
+"""V2 참고 점수표: 수급·퀀트·테마·가격 위험만 계산한다."""
+
+BASE_WEIGHTS = {"flow": 25.0, "quant": 5.0, "theme": 50.0}
 RISK_WEIGHT = 20.0
 OPTIMIZED_WEIGHTS = {**BASE_WEIGHTS, "risk": RISK_WEIGHT}
-
-NEGATIVE_KEYWORDS = {
-    "유상증자", "유증", "소송", "압수수색", "적자", "부도",
-    "배임", "횡령", "감사의견", "상장폐지", "회생", "파산",
-}
-POSITIVE_KEYWORDS = {
-    "수주", "호재", "계약", "실적개선", "상향", "승인", "돌파", "흑자",
-}
 
 
 def normalize_weights(adaptive: dict | None = None) -> dict:
     adaptive = adaptive or {}
-    weighted = {}
-    for k, v in BASE_WEIGHTS.items():
-        weighted[k] = v * float(adaptive.get(k, 1.0) or 1.0)
+    weighted = {
+        key: value * float(adaptive.get(key, 1.0) or 1.0)
+        for key, value in BASE_WEIGHTS.items()
+    }
     weighted["risk"] = RISK_WEIGHT * float(adaptive.get("risk", 1.0) or 1.0)
     return weighted
 
 
-def detect_risk_keywords(text: str) -> list[str]:
-    hits = []
-    for kw in NEGATIVE_KEYWORDS:
-        if kw in text:
-            hits.append(kw)
-    return hits
-
-
-def score_factors(stock: dict, news_texts: list[str]) -> dict:
-    """
-    Return unweighted component factors for optimizer experiments.
-
-    Positive factors are 0..1. The risk factor is negative (0..-1), so a larger
-    risk weight penalizes risky candidates more strongly.
-    """
-    pos = 0
-    neg = 0
-    risk_hits = 0
-    for t in news_texts:
-        if any(k in t for k in POSITIVE_KEYWORDS):
-            pos += 1
-        if any(k in t for k in NEGATIVE_KEYWORDS):
-            neg += 1
-            risk_hits += 1
-
-    news_factor = max(0.0, min(1.0, ((pos - neg + 2) / 4.0)))
-
-    vr = float(stock.get("volume_ratio20", 0) or 0)
-    ex = float(stock.get("execution_strength", 50) or 50)
-    invf = float(stock.get("inv_foreign", 0) or 0)
-    invi = float(stock.get("inv_inst", 0) or 0)
-    flow_factor = min(1.0, vr / 3.0) * 0.45 + min(1.0, ex / 100.0) * 0.35 + (0.2 if (invf > 0 and invi > 0) else 0.08 if (invf > 0 or invi > 0) else 0.0)
-    flow_factor = max(0.0, min(1.0, flow_factor))
+def score_factors(stock: dict) -> dict:
+    """최적화에 쓰는 가중치 적용 전 요인을 반환한다."""
+    volume_ratio = float(stock.get("volume_ratio20", 0) or 0)
+    strength = float(stock.get("execution_strength", 50) or 50)
+    foreign = float(stock.get("inv_foreign", 0) or 0)
+    institution = float(stock.get("inv_inst", 0) or 0)
+    flow = (
+        min(1.0, volume_ratio / 3.0) * 0.45
+        + min(1.0, strength / 100.0) * 0.35
+        + (0.2 if foreign > 0 and institution > 0 else 0.08 if foreign > 0 or institution > 0 else 0.0)
+    )
+    flow = max(0.0, min(1.0, flow))
 
     overnight_score = stock.get("overnight_score")
     if overnight_score is not None:
-        quant_factor = max(0.0, min(1.0, float(overnight_score or 0) / 100.0))
+        quant = max(0.0, min(1.0, float(overnight_score or 0) / 100.0))
     else:
         rsi = float(stock.get("rsi", 50) or 50)
         above_ma5 = 1.0 if stock.get("above_ma5", True) else 0.0
@@ -75,86 +42,57 @@ def score_factors(stock: dict, news_texts: list[str]) -> dict:
             rsi_factor = 0.55
         else:
             rsi_factor = 0.35
-        quant_factor = rsi_factor * 0.7 + above_ma5 * 0.3
-    quant_factor = max(0.0, min(1.0, quant_factor))
+        quant = rsi_factor * 0.7 + above_ma5 * 0.3
+    quant = max(0.0, min(1.0, quant))
 
-    theme_diff = float(stock.get("theme_diff", 0) or 0)
+    theme_diff = min(float(stock.get("theme_diff", 0) or 0), 4.0)
     stock_diff = float(stock.get("stock_diff", 0) or 0)
     catchup_gap = float(stock.get("catchup_gap", 0) or 0)
-    capped_theme_diff = min(theme_diff, 4.0)
-    theme_factor = (
-        min(1.0, max(0.0, capped_theme_diff / 6.0)) * 0.35
+    theme = (
+        min(1.0, max(0.0, theme_diff / 6.0)) * 0.35
         + min(1.0, max(0.0, stock_diff / 8.0)) * 0.35
         + min(1.0, max(0.0, catchup_gap / 8.0)) * 0.30
     )
-    theme_factor = max(0.0, min(1.0, theme_factor))
+    theme = max(0.0, min(1.0, theme))
 
-    risk_points = 0.0
-    if risk_hits >= 2:
-        risk_points -= 12
-    elif risk_hits == 1:
-        risk_points -= 6
-    if float(stock.get("stock_diff", 0) or 0) >= 20:
-        risk_points -= 3
-    risk_points = max(-15.0, risk_points)
-
+    risk_points = -3.0 if stock_diff >= 20 else 0.0
     return {
-        "news": round(news_factor, 6),
-        "flow": round(flow_factor, 6),
-        "quant": round(quant_factor, 6),
-        "theme": round(theme_factor, 6),
+        "flow": round(flow, 6),
+        "quant": round(quant, 6),
+        "theme": round(theme, 6),
         "risk": round(risk_points / 15.0, 6),
-        "risk_points": round(risk_points, 4),
-        "news_count": len(news_texts),
-        "positive_news_hits": pos,
-        "negative_news_hits": neg,
+        "risk_points": risk_points,
     }
 
 
 def score_from_factors(factors: dict, weights: dict) -> float:
-    """Calculate an optimizer score from raw factors and direct 0..100 weights."""
-    total = 0.0
-    for key in ("news", "flow", "quant", "theme", "risk"):
-        total += float(factors.get(key, 0.0) or 0.0) * float(weights.get(key, 0.0) or 0.0)
-    return round(total, 6)
+    return round(sum(
+        float(factors.get(key, 0.0) or 0.0) * float(weights.get(key, 0.0) or 0.0)
+        for key in ("flow", "quant", "theme", "risk")
+    ), 6)
 
 
-def score_stock_with_weights(stock: dict, news_texts: list[str], weights: dict) -> dict:
-    factors = score_factors(stock, news_texts)
+def score_stock_with_weights(stock: dict, weights: dict) -> dict:
+    factors = score_factors(stock)
     return {
         "total": round(score_from_factors(factors, weights), 4),
-        "weights": {k: float(weights.get(k, 0.0) or 0.0) for k in ("news", "flow", "quant", "theme", "risk")},
+        "weights": {key: float(weights.get(key, 0.0) or 0.0) for key in ("flow", "quant", "theme", "risk")},
         "factors": factors,
-        "news_count": factors.get("news_count", 0),
     }
 
 
-def score_stock(stock: dict, news_texts: list[str], adaptive: dict | None = None) -> dict:
-    """
-    종목 공통 스코어 계산.
-    total = 뉴스 + 수급 + 퀀트 + 테마 + 리스크패널티
-    """
-    w = normalize_weights(adaptive)
-    factors = score_factors(stock, news_texts)
-    news_score = max(0.0, min(w["news"], w["news"] * factors["news"]))
-    flow_score = max(0.0, min(w["flow"], w["flow"] * factors["flow"]))
-    quant_score = max(0.0, min(w["quant"], w["quant"] * factors["quant"]))
-    theme_score = max(0.0, min(w["theme"], w["theme"] * factors["theme"]))
-    risk = max(-w["risk"], min(0.0, w["risk"] * factors["risk"]))
-
-    total = round(news_score + flow_score + quant_score + theme_score + risk, 1)
+def score_stock(stock: dict, adaptive: dict | None = None) -> dict:
+    weights = normalize_weights(adaptive)
+    factors = score_factors(stock)
+    components = {
+        key: max(0.0, min(weights[key], weights[key] * factors[key]))
+        for key in ("flow", "quant", "theme")
+    }
+    risk = max(-weights["risk"], min(0.0, weights["risk"] * factors["risk"]))
     return {
-        "total": total,
-        "news": round(news_score, 1),
-        "flow": round(flow_score, 1),
-        "quant": round(quant_score, 1),
-        "theme": round(theme_score, 1),
+        "total": round(sum(components.values()) + risk, 1),
+        **{key: round(value, 1) for key, value in components.items()},
         "risk": round(risk, 1),
-        "weights": {k: round(float(w.get(k, 0.0) or 0.0), 4) for k in ("news", "flow", "quant", "theme", "risk")},
+        "weights": {key: round(float(weights[key]), 4) for key in ("flow", "quant", "theme", "risk")},
         "factors": factors,
-        "news_count": len(news_texts),
     }
-
-
-def issues_to_news_texts(issues: list[str]) -> list[str]:
-    return [str(x) for x in (issues or []) if str(x).strip()]

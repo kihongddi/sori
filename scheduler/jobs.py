@@ -1,13 +1,11 @@
-# scheduler.py
-# 자동 스케줄 관리 — 평일만 실행 (주말 휴장)
+# jobs.py
+# 추천·성과·휴장일 자동 스케줄
 #
 # 타임라인 (월~금):
-#   07:00 — 아침 뉴스 요약 (밤새 텔레그램 채널 뉴스 요약, raw 전송 없음)
-#            ※ 월요일은 금~일 주말 뉴스 포함
 #   12:00 — 어제 추천 피드백 (종목별 상세 + 학습)
 #            ※ 월요일은 금요일 추천 기준 (주말 건너뜀)
-#   14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음, 15:00 스크리너에서 활용)
-#   15:00 — 오버나이트 스윙 종목 추천 (테마 뉴스 수집 → 스크리닝 → AI 분석)
+#   15:00 — 오버나이트 추천
+#   20:00 — 추천 상세 점검·월말 보고
 
 import asyncio
 import html
@@ -19,16 +17,13 @@ from datetime import time, datetime, timedelta
 from functools import lru_cache, partial
 from typing import Callable
 from telegram.ext import ContextTypes
-from news.ops_guardrails import ops_inc as _ops_inc
-from news.realtime_alerts import REALTIME_INTERVAL_SECONDS, job_realtime_alerts
-from news.scheduler_state import is_month_end_kst as _is_month_end_kst
-from news.scheduler_state import load_daily_recommendations as _load_daily_recommendations
-from news.scheduler_state import load_monthly_report_state as _load_monthly_report_state
-from news.scheduler_state import record_job_run as _record_job_run
-from news.scheduler_state import save_monthly_report_state as _save_monthly_report_state
-from news.scheduler_state import save_today_filter_audit as _save_today_filter_audit
-from news.scheduler_state import save_today_recommendations as _save_today_recommendations
-from news.summarizer import summarize_catchup
+from scheduler.state import is_month_end_kst as _is_month_end_kst
+from scheduler.state import load_daily_recommendations as _load_daily_recommendations
+from scheduler.state import load_monthly_report_state as _load_monthly_report_state
+from scheduler.state import record_job_run as _record_job_run
+from scheduler.state import save_monthly_report_state as _save_monthly_report_state
+from scheduler.state import save_today_filter_audit as _save_today_filter_audit
+from scheduler.state import save_today_recommendations as _save_today_recommendations
 from telegram_bot.sender import send_message, send_message_ok, send_status_alert
 from utils.market_calendar import is_market_day
 from utils.ai_output_guard import has_prompt_draft_artifacts
@@ -52,11 +47,6 @@ _SWING_DM_BUILD_GAP_SEC = _env_float(
     "SORI_SWING_DM_BUILD_GAP_SEC",
     _env_float("SORI_SWING_DM_SEND_GAP_SEC", 30.0),
 )
-
-# Archived on 2026-06-09: keep job_morning_review available, but do not
-# schedule or catch it up until the user wants the morning news report back.
-ENABLE_MORNING_NEWS_REPORT = False
-
 
 def _run_sync(func, *args):
     """동기 함수를 executor에서 실행 (이벤트 루프 블로킹 방지)."""
@@ -257,27 +247,6 @@ def _fmt_seed_pct(value: object) -> str:
     if abs(pct - round(pct)) < 0.05:
         return f"{pct:.0f}%"
     return f"{pct:.1f}%"
-
-
-def _news_policy_text(item: dict) -> str:
-    score = item.get("score_breakdown") or {}
-    weights = score.get("weights") if isinstance(score, dict) else {}
-    factors = score.get("factors") if isinstance(score, dict) else {}
-    news_weight = _optional_float((weights or {}).get("news")) if isinstance(weights, dict) else None
-    news_score = _optional_float(score.get("news")) if isinstance(score, dict) else None
-    neg_hits = int(_to_float((factors or {}).get("negative_news_hits"), 0.0)) if isinstance(factors, dict) else 0
-    news_count = int(_to_float(score.get("news_count") or item.get("news_count") or len(item.get("news_issues") or []), 0.0))
-
-    if news_weight is None:
-        news_weight = 0.0
-    if news_score is None:
-        news_score = 0.0
-
-    if neg_hits > 0 or any("악재" in str(x) for x in (item.get("risk_warnings") or [])):
-        return f"점수 가산 {news_score:.0f}점 / 악재 {max(1, neg_hits)}건은 리스크로만 확인"
-    if news_count > 0:
-        return f"점수 가산 {news_score:.0f}점 / 뉴스 {news_count}건은 참고만, 악재 여부만 확인"
-    return f"점수 가산 {news_score:.0f}점 / 뉴스 없음 또는 미확인"
 
 
 def _fmt_signed_qty(value: object) -> str:
@@ -500,7 +469,7 @@ def _format_saved_swing_recommendations_summary(
     lines.append("")
 
     if not items:
-        lines.append("저장된 승인 추천이 없습니다. DB·JSON 저장 상태를 확인해 주세요.")
+        lines.append("저장된 추천이 없습니다. DB·JSON 저장 상태를 확인해 주세요.")
         return "\n".join(lines)
 
     allocation_map = _seed_allocation_map(items)
@@ -533,9 +502,9 @@ def _format_saved_swing_recommendation_item_message(
 
 async def resend_saved_swing_recommendations(rec_date_iso: str | None = None) -> bool:
     """
-    저장된 15시 승인 추천을 안전하게 재전송한다.
+    저장된 15시 추천을 안전하게 재전송한다.
     사용 예:
-      py -c "import asyncio; from news.scheduler import resend_saved_swing_recommendations; asyncio.run(resend_saved_swing_recommendations('2026-05-27'))"
+      py -c "import asyncio; from scheduler.jobs import resend_saved_swing_recommendations; asyncio.run(resend_saved_swing_recommendations('2026-05-27'))"
     """
     rec_date_iso = rec_date_iso or datetime.now(tz=_KST).strftime("%Y-%m-%d")
     store = _load_daily_recommendations()
@@ -573,90 +542,6 @@ async def resend_saved_swing_recommendations(rec_date_iso: str | None = None) ->
             state=state,
         )) and ok_all
     return ok_all
-
-
-def _swing_ai_body_for_verdict(full_report: str) -> str:
-    """
-    analyze_swing()이 AI 답변 앞에 붙이는 📈 종목 카드(요약)를 제외하고,
-    '오버나이트 진입 판단'이 나오는 줄부터 끝까지만 반환한다.
-    (보류 근거 추출·키워드 검사·승인 요약이 카드 줄에 묶이지 않게 함)
-    """
-    text = str(full_report or "").strip()
-    if not text:
-        return ""
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        if "오버나이트 진입 판단" in line:
-            return "\n".join(lines[i:]).strip()
-    return text
-
-
-def _parse_swing_entry_verdict(report: str) -> str:
-    """
-    AI 리포트 첫 판정 줄만 읽어 buy/hold/risk/unknown 으로 변환한다.
-    본문에 '위험'이라는 단어가 있어도 첫 줄이 '매수 적합'이면 승인 후보로 둔다.
-    """
-    body = _swing_ai_body_for_verdict(report)
-    if not body:
-        return "unknown"
-
-    verdict_re = re.compile(
-        r"^\s*(?:[-*•#]+\s*)?오버나이트\s+진입\s+판단\s*:\s*"
-        r"(매수\s*적합|보류|위험|매수\s*부적합|진입\s*부적합)"
-    )
-    for raw_line in body.splitlines():
-        line = re.sub(r"<[^>]*>", "", raw_line).strip()
-        if not line:
-            continue
-        match = verdict_re.match(line)
-        if not match:
-            continue
-        verdict_text = re.sub(r"\s+", " ", match.group(1)).strip()
-        if verdict_text == "매수 적합":
-            return "buy"
-        if verdict_text in {"보류", "매수 부적합", "진입 부적합"}:
-            return "hold"
-        if verdict_text == "위험":
-            return "risk"
-    return "unknown"
-
-
-def _is_swing_ai_rejected(report: str) -> bool:
-    """정확한 매수 적합 형식만 승인하고 보류/위험/형식오류는 제외한다."""
-    return _parse_swing_entry_verdict(report) != "buy"
-
-
-def _extract_reject_reason(report: str) -> str:
-    """
-    AI 보류 판단 시 '판단 근거' 섹션을 추출.
-    첫 줄(판단 선언) + 섹션 1 내용(근거 서술)을 합쳐서 반환.
-    호출 전에 _swing_ai_body_for_verdict()로 카드 헤더를 제거한 문자열을 넣는 것을 권장.
-    """
-    if not report:
-        return "AI 판정: 보류 (상세 이유 없음)"
-
-    lines = report.splitlines()
-    verdict_line = next((l for l in lines if l.strip()), "오버나이트 진입 판단: 보류")
-
-    body_lines = []
-    in_section1 = False
-    for line in lines[1:]:
-        stripped = line.strip()
-        if stripped.startswith("1.") and "판단" in stripped:
-            in_section1 = True
-            continue
-        if in_section1:
-            if (stripped.startswith("2.") or
-                    stripped.startswith("##") or
-                    stripped.startswith("---")):
-                break
-            if stripped:
-                body_lines.append(stripped)
-            if len(body_lines) >= 8:
-                break
-
-    reason_body = "\n".join(body_lines) if body_lines else report[len(verdict_line):500].strip()
-    return f"{verdict_line}\n\n{reason_body}" if reason_body else verdict_line
 
 
 _PROMPT_LEAK_PATTERNS = (
@@ -743,14 +628,12 @@ def _strip_prompt_leak_lines(text: str) -> str:
 
 
 _COMPACT_SECTION_HEADINGS = {
-    "오버나이트 진입 판단",
+    "선정 근거",
     "테마 모멘텀",
     "단기 기술 분석",
     "거래량/체결강도 해석",
     "거래량 체결강도 해석",
     "매매 전략",
-    "뉴스/이슈 연결",
-    "뉴스 이슈 연결",
     "리스크 요인",
 }
 
@@ -828,7 +711,7 @@ def _compact_swing_report(raw_report: str) -> str:
     verdict = _short_complete_dm_line(
         lines[0],
         max_chars=120,
-        fallback="오버나이트 진입 판단: 보류",
+        fallback="선정 근거: 계산된 수치를 확인하세요",
     )
     points: list[str] = []
     for ln in lines[1:]:
@@ -846,132 +729,6 @@ def _compact_swing_report(raw_report: str) -> str:
     else:
         body = "• 핵심 근거 요약 생성 실패"
     return f"{verdict}\n{body}"
-
-
-def _compact_swing_reject_reason(raw_reason: str) -> str:
-    """15시 AI 보류 사유 압축. 내부 지시문 누출 줄은 제거한다."""
-    had_artifact = _has_model_artifact_text(raw_reason)
-    text = _strip_prompt_leak_lines(raw_reason)
-    if not text:
-        return "AI 보류 사유 오염 감지: 상세 원문은 전송하지 않았습니다." if had_artifact else "AI 보류 사유 요약 생성 실패"
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return "AI 보류 사유 요약 생성 실패"
-    head = _short_complete_dm_line(
-        lines[0],
-        max_chars=120,
-        fallback="오버나이트 진입 판단: 보류",
-    )
-    points: list[str] = []
-    for ln in lines[1:]:
-        clean = _compact_point_from_line(ln)
-        if not clean:
-            continue
-        points.append(clean)
-        if len(points) >= 3:
-            break
-    if points:
-        body = "\n".join(f"• {p}" for p in points)
-    elif had_artifact:
-        body = "• AI 보류 사유 오염 감지: 상세 원문은 전송하지 않았습니다."
-    else:
-        body = "• 상세 사유 없음"
-    return f"{head}\n{body}"
-
-
-async def job_morning_review(context: ContextTypes.DEFAULT_TYPE):
-    """
-    매일 07:00 — 아침 뉴스 요약
-    밤새(어제 15:00 이후) 텔레그램 채널에서 수집된 뉴스를 AI 요약 후 전송.
-    raw 뉴스 전송 없음 — 요약본만.
-    ※ 백테스트/피드백은 12:00 job으로 분리됨.
-    """
-    if not is_market_day(datetime.now(tz=_KST)):
-        logger.info("휴장일 — job_morning_review skip")
-        return
-    logger.info("[로컬] job_morning_review 시작")
-    try:
-        if not await _run_sync(send_message_ok, "🌅 아침 브리핑"):
-            logger.error("🌅 아침 브리핑 미전달 — job_state 미기록(이후 catch-up에서 재시도)")
-            return
-
-        from news.news_db import get_news_since
-
-        now = datetime.now(tz=_KST)
-        is_monday = now.weekday() == 0
-
-        if is_monday:
-            # 월요일: 금요일 15:00 이후 ~ 지금 (주말 동안 쌓인 것)
-            news = await _run_sync(get_news_since, 3, 200, 15)
-            news_label = "주말 뉴스 요약 (금~일)"
-        else:
-            # 화~금: 어제 15:00 이후 ~ 지금 (약 16시간)
-            news = await _run_sync(get_news_since, 1, 100, 15)
-            news_label = "밤새 뉴스 요약"
-
-        if news:
-            texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
-            if texts:
-                summary = await _run_sync(summarize_catchup, texts)
-                if summary:
-                    if not await _send_with_plain_fallback(
-                        f"📰 <b>[{news_label}]</b> {len(texts)}건\n\n{summary}",
-                        label="07:00 morning news",
-                    ):
-                        logger.error("아침 뉴스 본문 미전달 — job_state 미기록")
-                        return
-                else:
-                    from telegram_bot.sender import send_error_alert
-                    await _run_sync(send_error_alert, "아침 뉴스 AI 요약 실패",
-                                    Exception("summarize_catchup 반환값 없음"))
-                    return
-
-                # 전날 추천 종목이 뉴스에 언급되었는지 체크
-                try:
-                    from stock.backtest import get_recommendations_by_date
-                    yesterday = (datetime.now(tz=_KST) - timedelta(days=1)).date()
-                    recs = await _run_sync(get_recommendations_by_date, yesterday)
-                    if recs:
-                        matched = []
-                        for r in recs:
-                            name = r["name"]
-                            theme = r["theme"]
-                            for t in texts:
-                                if name in t or (theme and theme in t):
-                                    tag = r.get("market_tag", "[KRX]")
-                                    matched.append(f"• {tag} {name}" + (f" (테마: {theme})" if theme else ""))
-                                    break
-                        if matched:
-                            if not await _run_sync(
-                                send_message_ok,
-                                f"🔔 <b>[전날 추천 종목 뉴스 언급]</b>\n" + "\n".join(matched),
-                            ):
-                                logger.error("추천 언급 안내 미전달 — job_state 미기록")
-                                return
-                except Exception:
-                    pass
-            else:
-                if not await _run_sync(
-                    send_message_ok,
-                    "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"
-                    "채널 리더(channel_reader.py)가 실행 중인지 확인 필요",
-                ):
-                    logger.error("뉴스 없음 안내 미전달 — job_state 미기록")
-                    return
-        else:
-            if not await _run_sync(
-                send_message_ok,
-                "📰 <b>[아침 뉴스]</b> 수집된 뉴스 없음\n"
-                "채널 리더(channel_reader.py)가 실행 중인지 확인 필요",
-            ):
-                logger.error("뉴스 없음 안내 미전달 — job_state 미기록")
-                return
-
-        _record_job_run("job_morning_review")
-    except Exception as e:
-        import traceback
-        from telegram_bot.sender import send_error_alert
-        await _run_sync(send_error_alert, "07:00 아침 뉴스 요약 오류", e, traceback.format_exc()[-600:])
 
 
 async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
@@ -1120,38 +877,11 @@ async def resend_noon_feedback_for_rec_date(
     return ok_all
 
 
-async def job_news_digest(context: ContextTypes.DEFAULT_TYPE):
-    """
-    매일 14:50 — 뉴스 다이제스트 내부 빌드 (메시지 전송 없음).
-    15:00 스크리너의 뉴스 감성 분석(호재/악재)에 활용됨.
-    """
-    if not is_market_day(datetime.now(tz=_KST)):
-        logger.info("휴장일 — job_news_digest skip")
-        return
-    logger.info("[로컬] job_news_digest 시작")
-    try:
-        from news.digest import build_daily_digest
-        await _run_sync(build_daily_digest)
-        logger.info("뉴스 다이제스트 빌드 완료 (15:00 스크리너에서 활용)")
-    except Exception as e:
-        import traceback
-        from telegram_bot.sender import send_error_alert
-        await _run_sync(send_error_alert, "14:50 뉴스 다이제스트 빌드 오류", e, traceback.format_exc()[-400:])
-    finally:
-        _record_job_run("job_news_digest")
-
-
 async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     """
     매일 15:00 — 오버나이트 스윙 종목 추천.
 
-    흐름:
-      1. 뉴스 다이제스트 확인 (14:50에 생성됨)
-      2. 핀업 → 오늘 상승 테마 목록 수집
-      3. 테마 구성 종목 수집
-      4. 거래대금/거래량/체결강도/수급/뉴스로 스크리닝
-      5. AI 분석 → 종목별 단기 매매 리포트
-      6. 텔레그램 전송
+    흐름: 테마·가격 후보 수집 → 규칙 스크리닝 → 설명문 작성 → 기록·전송.
     """
     if not is_market_day(datetime.now(tz=_KST)):
         logger.info("휴장일 — job_swing_recommendation skip")
@@ -1189,14 +919,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        # 초기 운영에서 과민 경고를 줄이기 위해 임계치를 완화.
-        DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD = 0.15
-        NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD = 0.10
-        NEWS_STALE_ALERT_SEC = 30 * 60
-
         # 1. 테마 목록 + 구성 종목 수집
         from stock.theme_mapper import get_broad_swing_candidates, get_rising_themes
-        from news.digest import get_digest_metrics
         themes = await loop.run_in_executor(
             None, lambda: get_rising_themes(min_diff=3.0, limit=5)
         )
@@ -1235,57 +959,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             await _send_15m_dm(_alert, label="15:00 no theme alert")
             return
 
-        # 2. 오늘 상승 테마 뉴스를 먼저 수집하고 digest를 재생성해야
-        #    15:00 스크리너의 news_issues 반영률이 실제에 가깝게 나온다.
-        try:
-            from news.theme_news import collect_news_for_theme
-            from news.digest import build_daily_digest
-            counts = []
-            # 네이버 차단(403/429) 완화를 위해 동시 호출 대신 순차 수집
-            for t in themes:
-                kw = t.get("keyword", "")
-                if not kw:
-                    continue
-                c = await loop.run_in_executor(None, lambda k=kw: collect_news_for_theme(k, limit=8))
-                counts.append(c)
-                await asyncio.sleep(0.35)
-            total_theme_news = sum(c for c in counts if isinstance(c, int))
-            logger.info("테마 뉴스 수집 완료: %d건 → news_db", total_theme_news)
-            await loop.run_in_executor(None, build_daily_digest)
-        except Exception as _te:
-            _ops_inc("theme_news_collect_fail")
-            logger.warning("테마 뉴스 수집/리빌드 실패 (계속 진행): %s", _te)
-
-        try:
-            dm = await loop.run_in_executor(None, get_digest_metrics)
-            schema_mismatch = int(dm.get("schema_mismatch_count", 0) or 0)
-            if schema_mismatch > 0:
-                _ops_inc("digest_schema_mismatch", schema_mismatch)
-                await _run_sync(
-                    send_status_alert,
-                    "digest_schema_mismatch",
-                    (
-                        f"🧩 <b>[digest 스키마 경고]</b>\n"
-                        f"- 불일치 항목: {schema_mismatch}건\n"
-                        f"- digest 종목: {int(dm.get('digest_stock_count', 0) or 0)}건"
-                    ),
-                )
-            issues_ratio = float(dm.get("issues_nonempty_ratio", 0.0) or 0.0)
-            if issues_ratio < DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD:
-                _ops_inc("digest_empty_issues_alert")
-                await _run_sync(
-                    send_status_alert,
-                    "digest_empty_issues_ratio",
-                    (
-                        f"🧪 <b>[digest 품질 저하]</b>\n"
-                        f"- issues 비어있지 않은 비율: {issues_ratio:.1%}\n"
-                        f"- 임계치: {DIGEST_EMPTY_ISSUES_ALERT_THRESHOLD:.0%}"
-                    ),
-                )
-        except Exception as _dm_e:
-            logger.warning("digest 메트릭 가드 실패 (계속 진행): %s", _dm_e)
-
-        # 3. 스크리닝 (메인 + 위험 2-way)
+        # 2. 스크리닝 (메인 + 위험 2-way)
         from stock.screener import screen_stocks
         screen_started = _time_module.monotonic()
         buckets = await loop.run_in_executor(
@@ -1344,29 +1018,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-        try:
-            approved = list(main_stocks) + list(risk_stocks)
-            if approved:
-                nonempty = 0
-                for s in approved:
-                    issues = s.get("news_issues", [])
-                    if isinstance(issues, list) and len(issues) > 0:
-                        nonempty += 1
-                ratio = nonempty / len(approved)
-                if len(approved) >= 3 and ratio < NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD:
-                    _ops_inc("news_reflection_alert")
-                    await _run_sync(
-                        send_status_alert,
-                        "news_reflection_low",
-                        (
-                            f"🧭 <b>[뉴스 반영률 경고]</b>\n"
-                            f"- 승인 후보 뉴스 반영률: {ratio:.1%} ({nonempty}/{len(approved)})\n"
-                            f"- 임계치: {NEWS_ISSUES_NONEMPTY_ALERT_THRESHOLD:.0%}"
-                        ),
-                    )
-        except Exception as _nr_e:
-            logger.warning("뉴스 반영률 가드 실패 (계속 진행): %s", _nr_e)
-
         if not main_stocks and not risk_stocks:
             from stock.filter_audit import attach_delivery_result, format_filter_audit_message
 
@@ -1392,10 +1043,9 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 logger.warning("추천 DB 저장 확인 실패: %s", _db_e)
             filter_audit = attach_delivery_result(
                 filter_audit,
-                approved_main=0,
-                approved_risk=0,
-                ai_candidate_count=0,
-                held_count=0,
+                delivered_main=0,
+                delivered_risk=0,
+                candidate_count=0,
                 json_count=0,
                 db_record_ok_count=0,
                 db_date_count=db_date_count,
@@ -1407,44 +1057,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        # 3-1. 추천 종목별 뉴스 수집 → search_news(stock_name)로 찾을 수 있게
-        # 테마 뉴스만으론 종목명 검색 시 결과가 안 나오므로, 종목명으로 직접 수집
-        try:
-            from news.theme_news import collect_news_for_stock
-            stock_counts = []
-            # 종목명 뉴스도 순차 수집해 차단 가능성 감소
-            for s in main_stocks + risk_stocks:
-                name = s.get("name", "")
-                theme = s.get("theme", "")
-                if not name:
-                    continue
-                c = await loop.run_in_executor(
-                    None, lambda n=name, t=theme: collect_news_for_stock(n, t, limit=5)
-                )
-                stock_counts.append(c)
-                await asyncio.sleep(0.25)
-            logger.info("종목별 뉴스 수집 완료: %d건 → news_db", sum(c for c in stock_counts if isinstance(c, int)))
-        except Exception as _e:
-            _ops_inc("stock_news_collect_fail")
-            logger.warning("종목별 뉴스 수집 실패 (계속 진행): %s", _e)
-
-        try:
-            latest_age = await loop.run_in_executor(None, _get_latest_news_age_sec)
-            if latest_age is not None and latest_age > NEWS_STALE_ALERT_SEC:
-                _ops_inc("news_stale_alert")
-                await _run_sync(
-                    send_status_alert,
-                    "news_stale_guard",
-                    (
-                        f"⏱️ <b>[뉴스 신선도 경고]</b>\n"
-                        f"- 최신 뉴스 경과: {latest_age // 60}분\n"
-                        f"- 임계치: {NEWS_STALE_ALERT_SEC // 60}분"
-                    ),
-                )
-        except Exception as _age_e:
-            logger.warning("뉴스 신선도 가드 실패 (계속 진행): %s", _age_e)
-
-        # 4. 오늘 상승 테마 요약 헤더
+        # 3. 오늘 상승 테마 요약 헤더
         theme_summary = "\n".join(
             f"  #{t['rank']} {t['keyword']} <b>{t['diff']:+.1f}%</b>"
             for t in themes
@@ -1461,12 +1074,10 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         if not await _send_15m_dm(header, label="15:00 swing header"):
             logger.error("15:00 추천 헤더 전송 실패")
 
-        # 5. 종목별 AI 리포트 + "보류/위험" 판정 시 제거
+        # 4. 규칙으로 확정된 종목별 설명문 생성
         from stock.analyzer import analyze_swing
-        from news.news_db import search_company_news, search_news
-        from stock.backtest import record_held_candidate, record_recommendation
+        from stock.backtest import record_recommendation
         _analysis_cache: dict[str, str] = {}
-        held_reports: list[dict] = []
 
         async def _analyze_and_dispatch(
             stock,
@@ -1474,7 +1085,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             is_risk: bool = False,
             dispatch: Callable[[str], asyncio.Future] | None = None,
         ):
-            """AI 리포트 생성 + 보류 판정 체크 + 분배. 승인되면 True 반환."""
+            """선정 결과를 기록하고 설명문을 전송한다."""
             from telegram_bot.sender import send_error_alert
             stock_name = stock.get("name", "?")
             stock_code = stock.get("stock_code", "")
@@ -1498,12 +1109,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 """
                 return _compact_swing_report(raw_report)
 
-            def _compact_reject_reason(raw_reason: str) -> str:
-                """
-                보류 사유를 짧게 요약해 메시지 잘림 방지.
-                """
-                return _compact_swing_reject_reason(raw_reason)
-
             try:
                 # DM/AI/DB가 같은 숫자를 쓰도록: 당일 15:00 가격으로 고정 갱신
                 from stock.data import refresh_stock_price_snapshot_for_dispatch
@@ -1516,100 +1121,32 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         lock_dt=recommend_anchor_kst,
                     ),
                 )
-                # 종목명 + 테마명 동시 검색 → 관련 뉴스 풍부하게 수집
-                theme_name = stock.get("theme", "")
-                news_by_stock = await loop.run_in_executor(
-                    None,
-                    lambda c=stock.get("stock_code", ""), n=stock_name: search_company_news(
-                        c, n, limit=4
-                    ),
-                )
-                news_by_theme = await loop.run_in_executor(
-                    None, lambda t=theme_name: search_news(t, limit=3)
-                ) if theme_name else []
-                # 중복 제거 후 합산
-                seen = set()
-                news_snippets = []
-                for s in news_by_stock + news_by_theme:
-                    key = s[:40]
-                    if key not in seen:
-                        seen.add(key)
-                        news_snippets.append(s)
-                news_snippets = news_snippets[:6]
-
                 snapshot = str(stock.get("snapshot_ts", ""))
-                dedupe_key = f"{stock.get('stock_code','')}|{snapshot}|{'||'.join(news_snippets)}"
+                dedupe_key = f"{stock.get('stock_code','')}|{snapshot}"
                 report = _analysis_cache.get(dedupe_key)
                 if report is None:
-                    report = await analyze_swing(stock, news_snippets)
+                    try:
+                        report = await analyze_swing(stock)
+                    except Exception as ai_error:
+                        logger.warning("추천 설명 생성 실패, 계산값 설명으로 대체 (%s): %s", stock_name, ai_error)
+                        report = ""
                     _analysis_cache[dedupe_key] = report or ""
 
-                if not report:
-                    await dispatch(
-                        f"⚠️ <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — AI 분석 결과 없음 (API 오류 가능)"
-                    )
-                    return False
-                # analyze_swing이 실패 문자열(❌ ...)을 반환하는 경우, 성공 리포트로 처리하지 않는다.
-                if report.strip().startswith("❌"):
-                    await dispatch(f"{label_prefix}\n{report}")
-                    return False
-
-                # AI 판정 결과는 첫 줄의 "오버나이트 진입 판단" 결론만 신뢰한다.
-                # 본문 리스크 설명의 "위험" 단어만으로 매수 적합 종목을 탈락시키지 않는다.
-                report_for_ai = _swing_ai_body_for_verdict(report)
                 if (
-                    _has_model_artifact_text(report_for_ai or report)
-                    or has_prompt_draft_artifacts(report_for_ai or report)
+                    not report
+                    or report.strip().startswith("❌")
+                    or _has_model_artifact_text(report)
+                    or has_prompt_draft_artifacts(report)
                 ):
-                    compact_reason = "AI 응답 오염 감지: 내부 작성 메모나 모델 찌꺼기가 섞여 추천 판정을 보류했습니다."
-                    locked_price = int(stock.get("current_price") or 0)
-                    if locked_price > 0:
-                        stock["entry_price_locked"] = locked_price
-                        stock["current_price"] = locked_price
-                    held_ok = await _run_sync(record_held_candidate, stock, compact_reason)
-                    if not held_ok:
-                        logger.warning("AI 응답 오염 후보 DB 기록 실패: %s", tagged_stock_name)
-                    held_reports.append(
-                        {
-                            "name": tagged_stock_name,
-                            "code": _display_stock_code(stock.get("stock_code", "")),
-                            "bucket": "위험" if is_risk else "메인",
-                            "reason": compact_reason,
-                        }
+                    report = (
+                        f"선정 근거: 규칙 점수 {float(stock.get('screen_score', 0) or 0):.1f}점\n"
+                        f"• 테마: {stock.get('theme', '미확인')}\n"
+                        f"• 가격: {float(stock.get('stock_diff', 0) or 0):+.1f}% / "
+                        f"거래량 {float(stock.get('volume_ratio20', 0) or 0):.1f}배\n"
+                        "• 외부 설명을 받지 못해 계산된 수치만 표시합니다."
                     )
-                    await dispatch(
-                        f"⚠️ <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — AI 응답 오염으로 보류\n\n"
-                        f"{html.escape(compact_reason, quote=False)}"
-                    )
-                    return False
-                is_rejected = _is_swing_ai_rejected(report_for_ai or report)
 
-                if is_rejected:
-                    # 보류 이유를 정확하고 구체적으로 추출해서 전송
-                    reason = _extract_reject_reason(report_for_ai or report)
-                    compact_reason = _compact_reject_reason(reason)
-                    locked_price = int(stock.get("current_price") or 0)
-                    if locked_price > 0:
-                        stock["entry_price_locked"] = locked_price
-                        stock["current_price"] = locked_price
-                    held_ok = await _run_sync(record_held_candidate, stock, compact_reason)
-                    if not held_ok:
-                        logger.warning("AI 보류 후보 DB 기록 실패: %s", tagged_stock_name)
-                    held_reports.append(
-                        {
-                            "name": tagged_stock_name,
-                            "code": _display_stock_code(stock.get("stock_code", "")),
-                            "bucket": "위험" if is_risk else "메인",
-                            "reason": compact_reason,
-                        }
-                    )
-                    await dispatch(
-                        f"🚫 <b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b> — AI 판정 보류\n\n"
-                        f"<b>보류 근거:</b>\n{html.escape(compact_reason, quote=False)}"
-                    )
-                    return False
-
-                # 승인 직전 가격을 잠근다: DM 표기값과 DB entry_price를 동일하게 고정.
+                # 저장 직전 가격을 잠근다: DM 표기값과 DB entry_price를 동일하게 고정.
                 locked_price = int(stock.get("current_price") or 0)
                 if locked_price <= 0:
                     await dispatch(
@@ -1620,7 +1157,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 stock["entry_price_locked"] = locked_price
                 stock["current_price"] = locked_price
 
-                # 승인 → 백테스트 기록 + 리포트 전송 (DB 실패 시 승인 취소 — JSON만 있고 DB 비는 현상 방지)
+                # 백테스트 기록 + 리포트 전송 (DB 실패 시 JSON만 남지 않게 중단)
                 rec_ok = await _run_sync(record_recommendation, stock)
                 if not rec_ok:
                     await dispatch(
@@ -1643,27 +1180,27 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     )
                     warning_tag = f"\n⚠️ <b>{warning_label}:</b> {warning_text}\n"
 
-                compact = html.escape(_compact_report(report_for_ai or report), quote=False)
+                compact = html.escape(_compact_report(report), quote=False)
                 price_lock_line = f"\n🎯 <b>진입 기준가(고정):</b> {locked_price:,.0f}원\n"
                 full = (
                     f"<b>{label_prefix} {html.escape(tagged_stock_name, quote=False)}</b>"
                     f" {warning_tag}{price_lock_line}{compact}"
                 )
                 if not await dispatch(full):
-                    logger.error("15:00 승인 추천 전송 실패: %s", tagged_stock_name)
+                    logger.error("15:00 추천 전송 실패: %s", tagged_stock_name)
                     return False
                 return True
 
             except Exception as e:
                 import traceback
                 tb = traceback.format_exc()
-                await _run_sync(send_error_alert, f"AI 분석 실패 — {tagged_stock_name}", e, tb[-600:])
+                await _run_sync(send_error_alert, f"추천 설명 생성 실패 — {tagged_stock_name}", e, tb[-600:])
                 return False
 
-        approved_items: list[dict] = []
+        selected_items: list[dict] = []
 
         # ── 메인 추천 (15:00 일괄) ──
-        approved_main = 0
+        delivered_main = 0
         if main_stocks:
             await _send_15m_dm(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -1674,11 +1211,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             for i, stock in enumerate(main_stocks, 1):
                 ok = await _analyze_and_dispatch(stock, f"[메인 {i}/{len(main_stocks)}]")
                 if ok:
-                    approved_main += 1
-                    approved_items.append(stock)
+                    delivered_main += 1
+                    selected_items.append(stock)
 
         # ── 위험 종목 (15:00 일괄) ──
-        approved_risk = 0
+        delivered_risk = 0
         if risk_stocks:
             await _send_15m_dm(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -1692,11 +1229,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     stock, f"[위험 {i}/{len(risk_stocks)}]", is_risk=True
                 )
                 if ok:
-                    approved_risk += 1
-                    approved_items.append(stock)
+                    delivered_risk += 1
+                    selected_items.append(stock)
 
         # 20:00 재점검/12:00 피드백용으로 15시 추천 종목 저장
-        to_save_items = approved_items
+        to_save_items = selected_items
         json_saved_count = 0
         if to_save_items:
             _save_today_recommendations(to_save_items)
@@ -1709,21 +1246,21 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 json_saved_count = len(to_save_items)
 
         try:
-            from stock.v3_shadow_tracker import record_v3_shadow_approved
+            from stock.v3_shadow_tracker import record_v3_shadow_selected
 
             await _run_sync(
                 partial(
-                    record_v3_shadow_approved,
+                    record_v3_shadow_selected,
                     rec_date_iso,
-                    approved_items,
+                    selected_items,
                 )
             )
         except Exception as _shadow_e:
-            logger.warning("V3 shadow V2 최종승인 기록 실패: %s", _shadow_e)
+            logger.warning("V3 shadow V2 최종선정 기록 실패: %s", _shadow_e)
 
-        total_approved = approved_main + approved_risk
-        ai_candidate_count = len(main_stocks) + len(risk_stocks)
-        db_date_count = total_approved
+        total_delivered = delivered_main + delivered_risk
+        candidate_count = len(main_stocks) + len(risk_stocks)
+        db_date_count = total_delivered
         try:
             from stock.backtest import get_recommendations_by_date
 
@@ -1732,78 +1269,27 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as _db_e:
             logger.warning("추천 DB 저장 확인 실패: %s", _db_e)
-        if total_approved == 0:
-            if ai_candidate_count == 0:
-                no_main_msg = (
-                    "⚠️ <b>메인·위험 후보가 없어</b> AI 승인 추천을 보내지 않았습니다.\n"
-                    "(2-way 최적화 기준에서 추천 후보가 부족했습니다)\n"
-                )
-                if filtered_out:
-                    top_reasons = filtered_out[:3]
-                    no_main_msg += "\n<b>주요 제외 사유:</b>\n" + "\n".join(
-                        f"  ✗ {f['name']}: {f['reason'][:80]}" for f in top_reasons
-                    )
-                no_main_msg += "\n오늘은 쉬어가는 날!"
-                await _send_15m_dm(no_main_msg, label="15:00 no candidate message")
-            else:
-                brief_lines: list[str] = []
-                for i, h in enumerate(held_reports[:4], 1):
-                    reason_lines = [ln.strip() for ln in str(h.get("reason") or "").splitlines() if ln.strip()]
-                    reason_head = reason_lines[0] if reason_lines else "보류 사유 요약 없음"
-                    reason_head = _short_complete_dm_line(
-                        reason_head,
-                        max_chars=72,
-                        fallback="보류 사유는 상세 문장이 길어 요약에서 제외했습니다.",
-                    )
-                    detail_points: list[str] = []
-                    for ln in reason_lines[1:]:
-                        t = re.sub(r"\s+", " ", ln.lstrip("-• ").strip())
-                        if not t:
-                            continue
-                        t = _short_complete_dm_line(
-                            t,
-                            max_chars=68,
-                            fallback="세부 근거는 상세 문장이 길어 요약에서 제외했습니다.",
-                        )
-                        detail_points.append(f"   - {t}")
-                        if len(detail_points) >= 2:
-                            break
-                    if not detail_points:
-                        detail_points = ["   - 세부 근거: 변동성/수급/오버나이트 적합성 점검에서 보수 판정"]
-                    brief_lines.append(
-                        f"{i}) [{h.get('bucket','?')}] <b>{h.get('name','?')}({h.get('code','')})</b>\n"
-                        f"   - 요약: {reason_head}\n"
-                        + "\n".join(detail_points)
-                    )
-                hold_report = (
-                    "\n\n🧾 <b>AI 보류 요약 보고서</b>\n"
-                    f"- 검토: {ai_candidate_count}종목\n"
-                    f"- 보류: {len(held_reports)}종목\n"
-                    + ("\n".join(brief_lines) if brief_lines else "1) 보류 상세 사유 수집 실패")
-                    + "\n\n※ 공통적으로 리스크/변동성/오버나이트 적합성 기준 미충족으로 판단되었습니다."
-                )
-                await _send_15m_dm(
-                    "⚠️ 스크리너 통과 종목이 있었으나 AI 분석 결과 모두 보류 판정되었습니다.\n"
-                    "오늘은 쉬어가는 날!"
-                    + hold_report,
-                    label="15:00 all held message",
-                )
+        if total_delivered == 0:
+            await _send_15m_dm(
+                "⚠️ 규칙을 통과한 후보를 추천 기록으로 저장하지 못했습니다. sori.log를 확인해 주세요.",
+                label="15:00 no recorded recommendation",
+            )
         else:
             theme_div_block = ""
             try:
                 from stock.theme_diversify import format_theme_pick_summary
-                if approved_items:
+                if selected_items:
                     theme_div_block = "\n\n" + format_theme_pick_summary(
-                        approved_items, bucket_label="최종 승인"
+                        selected_items, bucket_label="최종 선정"
                     )
             except Exception:
                 pass
             seed_lines = []
-            allocation_map = _seed_allocation_map(approved_items)
-            if approved_items:
+            allocation_map = _seed_allocation_map(selected_items)
+            if selected_items:
                 seed_lines.append("\n\n💰 <b>시드 100% 배분</b>")
                 seed_lines.append("추천된 종목끼리 현금 비중 없이 전부 배분합니다.")
-                for item in approved_items:
+                for item in selected_items:
                     code = _display_stock_code(item.get("stock_code"))
                     name = html.escape(str(item.get("name") or code), quote=False)
                     row = allocation_map.get(code) or {}
@@ -1814,7 +1300,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     )
             seed_block = "\n".join(seed_lines)
             await _send_15m_dm(
-                f"✅ <b>추천 완료 (메인 {approved_main} + 위험 {approved_risk})</b>"
+                f"✅ <b>추천 완료 (메인 {delivered_main} + 위험 {delivered_risk})</b>"
                 f"{theme_div_block}{seed_block}\n\n"
                 "📌 <b>매매 원칙 리마인드</b>\n"
                 "1. 진입 전 <b>-5% 손절 조건주문</b> 반드시 설정\n"
@@ -1825,8 +1311,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 label="15:00 completion message",
             )
             logger.info(
-                "15:00 추천 완료: 승인=%d, 전체 소요 %.2f초",
-                total_approved,
+                "15:00 추천 완료: 전송=%d, 전체 소요 %.2f초",
+                total_delivered,
                 _time_module.monotonic() - job_started,
             )
 
@@ -1835,12 +1321,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
 
             filter_audit = attach_delivery_result(
                 filter_audit,
-                approved_main=approved_main,
-                approved_risk=approved_risk,
-                ai_candidate_count=ai_candidate_count,
-                held_count=len(held_reports),
+                delivered_main=delivered_main,
+                delivered_risk=delivered_risk,
+                candidate_count=candidate_count,
                 json_count=json_saved_count,
-                db_record_ok_count=total_approved,
+                db_record_ok_count=total_delivered,
                 db_date_count=db_date_count,
             )
             await _run_sync(_save_today_filter_audit, filter_audit, datetime.now(tz=_KST))
@@ -1858,36 +1343,6 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     finally:
         _swing_reco_running = False
         _record_job_run("job_swing_recommendation")
-
-
-def _parse_at_to_kst(at: str) -> datetime | None:
-    if not at:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            dt = datetime.strptime(str(at), fmt)
-            # news_db의 collected_at은 UTC naive 문자열이므로 UTC로 간주 후 KST 변환.
-            dt_utc = pytz.UTC.localize(dt)
-            return dt_utc.astimezone(_KST)
-        except Exception:
-            continue
-    return None
-
-
-def _get_latest_news_age_sec(limit: int = 1) -> int | None:
-    """news_db 최신 뉴스 시각 기준 경과 초(없으면 None)."""
-    from news.news_db import get_recent_news
-
-    rows = get_recent_news(limit=max(1, limit))
-    if not rows:
-        return None
-    at = str(rows[0].get("at", ""))
-    dt = _parse_at_to_kst(at)
-    if not dt:
-        return None
-    now = datetime.now(tz=_KST)
-    age = int((now - dt).total_seconds())
-    return max(0, age)
 
 
 def _fmt_money(value, *, decimals: int = 0, fallback: str = "미확인") -> str:
@@ -2457,7 +1912,7 @@ def _get_today_str() -> str:
 
 def _is_adaptive_weight_meaningful(w: dict, w7: dict) -> bool:
     """학습 신호가 없으면(전부 1.0) 가중치 메시지를 생략한다."""
-    keys = ("news", "flow", "quant", "theme")
+    keys = ("flow", "quant", "theme")
     if int(w.get("sample", 0) or 0) < 4:
         return False
     for k in keys:
@@ -2497,7 +1952,7 @@ async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
             await _run_sync(send_message,
                 f"📅 <b>[내일 휴장 안내(10시)]</b>\n\n"
                 f"내일 {date_str}은 휴장일입니다.\n"
-                f"아침 브리핑과 실시간 알림은 발송되지 않습니다."
+                f"추천과 성과 알림은 발송되지 않습니다."
             )
     except Exception as e:
         logger.error("공휴일 업데이트 오류: %s", e, exc_info=True)
@@ -2688,12 +2143,9 @@ async def job_trace_recommended_sells(context: ContextTypes.DEFAULT_TYPE):
 def setup_jobs(application):
     job_queue = application.job_queue
     job_names = [
-        "실시간알림",
         "추천매도추적",
         "놓친스케줄복구",
-        "아침뉴스요약",
         "정오피드백",
-        "뉴스다이제스트",
         "오버나이트추천",
         "야간시그널탐지",
         "장마감재점검",
@@ -2707,14 +2159,7 @@ def setup_jobs(application):
         for job in job_queue.get_jobs_by_name(name):
             job.schedule_removal()
 
-    # v2.0: 단일 로컬 인스턴스 — 전체 기능 등록
-    job_queue.run_repeating(
-        job_realtime_alerts,
-        interval=REALTIME_INTERVAL_SECONDS,
-        first=10,
-        name="실시간알림",
-        job_kwargs={"max_instances": 2, "coalesce": True, "misfire_grace_time": 60},
-    )
+    # 단일 로컬 인스턴스
     job_queue.run_repeating(
         job_trace_recommended_sells,
         interval=20,
@@ -2728,30 +2173,18 @@ def setup_jobs(application):
         first=120,
         name="놓친스케줄복구",
     )
-    if ENABLE_MORNING_NEWS_REPORT:
-        job_queue.run_daily(job_morning_review,   time=time(7,  0,  tzinfo=_KST), days=_WEEKDAYS, name="아침뉴스요약")
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
-    job_queue.run_daily(job_news_digest,          time=time(14, 50, tzinfo=_KST), days=_WEEKDAYS, name="뉴스다이제스트")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
     job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_WEEKDAYS, name="20시추천상세점검")
     job_queue.run_daily(job_month_end_report,     time=time(20, 0,  tzinfo=_KST), days=tuple(range(7)), name="월말리포트")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
     job_queue.run_daily(job_holiday_notice,       time=time(20, 0, tzinfo=_KST), days=tuple(range(7)), name="휴장일안내")
-    logger.info("봇 잡 등록 완료 (전체 기능)")
-
     logger.info("자동 스케줄 등록 완료 (로컬 단일봇)")
-    if ENABLE_MORNING_NEWS_REPORT:
-        logger.info(" - 07:00 아침 뉴스 요약")
-    else:
-        logger.info(" - 07:00 아침 뉴스 요약: 비활성화 (archive/disabled)")
     logger.info(" - 12:00 정오 피드백")
-    logger.info(" - 14:50 뉴스 다이제스트")
-    logger.info(" - 15:00 오버나이트 스윙 추천 (모든 승인 종목)")
-    logger.info(" - 19:30 야간 시그널 탐지: 비활성화 (archive/disabled)")
+    logger.info(" - 15:00 오버나이트 스윙 추천 (선정 종목 전체)")
     logger.info(" - 20:00 추천 상세 점검 (실제 매수/종가/내일 기준)")
     logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
-    logger.info(" - 08:00~20:00 실시간 알림 (쇼트스퀴즈만 유지, 2분간격)")
     logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")
     logger.info(" - 10분마다 누락 스케줄 점검(절전/슬립 복구, boot_catchup와 동일 판정)")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")

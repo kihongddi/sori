@@ -123,7 +123,6 @@ def analyze_entry_discipline(
     stock: dict[str, Any] | None = None,
     *,
     current_price: float | None = None,
-    news_texts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return short guidance for the existing overnight entry decision.
 
@@ -184,9 +183,6 @@ def analyze_entry_discipline(
 
     if not positives and not cautions:
         notes.append("지금 바로 강하게 따라붙기보다 종가 위치와 거래량을 함께 확인할 자리입니다.")
-
-    if news_texts:
-        notes.append("뉴스 재료는 가격 흐름과 같이 확인할 때 의미가 커집니다.")
 
     if is_limit_like or is_hot_move:
         decision = "오늘 들어갈 수는 있지만 이미 달린 느낌이 있어 내일 아침 수익 구간은 짧게 정리하는 쪽"

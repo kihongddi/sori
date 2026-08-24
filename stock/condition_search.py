@@ -22,13 +22,6 @@ def _kiwoom_ready(feature: str) -> bool:
         _KIWOOM_SKIP_LOGGED.add(feature)
     return False
 
-_RISK_KEYWORDS = {
-    "유상증자", "유증", "오너리스크", "불법", "조사", "압수수색",
-    "회생", "파산", "손실", "적자", "분식회계", "배임", "횡령",
-    "감사보고", "제재", "소송", "배상", "청구", "상장폐지", "퇴출",
-}
-
-
 def get_conditions() -> list[dict]:
     """HTS 조건식 목록 조회. 반환: [{"seq": "0", "name": "조건식명"}, ...]"""
     if not _kiwoom_ready("조건식 목록 조회"):
@@ -89,7 +82,7 @@ def unwatch_condition(seq: str):
 
 def scan_and_enrich(seq: str) -> list[dict]:
     """
-    조건검색 실행 → screener 후처리용 dict 형태로 변환 + 뉴스 이슈 체크.
+    조건검색 결과를 스크리너 입력 형태로 변환한다.
     반환: [{"stock_code": "005930", "name": "삼성전자", "theme": "조건검색(0)", ...}, ...]
     """
     raw = scan_condition(seq)
@@ -103,17 +96,5 @@ def scan_and_enrich(seq: str) -> list[dict]:
             "stock_diff": 0,
             "theme_diff": 0,
         }
-        # 뉴스 이슈 체크 (리스크 필터링용)
-        try:
-            from news.digest import lookup_stock
-            news_info = lookup_stock(item.get("name", ""))
-            if news_info:
-                issues = news_info.get("issues", [])
-                enriched["news_issues"] = issues
-                risks = [i for i in issues if any(rk in i for rk in _RISK_KEYWORDS)]
-                if risks:
-                    enriched["risk_warnings"] = [f"뉴스 리스크: {', '.join(risks)}"]
-        except Exception:
-            pass
         results.append(enriched)
     return results

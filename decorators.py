@@ -23,8 +23,8 @@ def safe_alert(context: str, alert: bool = True, default=None):
         default: 예외 발생 시 반환할 기본값. None이면 예외를 재발생.
 
     사용 예:
-        @safe_alert("뉴스 저장 실패", default=-1)
-        def save_news(...): ...
+        @safe_alert("데이터 저장 실패", default=-1)
+        def save_data(...): ...
     """
     def decorator(fn):
         @functools.wraps(fn)

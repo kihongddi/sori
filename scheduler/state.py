@@ -15,12 +15,39 @@ _DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
 _FILTER_AUDIT_PATH = Path("data/filter_audit.json")
 _MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
 _JOB_STATE_PATH = Path("data/job_state.json")
+_RETIRED_ITEM_FIELDS = {"news_issues", "news_summary", "news_count", "ai_verdict", "ai_hold_reason"}
+
+
+def _clean_recommendation_store(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    for block in payload.values():
+        if not isinstance(block, dict):
+            continue
+        for item in block.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            for field in _RETIRED_ITEM_FIELDS:
+                item.pop(field, None)
+            breakdown = item.get("score_breakdown")
+            if isinstance(breakdown, dict):
+                breakdown.pop("news", None)
+                breakdown.pop("news_count", None)
+                weights = breakdown.get("weights")
+                if isinstance(weights, dict):
+                    weights.pop("news", None)
+                factors = breakdown.get("factors")
+                if isinstance(factors, dict):
+                    factors.pop("negative_news_hits", None)
+    return payload
 
 
 def load_daily_recommendations() -> dict:
     try:
         if _DAILY_RECOMM_PATH.exists():
-            return json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+            return _clean_recommendation_store(
+                json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+            )
     except Exception as e:
         logger.warning("daily recommendations 로드 실패: %s", e)
     return {}
@@ -30,7 +57,7 @@ def save_daily_recommendations(payload: dict) -> None:
     try:
         _DAILY_RECOMM_PATH.parent.mkdir(parents=True, exist_ok=True)
         _DAILY_RECOMM_PATH.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            json.dumps(_clean_recommendation_store(payload), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as e:

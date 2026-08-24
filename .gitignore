@@ -1,7 +1,7 @@
 # 시크릿 — 절대 커밋 금지
 .env
 
-# Telethon 로컬 세션 파일 (서버에서는 StringSession 사용)
+# 로컬 세션 파일
 *.session
 *.session-journal
 
@@ -24,7 +24,6 @@ __pycache__/
 
 # 런타임 데이터 (DB, 세션 상태)
 data/
-last_seen.json
 .sori.pid
 
 # Claude 내부 메모리

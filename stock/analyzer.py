@@ -1,5 +1,5 @@
 # stock/analyzer.py
-# 국내 주식 종합 분석 — 뉴스(RAG) + 기술적 지표 + 투자자 동향 → 매수/매도/관망
+# 국내 주식 종합 분석 — 기술적 지표와 투자자 동향 설명
 # 참고: TradingAgents 멀티 에이전트 구조 (github.com/TauricResearch/TradingAgents)
 
 import asyncio
@@ -23,7 +23,7 @@ def _get_learning_context() -> str:
         return "(학습 데이터 조회 실패)"
 
 
-def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, realtime: dict, news: list[str]) -> str:
+def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, realtime: dict) -> str:
     price    = ind.get("price", {})
     ma       = ind.get("ma", {})
     ma_align = ind.get("ma_align", {})
@@ -47,8 +47,6 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
         for k, v in investor.items()
         if not str(k).startswith("_")
     ) if investor else "  - 데이터 없음"
-    news_text  = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
-
     cross_str  = f"{cross.get('type','없음')} ({cross.get('days_ago','-')}일 전)" if cross.get('type') else "없음"
     bb_str     = f"%B={bb.get('pct_b','N/A')} | {bb.get('label','N/A')}" + (" 🔥스퀴즈" if bb.get("squeeze") else "")
     macd_str   = f"히스토그램 {macd.get('histogram','N/A')} | {macd.get('trend','N/A')}" + (f" → {macd.get('cross','')}" if macd.get('cross') else "")
@@ -107,9 +105,6 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
 - 밸류(PBR 기반, 20%): {factor.get("value","N/A")}점
 - 저변동성(60일 표준편차 기반, 15%): {factor.get("low_vol","N/A")}점
 
-## 관련 뉴스 (RAG)
-{news_text}
-
 ## 분석 리포트 작성 지침
 위 데이터를 바탕으로 아래 항목을 전부 상세히 서술하세요. 절대 요약하지 마세요.
 
@@ -125,10 +120,7 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
 한국어 본문만 작성하세요. 내부 작성 지침이나 출력 규칙은 본문에 쓰지 마세요."""
 
 
-async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
-    if news_snippets is None:
-        news_snippets = []
-
+async def analyze_stock(query: str) -> str:
     loop = asyncio.get_event_loop()
 
     # 1. 종목코드 + 종목명 확인
@@ -157,13 +149,12 @@ async def analyze_stock(query: str, news_snippets: list[str] = None) -> str:
         df,
         {"name": name, "stock_code": code},
         current_price=realtime.get("price") or indicators.get("price", {}).get("current"),
-        news_texts=news_snippets,
     )
 
     # 4. AI 분석
-    prompt = build_prompt(name, code, indicators, fund, investor, realtime, news_snippets)
+    prompt = build_prompt(name, code, indicators, fund, investor, realtime)
     try:
-        from news.summarizer import call_ai
+        from utils.ai_client import call_ai
         result = await loop.run_in_executor(
             None,
             lambda: call_ai("너는 한국 주식 전문 애널리스트야. 한국어 본문만 답변하고 내부 작성 지침은 출력하지 마.", prompt, max_tokens=2500)
@@ -194,7 +185,6 @@ def build_swing_prompt(
     ind: dict,
     fund: dict,
     investor: dict,
-    news: list[str],
     overnight_technical: dict | None = None,
     entry_guidance: dict | None = None,
 ) -> str:
@@ -226,7 +216,6 @@ def build_swing_prompt(
     inv_sig    = ind.get("investor_signal", {})
     investor_source = str(investor.get("_source") or "unknown") if investor else "unknown"
 
-    news_text = "\n".join(f"  - {n}" for n in news) if news else "  - 관련 뉴스 없음"
     overnight_card = format_overnight_card(
         overnight_technical or stock.get("overnight_technical") or {}
     )
@@ -250,7 +239,7 @@ def build_swing_prompt(
 
     rsi_context = (
         f"※ 상한가 종목 특성: RSI 과매수({rsi})는 매도 신호가 아님. 상한가는 구조적으로 RSI가 높게 나타남. "
-        f"핵심은 내일 추가 매수세가 유입될 뉴스/테마 모멘텀이 있느냐임."
+        f"핵심은 내일 추가 매수세가 유입될 가격·거래량·테마 모멘텀이 있느냐임."
         if is_sanghan else
         f"RSI={rsi} — 70 이상=단기 과열 주의, 50~70=상승 모멘텀 진행 중, 30 이하=반등 기대"
     )
@@ -310,7 +299,7 @@ def build_swing_prompt(
 - 혼합형 v2 점수: {mixed_v2_score if mixed_v2_score is not None else 'N/A'}점
   (기존 {legacy_score}점 ×35% + 종가베팅 {edge_score}점 ×65% - 당일 급등 감점)
 - 기존 참고 점수표: 총점 {legacy_score}점
-  (뉴스 {sb.get('news','N/A')} / 수급 {sb.get('flow','N/A')} / 퀀트 {sb.get('quant','N/A')} / 테마 {sb.get('theme','N/A')} / 리스크 {sb.get('risk','N/A')})
+  (수급 {sb.get('flow','N/A')} / 퀀트 {sb.get('quant','N/A')} / 테마 {sb.get('theme','N/A')} / 리스크 {sb.get('risk','N/A')})
 
 ## 종가 진입 → 다음날 아침 매도 전용 4축 기술분석
 {overnight_card}
@@ -350,21 +339,16 @@ def build_swing_prompt(
 - {inv_sig.get('details','데이터 없음')}
 - 수급 판정: {inv_sig.get('label','N/A')} (스코어 {inv_sig.get('score','N/A')}점)
 
-## 관련 뉴스 (오늘 수집)
-{news_text}
-
 ## 과거 백테스트 학습 교훈
 {_get_learning_context()}
 
 ## 리포트 작성 지침
-⚠️ 위 학습 교훈을 반드시 반영하세요. 과거에 실패한 패턴과 동일하면 "보류"로 판단하세요.
-⚠️ 첫 줄은 반드시 다음 형식으로 시작하세요:
-"오버나이트 진입 판단: [매수 적합 / 보류 / 위험]"
-이 판단은 아래 지표를 종합한 결론이어야 합니다. 근거 없이 낙관하지 마세요.
+⚠️ 종목 선정은 이미 규칙 엔진이 끝냈습니다. 추천을 승인하거나 거부하지 말고 선정 근거만 설명하세요.
+⚠️ 첫 줄은 반드시 "선정 근거:"로 시작하세요.
 
 아래 항목을 짧고 핵심만 서술하세요.
 
-1. **오버나이트 진입 판단** (매수 적합 / 보류 / 위험) + 판단 근거
+1. **선정 근거** — 규칙 점수와 핵심 수치
 2. **테마 모멘텀** — 이 테마가 내일도 이어질 가능성, 테마 내 선도/후행 종목 여부
 3. **단기 기술 분석** — RSI, MACD, 볼린저밴드가 말하는 단기(1~2일) 모멘텀
 4. **거래량/체결강도 해석** — 오늘 수급이 내일 갭상승을 뒷받침하는지
@@ -374,8 +358,7 @@ def build_swing_prompt(
    - 목표가 2차 (+5%): {int(price * 1.05) if isinstance(price, (int,float)) else 'N/A'}원
    - 손절가 (-5%): {int(price * 0.95) if isinstance(price, (int,float)) else 'N/A'}원
    - 매도 타이밍: 프리마켓 vs 본장 개장 어느 시점이 유리한지
-6. **뉴스/이슈 연결** — 오늘 뉴스가 이 종목 상승의 직접 원인인지, 지속 가능성
-7. **리스크 요인** — 이 판단이 틀릴 수 있는 시나리오 (테마 소멸, 차익실현, 외국인 이탈 등)
+6. **리스크 요인** — 이 설명이 틀릴 수 있는 시나리오 (테마 소멸, 차익실현, 외국인 이탈 등)
 
 ---
 ## 참고 — 기본 밸류에이션 (장기 관점)
@@ -387,19 +370,16 @@ def build_swing_prompt(
 한국어 본문만 작성하세요. 내부 작성 지침이나 출력 규칙은 본문에 쓰지 마세요."""
 
 
-async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
+async def analyze_swing(stock: dict) -> str:
     """
     오버나이트 스윙 전용 분석.
     stock: screener.py가 반환한 enrich된 종목 dict
     """
-    if news_snippets is None:
-        news_snippets = []
-
     loop = asyncio.get_event_loop()
     code = stock.get("stock_code", "")
     name = stock.get("name", code)
 
-    def _build_swing_fallback_report(s: dict, ind: dict, news: list[str]) -> str:
+    def _build_swing_fallback_report(s: dict, ind: dict) -> str:
         """
         AI 실패 시에도 끊기지 않는 규칙 기반 백업 리포트.
         """
@@ -416,7 +396,6 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         price = s.get("current_price", "N/A")
         guidance_text = format_entry_guidance(s.get("discipline_json") or {})
 
-        verdict = "보류"
         reason = []
         if isinstance(rsi, (int, float)) and rsi >= 75:
             reason.append(f"RSI {rsi:.1f} 과열")
@@ -425,24 +404,18 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
         if vol_ratio < 1.2:
             reason.append(f"거래량 {vol_ratio:.1f}배로 약함")
         if not reason and overnight_verdict in ("종가 진입 적합", "조건부 진입"):
-            verdict = "매수 적합"
             reason = [f"기술엔진 {overnight_score:.0f}점", str(overnight_verdict)]
         elif not reason and strength >= 110 and vol_ratio >= 2.0 and diff <= 12:
-            verdict = "매수 적합"
             reason = [f"체결강도 {strength:.0f}", f"거래량 {vol_ratio:.1f}배", f"당일 {diff:+.1f}%"]
         elif not reason:
             reason = ["모멘텀 혼재(확신 부족)"]
 
-        n1 = re.sub(r"\s+", " ", str(news[0]))[:70] if news else "관련 뉴스 부족"
-        n2 = re.sub(r"\s+", " ", str(news[1]))[:70] if len(news) > 1 else "테마 뉴스 추가 확인 필요"
-
         return (
-            f"오버나이트 진입 판단: {verdict} — " + ", ".join(reason[:2]) + "\n"
+            f"선정 근거: " + ", ".join(reason[:2]) + "\n"
             + (guidance_text + "\n" if guidance_text else "")
             + f"• 4축 기술엔진: {overnight_verdict} ({overnight_score}/100)\n"
             f"• 테마 모멘텀: {theme} {theme_diff:+.1f}% / 종목 {diff:+.1f}%\n"
             f"• 기술/수급: RSI {rsi} | MA배열 {ma_align} | 체결강도 {strength:.0f} | 거래량 {vol_ratio:.1f}배\n"
-            f"• 뉴스: {n1} / {n2}\n"
             f"• 매매 기준: 진입 {price}원, 목표 +3%/+5%, 손절 -5%"
         )
 
@@ -468,7 +441,6 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             df,
             stock,
             current_price=stock.get("current_price") or stock.get("close_price"),
-            news_texts=news_snippets,
         )
         stock["discipline_json"] = entry_guidance
         stock["entry_guidance"] = entry_guidance.get("summary", "")
@@ -478,12 +450,11 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             indicators,
             fund,
             investor,
-            news_snippets,
             overnight_technical=overnight_technical,
             entry_guidance=entry_guidance,
         )
 
-        from news.summarizer import call_ai
+        from utils.ai_client import call_ai
         result = await loop.run_in_executor(
             None,
             lambda: call_ai(
@@ -494,7 +465,7 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             )
         )
         if not result:
-            result = _build_swing_fallback_report(stock, indicators, news_snippets)
+            result = _build_swing_fallback_report(stock, indicators)
 
         th = stock.get("trading_hours", {})
         nxt_tag = " + NXT" if th.get('nxt') else ""
@@ -522,4 +493,4 @@ async def analyze_swing(stock: dict, news_snippets: list[str] = None) -> str:
             fallback_ind = get_all_indicators(get_ohlcv(code, days=90)) if code else {}
         except Exception:
             fallback_ind = {}
-        return _build_swing_fallback_report(stock, fallback_ind, news_snippets)
+        return _build_swing_fallback_report(stock, fallback_ind)

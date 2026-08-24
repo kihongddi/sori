@@ -210,10 +210,10 @@ def test_error_group_uses_six_hour_cooldown(monkeypatch):
     monkeypatch.setattr(sender, "send_message", lambda text: sent.append(text) or True)
 
     for index in range(3):
-        assert sender.send_error_alert(f"news_db.save_news 실패 {index}", RuntimeError("db")) is (index == 2)
+        assert sender.send_error_alert(f"data_store.save 실패 {index}", RuntimeError("db")) is (index == 2)
         now[0] += 1
     for index in range(3, 6):
-        assert sender.send_error_alert(f"news_db.save_news 실패 {index}", RuntimeError("db")) is False
+        assert sender.send_error_alert(f"data_store.save 실패 {index}", RuntimeError("db")) is False
         now[0] += 1
 
     assert len(sent) == 1

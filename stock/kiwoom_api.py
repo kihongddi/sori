@@ -11,16 +11,13 @@
 #   네이버 askingPrice API    → ka10004 (호가)
 #   pykrx 투자자별            → ka10066 (장마감후 투자자별 매매)
 #
-# 신규:
-#   kt10000/kt10001 (매수/매도 주문)
-#   ka00001 (계좌번호 조회)
+# 계좌번호와 체결·잔고 조회를 지원한다.
 #
 # 엔드포인트 매핑 (키움 코딩 어시스턴트 확인):
 #   /oauth2/token      — au10001 토큰 발급
 #   /api/dostk/stkinfo — ka10099 종목마스터, ka10003 체결정보
 #   /api/dostk/chart   — ka10081 일봉차트
 #   /api/dostk/mrkcond — ka10004 호가, ka10007 시세표성정보, ka10066 투자자별
-#   /api/dostk/ordr    — kt10000 매수, kt10001 매도
 #   /api/dostk/acnt    — ka00001 계좌번호
 
 import logging
@@ -847,59 +844,6 @@ def get_investor_trading_top(market: str = "000", limit: int = 20) -> list[dict]
 
 
 # ─────────────────────────────────────────
-# 뉴스
-# ─────────────────────────────────────────
-# 키움 REST API는 뉴스 조회 API를 제공하지 않음 (코딩 어시스턴트 확인 완료).
-# HTS 뉴스는 REST API로 접근 불가 — 텔레그램 채널(channel_reader) + 네이버 뉴스(theme_news)로 대체.
-
-
-# ─────────────────────────────────────────
-# 주문 (매매 파트 — 2번 파트 핵심)
-# ─────────────────────────────────────────
-# trde_tp: 0=보통(지정가), 3=시장가, 5=조건부지정가
-# dmst_stex_tp: KRX, NXT, SOR(스마트오더라우팅)
-
-def buy_stock(code: str, qty: int, price: int = 0,
-              trde_tp: str = "3", stex: str = "KRX") -> dict:
-    """
-    매수 주문 (kt10000).
-    엔드포인트: /api/dostk/ordr
-    trde_tp: "0"=지정가, "3"=시장가, "5"=조건부지정가
-    반환: {"ord_no": 주문번호, "dmst_stex_tp": 거래소}
-    """
-    data = {
-        "dmst_stex_tp": stex,
-        "stk_cd": code,
-        "ord_qty": str(qty),
-        "ord_uv": str(price) if price else "",
-        "trde_tp": trde_tp,
-        "cond_uv": "",
-    }
-    body = _call("kt10000", "/api/dostk/ordr", data)
-    ord_no = body.get("ord_no", "")
-    logger.info("매수 주문: %s %d주 → 주문번호 %s", code, qty, ord_no)
-    return body
-
-
-def sell_stock(code: str, qty: int, price: int = 0,
-               trde_tp: str = "3", stex: str = "KRX") -> dict:
-    """
-    매도 주문 (kt10001).
-    엔드포인트: /api/dostk/ordr
-    반환: {"ord_no": 주문번호, "dmst_stex_tp": 거래소}
-    """
-    data = {
-        "dmst_stex_tp": stex,
-        "stk_cd": code,
-        "ord_qty": str(qty),
-        "ord_uv": str(price) if price else "",
-        "trde_tp": trde_tp,
-        "cond_uv": "",
-    }
-    body = _call("kt10001", "/api/dostk/ordr", data)
-    ord_no = body.get("ord_no", "")
-    logger.info("매도 주문: %s %d주 → 주문번호 %s", code, qty, ord_no)
-    return body
 
 
 # ═════════════════════════════════════════
@@ -1336,7 +1280,7 @@ def get_program_trading_for_code(code: str) -> dict | None:
 
 
 # ═════════════════════════════════════════
-# 계좌 관리 (kt00001, kt00005, kt00008, kt10003)
+# 계좌 조회 (kt00001, kt00005, kt00008)
 # ═════════════════════════════════════════
 
 def get_deposit(detailed: bool = True) -> dict:
@@ -1401,24 +1345,6 @@ def get_uncleared_orders() -> list[dict]:
             "amount": _parse_int(item.get("exct_amt")),
         })
     return results
-
-
-def cancel_order(ord_no: str, code: str, qty: int, stex: str = "KRX") -> dict:
-    """
-    kt10003 — 주식 주문취소.
-    반환: {"ord_no": 취소주문번호, "orig_ord_no": 원주문번호, "cancel_qty": 취소수량}
-    """
-    body = _call("kt10003", "/api/dostk/ordr", {
-        "dmst_stex_tp": stex,
-        "orig_ord_no": ord_no,
-        "stk_cd": code,
-        "cncl_qty": str(qty),
-    })
-    return {
-        "ord_no": body.get("ord_no", ""),
-        "orig_ord_no": body.get("base_orig_ord_no", ""),
-        "cancel_qty": _parse_int(body.get("cncl_qty")),
-    }
 
 
 _securities_loan_cache: dict | None = None

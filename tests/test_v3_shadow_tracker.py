@@ -6,7 +6,7 @@ from stock.v3_shadow_tracker import (
     evaluate_pending_v3_shadow_days,
     evaluate_v3_shadow_day,
     load_v3_shadow_history,
-    record_v3_shadow_approved,
+    record_v3_shadow_selected,
     record_v3_shadow_screen,
 )
 
@@ -23,8 +23,6 @@ def _pick(code="000001", entry=100.0, tier="regular"):
         "v3_tier": tier,
         "v3_score": 82.0,
         "v3_axes": {"liquidity": 85.0, "entry": 80.0},
-        "news_issues": ["신규 공급 계약", "실적 개선"],
-        "news_summary": "직접 뉴스가 확인됨",
         "inv_foreign": 120_000,
         "inv_inst": -30_000,
         "inv_indiv": -90_000,
@@ -65,8 +63,6 @@ def test_shadow_screen_persists_compact_variants_without_large_analysis(tmp_path
     day = payload["days"]["2026-01-02"]
     assert set(day["v3_variants"]) == {"score_only", "gain_2_6"}
     assert day["v3_variants"]["score_only"]["selected"][0]["entry_price"] == 100.0
-    assert day["v3_variants"]["score_only"]["selected"][0]["news_issue_count"] == 2
-    assert day["v3_variants"]["score_only"]["selected"][0]["news_summary"] == "직접 뉴스가 확인됨"
     assert day["v3_variants"]["score_only"]["selected"][0]["inv_foreign"] == 120_000
     assert day["v3_variants"]["score_only"]["selected"][0]["investor_flow_source"] == "naver"
     assert day["v3_variants"]["score_only"]["selected"][0]["program_ratio"] == 12.5
@@ -74,7 +70,7 @@ def test_shadow_screen_persists_compact_variants_without_large_analysis(tmp_path
     assert "scored_candidates" not in text
 
 
-def test_approved_update_preserves_shadow_variants(tmp_path):
+def test_selected_update_preserves_shadow_variants(tmp_path):
     path = tmp_path / "shadow.json"
     pick = _pick()
     record_v3_shadow_screen(
@@ -83,11 +79,11 @@ def test_approved_update_preserves_shadow_variants(tmp_path):
         v3_variants={"score_only": _variant(pick)},
         path=path,
     )
-    record_v3_shadow_approved("2026-01-02", [_pick("000002", 200.0)], path=path)
+    record_v3_shadow_selected("2026-01-02", [_pick("000002", 200.0)], path=path)
 
     day = load_v3_shadow_history(path)["days"]["2026-01-02"]
     assert day["v3_variants"]["score_only"]["selected"][0]["stock_code"] == "000001"
-    assert day["v2_approved"][0]["stock_code"] == "000002"
+    assert day["v2_selected"][0]["stock_code"] == "000002"
 
 
 def test_shadow_day_uses_first_price_and_cost_for_every_group(tmp_path, monkeypatch):
@@ -102,7 +98,7 @@ def test_shadow_day_uses_first_price_and_cost_for_every_group(tmp_path, monkeypa
         },
         path=path,
     )
-    record_v3_shadow_approved("2026-01-02", [pick], path=path)
+    record_v3_shadow_selected("2026-01-02", [pick], path=path)
     monkeypatch.setattr("stock.backtest.next_market_day", lambda _d: date(2026, 1, 5))
 
     calls = []
@@ -123,7 +119,7 @@ def test_shadow_day_uses_first_price_and_cost_for_every_group(tmp_path, monkeypa
     )
 
     assert result["status"] == "complete"
-    assert result["groups"]["v2_approved"]["avg_net_return_pct"] == 0.7
+    assert result["groups"]["v2_selected"]["avg_net_return_pct"] == 0.7
     assert result["groups"]["v3_score_only"]["picks"][0]["first_price"] == 101.0
     assert len(calls) == 1
 
@@ -166,7 +162,7 @@ def test_pending_price_remains_retryable(tmp_path, monkeypatch):
     )
 
 
-def test_comparison_requires_twenty_common_approved_days(tmp_path):
+def test_comparison_requires_twenty_common_selected_days(tmp_path):
     path = tmp_path / "shadow.json"
     days = {}
     for index in range(20):
@@ -175,7 +171,7 @@ def test_comparison_requires_twenty_common_approved_days(tmp_path):
         days[day] = {
             "evaluation": {
                 "groups": {
-                    "v2_approved": group(0.1),
+                    "v2_selected": group(0.1),
                     "v3_score_only": group(0.2),
                     "v3_gain_2_6": group(0.3),
                     "v3_gain_2_6_t80": group(0.25),
@@ -190,6 +186,6 @@ def test_comparison_requires_twenty_common_approved_days(tmp_path):
     report = build_v3_shadow_comparison(path=path)
 
     assert report["ready_for_decision"] is True
-    assert report["common_days"]["v2_approved_vs_v3_score_only"] == 20
-    assert report["common_days"]["v2_approved_vs_v3_gain_2_6_t80"] == 20
+    assert report["common_days"]["v2_selected_vs_v3_score_only"] == 20
+    assert report["common_days"]["v2_selected_vs_v3_gain_2_6_t80"] == 20
     assert report["groups"]["v3_gain_2_6"]["avg_pct"] == 0.3

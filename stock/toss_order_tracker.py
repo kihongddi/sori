@@ -84,7 +84,7 @@ def _recommendations_for_rec_date(rec_date: str) -> list[dict]:
         d = date.fromisoformat(rec_date[:10])
     except Exception:
         return []
-    rows = get_recommendations_by_date(d, include_held=True)
+    rows = get_recommendations_by_date(d)
     out = []
     for row in rows:
         code = _norm_stk_cd(str(row.get("code") or row.get("stock_code") or ""))

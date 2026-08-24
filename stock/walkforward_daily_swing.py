@@ -20,7 +20,7 @@ import pandas as pd
 from stock.backtest import _eval_t1_prices_for_rec, _next_weekday, _result_outcome
 from stock.data import _norm_stk_cd, get_ohlcv_as_of
 from stock.screener import screen_stocks
-from news.scheduler_state import load_daily_recommendations
+from scheduler.state import load_daily_recommendations
 from utils.market_calendar import is_market_day
 
 logger = logging.getLogger("sori.stock.walkforward_daily_swing")

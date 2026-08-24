@@ -66,6 +66,13 @@ def load_v3_shadow_history(path: str | Path | None = None) -> dict:
     if payload.get("format_version") != _FORMAT_VERSION or not isinstance(payload.get("days"), dict):
         logger.warning("V3 shadow history format mismatch: %s", source)
         return {"format_version": _FORMAT_VERSION, "days": {}}
+    for day in payload["days"].values():
+        if not isinstance(day, dict):
+            continue
+        if "v2_selected" not in day and "v2_approved" in day:
+            day["v2_selected"] = day.pop("v2_approved")
+        if "selected_at" not in day and "approved_at" in day:
+            day["selected_at"] = day.pop("approved_at")
     return payload
 
 
@@ -105,7 +112,6 @@ def _compact_pick(item: dict) -> dict:
         or item.get("entry_close")
     )
     axes = item.get("v3_axes") if isinstance(item.get("v3_axes"), dict) else {}
-    news_issues = _text_list(item.get("news_issues"))[:5]
     return {
         "stock_code": code,
         "name": str(item.get("name") or item.get("stock_name") or code),
@@ -124,9 +130,6 @@ def _compact_pick(item: dict) -> dict:
         "volume_ratio20": _float(item.get("volume_ratio20")),
         "rsi": _float(item.get("rsi") or item.get("rsi14"), 50.0),
         "candidate_source": str(item.get("candidate_source") or ""),
-        "news_issues": news_issues,
-        "news_issue_count": len(news_issues),
-        "news_summary": str(item.get("news_summary") or "")[:300],
         "inv_foreign": int(_float(item.get("inv_foreign"))),
         "inv_inst": int(_float(item.get("inv_inst"))),
         "inv_indiv": int(_float(item.get("inv_indiv"))),
@@ -156,7 +159,7 @@ def record_v3_shadow_screen(
     path: str | Path | None = None,
     now: datetime | None = None,
 ) -> Path:
-    """Upsert the same-day algorithm outputs before AI approval. Sends no DM."""
+    """Upsert the same-day algorithm outputs. Sends no DM."""
     date.fromisoformat(str(rec_date_iso)[:10])
     payload = load_v3_shadow_history(path)
     days = payload.setdefault("days", {})
@@ -200,14 +203,14 @@ def record_v3_shadow_data_unavailable(
     return _save_v3_shadow_history(payload, path)
 
 
-def record_v3_shadow_approved(
+def record_v3_shadow_selected(
     rec_date_iso: str,
-    approved_items: list[dict],
+    selected_items: list[dict],
     *,
     path: str | Path | None = None,
     now: datetime | None = None,
 ) -> Path:
-    """Attach the exact V2 items that survived AI/DB/delivery approval."""
+    """Attach the exact V2 items stored and delivered as recommendations."""
     date.fromisoformat(str(rec_date_iso)[:10])
     payload = load_v3_shadow_history(path)
     days = payload.setdefault("days", {})
@@ -217,8 +220,8 @@ def record_v3_shadow_approved(
         "v2_screened": [],
         "v3_variants": {},
     }
-    day["approved_at"] = _now_iso(now)
-    day["v2_approved"] = [_compact_pick(item) for item in (approved_items or [])]
+    day["selected_at"] = _now_iso(now)
+    day["v2_selected"] = [_compact_pick(item) for item in (selected_items or [])]
     day.pop("evaluation", None)
     days[rec_date_iso] = day
     return _save_v3_shadow_history(payload, path)
@@ -325,7 +328,7 @@ def evaluate_v3_shadow_day(
         return price_cache[cache_key]
     groups: dict[str, list[dict]] = {
         "v2_screened": list(day.get("v2_screened") or []),
-        "v2_approved": list(day.get("v2_approved") or []),
+        "v2_selected": list(day.get("v2_selected") or []),
     }
     for name, variant in (day.get("v3_variants") or {}).items():
         groups[f"v3_{name}"] = list((variant or {}).get("selected") or [])
@@ -437,12 +440,12 @@ def build_v3_shadow_comparison(
         name: _series_stats([value for _day, value in rows])
         for name, rows in daily_by_group.items()
     }
-    approved_days = {day for day, _value in daily_by_group.get("v2_approved", [])}
+    selected_days = {day for day, _value in daily_by_group.get("v2_selected", [])}
     common_days: dict[str, int] = {}
     variant_names = sorted(name for name in daily_by_group if name.startswith("v3_"))
     for variant in variant_names:
         variant_days = {day for day, _value in daily_by_group.get(variant, [])}
-        common_days[f"v2_approved_vs_{variant}"] = len(approved_days & variant_days)
+        common_days[f"v2_selected_vs_{variant}"] = len(selected_days & variant_days)
     return {
         "recorded_days": len(payload.get("days") or {}),
         "required_common_days": int(required_common_days),

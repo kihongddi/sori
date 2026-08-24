@@ -4,14 +4,13 @@
 #
 # 실행 모드:
 #   py main.py         → 봇 정상 실행
-#   py main.py --test  → 뉴스 수집 테스트만 실행 (봇 안 켜짐)
+#   py main.py --test  → 핵심 모듈 안전 점검 (봇 안 켜짐)
 
 import os
 import sys
 import logging
 import re
 import subprocess
-import threading
 import signal
 import atexit
 from logging.handlers import RotatingFileHandler
@@ -27,11 +26,8 @@ _SORI_ROOT = Path(__file__).resolve().parent
 _SENSITIVE_LOG_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
 _SENSITIVE_CONFIG_NAMES = (
     "TELEGRAM_BOT_TOKEN",
-    "TELEGRAM_API_HASH",
-    "TELEGRAM_SESSION_STRING",
     "OPENROUTER_API_KEY",
     "GROQ_API_KEY",
-    "DART_API_KEY",
     "KIWOOM_APP_KEY",
     "KIWOOM_SECRET_KEY",
     "TOSS_CLIENT_ID",
@@ -315,7 +311,7 @@ def main():
     # 테스트 모드는 운영 봇을 건드리지 않는다.
     # 예전처럼 PID 정리보다 늦게 검사하면 `py main.py --test`가 실행 중인 봇을 종료할 수 있다.
     if "--test" in sys.argv:
-        run_news_test()
+        run_core_test()
         return
 
     _kill_previous_sori()
@@ -326,7 +322,7 @@ def main():
     bot_label = "소리"
     display_label = bot_label
     _safe_print("=" * 40)
-    _safe_print(f"  소리(SORI) - 주식 자동매매 알림봇")
+    _safe_print(f"  소리(SORI) - 주식 추천·복기 알림봇")
     _safe_print("=" * 40)
 
     # ── 1. 설정값 확인 ──────────────────────
@@ -351,33 +347,27 @@ def main():
         logger = logging.getLogger("sori.main")
         logger.warning("Boot catch-up 오류 (무시): %s", e)
 
-    # ── 3. 텔레그램 채널 리더 (뉴스 수집 + catch-up)
-    from news.channel_reader import run_channel_reader
-    channel_thread = threading.Thread(target=run_channel_reader, daemon=True)
-    channel_thread.start()
-
-    # ── 4. 봇 실행 ──────────────────────────
+    # ── 3. 봇 실행 ──────────────────────────
     try:
         run_bot(token=active_token)
     finally:
         _send_shutdown_notice(f"{bot_label} 봇 종료")
 
 
-def run_news_test():
+def run_core_test():
     """
-    뉴스 테스트 — 텔레그램 news_db 기반 브리핑.
+    외부 API와 운영 봇을 실행하지 않는 핵심 import 점검.
 
     실행: py main.py --test
     """
-    _safe_print("\n🧪 뉴스 테스트 모드")
+    _safe_print("\n🧪 SORI 핵심 점검 모드")
     _safe_print("-" * 40)
 
-    from news.news_db import get_today_news, get_news_count
-    _safe_print(f"news_db 전체: {get_news_count()}건")
-    today = get_today_news(20)
-    _safe_print(f"오늘 뉴스: {len(today)}건")
-    for n in today[:10]:
-        _safe_print(f"  [{n.get('source','')}] {n['title'][:60]}")
+    from scheduler.jobs import setup_jobs  # noqa: F401
+    from stock.screener import screen_stocks  # noqa: F401
+    import stock.v3_engine  # noqa: F401
+    import stock.trade_review  # noqa: F401
+    from telegram_bot.sender import send_message_ok  # noqa: F401
 
     _safe_print("\n✅ 테스트 완료!")
 

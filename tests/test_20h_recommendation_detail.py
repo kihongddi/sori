@@ -1,4 +1,4 @@
-from news.scheduler import (
+from scheduler.jobs import (
     _buy_snapshot_from_orders,
     _format_20h_recommendation_detail,
     _format_20h_recommendation_summary,
@@ -26,13 +26,7 @@ def _sample_item():
         "inv_foreign": 17000,
         "inv_inst": 1000,
         "inv_indiv": 0,
-        "score_breakdown": {
-            "news": 0.0,
-            "news_count": 3,
-            "weights": {"news": 0.0},
-            "factors": {"negative_news_hits": 0},
-        },
-        "news_issues": ["해외", "성추청", "채비"],
+        "score_breakdown": {},
         "risk_warnings": ["거래대금 부족 (23억)", "거래량 미달 (20일평균 0.91배)"],
         "overnight_technical": {
             "axes": {
@@ -92,7 +86,6 @@ def test_20h_detail_formats_actual_buy_and_next_day_levels():
     assert "[20:00 점검 1/1]" in text
     assert "삼영전자" in text
     assert "시드 100%" in text
-    assert "뉴스: 가산 0점" not in text
     assert "매도 D" in text
     assert "10~20%씩 분할" in text
     assert "매수: 14,905.89원" in text
@@ -114,7 +107,6 @@ def test_20h_summary_counts_confirmed_seed_and_slippage():
     assert "추천 1종목(메인 0/위험 1)" in text
     assert "시드 100%" in text
     assert "매도 D" in text
-    assert "뉴스: 가산 0점" not in text
     assert "매수확인 1/1" in text
     assert "투입 17,618,760원" in text
     assert "평균 괴리 +1.40%" in text
@@ -155,7 +147,7 @@ def test_buy_snapshot_uses_only_post_recommendation_filled_buys():
         },
     ]
 
-    from news.scheduler import _parse_kst_datetime
+    from scheduler.jobs import _parse_kst_datetime
 
     snap = _buy_snapshot_from_orders(orders, anchor_dt=_parse_kst_datetime("2026-06-18 15:00:00"))
 
@@ -197,8 +189,8 @@ def test_seed_allocation_sums_to_100_and_penalizes_thin_liquidity():
     assert rows[1]["profile"]["grade"] in {"C", "D"}
 
 
-def test_saved_15h_summary_shows_market_seed_and_news_zero_without_good_news_promo(monkeypatch):
-    import news.scheduler as scheduler
+def test_saved_15h_summary_shows_market_and_seed(monkeypatch):
+    import scheduler.jobs as scheduler
 
     monkeypatch.setattr(scheduler, "_is_nxt_code", lambda code: False)
     text = _format_saved_swing_recommendations_summary(
@@ -210,8 +202,6 @@ def test_saved_15h_summary_shows_market_seed_and_news_zero_without_good_news_pro
     assert "[KRX]" in text
     assert "삼영전자(005680)" in text
     assert "시드 100%" in text
-    assert "뉴스: 가산 0점" not in text
-    assert "뉴스 호재" not in text
 
 
 def test_orderbook_summary_extracts_spread_and_depth():

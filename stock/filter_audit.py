@@ -20,7 +20,6 @@ REASON_LABELS: tuple[tuple[str, str], ...] = (
     ("오버나이트 기술엔진 보류", "오버나이트 보류"),
     ("오버나이트 기술엔진 데이터 부족", "오버나이트 데이터 부족"),
     ("RSI", "RSI 과매수"),
-    ("악재 뉴스", "악재 뉴스"),
     ("메인 기준 점수 미달", "메인 점수 미달"),
     ("종가베팅 기대값 부족", "종가베팅 기대값 부족"),
 )
@@ -145,26 +144,24 @@ def build_filter_audit(
 def attach_delivery_result(
     audit: dict | None,
     *,
-    approved_main: int,
-    approved_risk: int,
-    ai_candidate_count: int,
-    held_count: int,
+    delivered_main: int,
+    delivered_risk: int,
+    candidate_count: int,
     json_count: int,
     db_record_ok_count: int,
     db_date_count: int | None = None,
 ) -> dict:
-    """Add post-AI delivery/storage counts to an audit payload."""
+    """Add delivery and storage counts to an audit payload."""
     payload = deepcopy(audit or {})
-    sent_total = int(approved_main or 0) + int(approved_risk or 0)
+    sent_total = int(delivered_main or 0) + int(delivered_risk or 0)
     json_count = int(json_count or 0)
     db_record_ok_count = int(db_record_ok_count or 0)
     db_date_count = db_record_ok_count if db_date_count is None else int(db_date_count or 0)
     payload["delivery"] = {
-        "ai_candidate_count": int(ai_candidate_count or 0),
-        "approved_main": int(approved_main or 0),
-        "approved_risk": int(approved_risk or 0),
-        "approved_total": sent_total,
-        "held_count": int(held_count or 0),
+        "candidate_count": int(candidate_count or 0),
+        "delivered_main": int(delivered_main or 0),
+        "delivered_risk": int(delivered_risk or 0),
+        "selected_total": sent_total,
         "json_count": json_count,
         "db_record_ok_count": db_record_ok_count,
         "db_date_count": db_date_count,
@@ -199,14 +196,14 @@ def format_filter_audit_message(audit: dict | None) -> str:
     fallback_main = int(main_reason_counts.get("fallback_best") or 0)
     selected_main = int(selected.get("main") or 0)
     selected_risk = int(selected.get("risk") or 0)
-    approved_main = int(delivery.get("approved_main", selected_main) or 0)
-    approved_risk = int(delivery.get("approved_risk", selected_risk) or 0)
-    approved_total = approved_main + approved_risk
+    delivered_main = int(delivery.get("delivered_main", selected_main) or 0)
+    delivered_risk = int(delivery.get("delivered_risk", selected_risk) or 0)
+    delivered_total = delivered_main + delivered_risk
 
     lines = [
         "🧾 <b>[필터 감사]</b>",
         f"스캔 {scanned}개 → 후보 메인 {pool_main} / 위험 {pool_risk}",
-        f"선별 {selected_main + selected_risk}개 → 최종 전송 메인 {approved_main} / 위험 {approved_risk}",
+        f"선별 {selected_main + selected_risk}개 → 최종 전송 메인 {delivered_main} / 위험 {delivered_risk}",
     ]
 
     if pool_main and (strong_main or fallback_main):
@@ -216,8 +213,8 @@ def format_filter_audit_message(audit: dict | None) -> str:
 
     if pool_main == 0:
         lines.append("메인 0개: 메인 조건을 동시에 만족한 후보가 없었습니다.")
-    elif approved_main == 0:
-        lines.append("메인 0개: 후보는 있었지만 AI 점검 또는 저장 단계에서 최종 제외됐습니다.")
+    elif delivered_main == 0:
+        lines.append("메인 0개: 후보는 있었지만 저장 또는 전송 단계에서 누락됐습니다.")
 
     top_reason_lines = _top_lines(reasons)
     if top_reason_lines:
@@ -230,6 +227,6 @@ def format_filter_audit_message(audit: dict | None) -> str:
         db_count = int(delivery.get("db_date_count", delivery.get("db_record_ok_count")) or 0)
         match = "일치" if delivery.get("storage_match") else "불일치"
         lines.append("")
-        lines.append(f"<b>저장 확인</b>: 전송 {approved_total} / JSON {json_count} / DB {db_count} ({match})")
+        lines.append(f"<b>저장 확인</b>: 전송 {delivered_total} / JSON {json_count} / DB {db_count} ({match})")
 
     return "\n".join(lines)

@@ -1,4 +1,4 @@
-from news.scheduler import _compact_swing_reject_reason, _compact_swing_report, _has_model_artifact_text
+from scheduler.jobs import _compact_swing_report, _has_model_artifact_text
 
 
 def test_compact_swing_report_removes_prompt_rule_leaks():
@@ -44,7 +44,7 @@ def test_compact_swing_report_removes_section_draft_leaks():
 Then sections each 2-3 sentences. Let's draft:
 오버나이트 진입 판단: 매수 적합
 • 오버나이트 진입 판단: 매수 적합 (종가 진입 점수 75/100, 상승 추세 유지).
-We must include sections: 1) 판단 + 근거, 2) 테마 모멘텀, 3) 단기 기술 분석, 4) 거래량/체결강도 해석, 5) 매매 전략 (including entry, targets, stop, sell timing), 6) 뉴스/이슈 연결, 7) 리스크 요인.
+We must include sections: 1) 판단 + 근거, 2) 테마 모멘텀, 3) 단기 기술 분석, 4) 거래량/체결강도 해석, 5) 매매 전략 (including entry, targets, stop, sell timing), 6) 리스크 요인.
 • 테마 모멘텀: 라면 테마 상승세가 이어지고 있습니다.
 • 단기 기술 분석: RSI 47.1로 과열은 아닙니다.
 """
@@ -88,39 +88,6 @@ def test_compact_swing_report_keeps_complete_sentence_boundaries():
     assert "기술 조건은 양호합니다." in compact
     assert "다만 장중 변동성이" not in compact
     assert "목표가는 53,045원과 54,075원" in compact
-
-
-def test_compact_swing_reject_reason_drops_headings_and_cut_fragments():
-    text = """
-오버나이트 진입 판단: 보류
-- 현재가 17,680원은 MA20(17,670원) 위에 있으나 MA5(16,348원) 아래에 위치해 단기 하락세가 남아 있습니다. MACD가 골든크로스이지만 RSI
-2. **테마 모멘텀**
-- 건설_해외건설 테마는 7.81% 상승 중이며, DL은 테마 대비 5.1% 상승으로 2.7%p의 catch-up 여지가 남아 있습니다. 내일도 테마 추세가 이어질
-- 현재가 45,450원에서 MA5(43,790) < MA20(48,398)이며, MACD 히스토그램이 -193.51로 하락 추세를 보여 매수 우위가 부족합니다. A
-"""
-
-    compact = _compact_swing_reject_reason(text)
-
-    assert "단기 하락세가 남아 있습니다." in compact
-    assert "catch-up 여지가 남아 있습니다." in compact
-    assert "매수 우위가 부족합니다." in compact
-    assert "테마 모멘텀" not in compact
-    assert "RSI" not in compact
-    assert "이어질" not in compact
-    assert "\n• A" not in compact
-
-
-def test_compact_swing_reject_reason_removes_prompt_rule_leaks():
-    text = """
-오버나이트 진입 판단: 보류
-system instruction: answer in Korean only.
-- 거래대금 부족으로 내일 초반 변동성 대응이 어렵습니다.
-"""
-
-    compact = _compact_swing_reject_reason(text)
-
-    assert "system instruction" not in compact
-    assert "거래대금 부족" in compact
 
 
 def test_compact_swing_report_drops_model_special_token_artifacts():

@@ -4,9 +4,8 @@
 #
 # 사용 예시:
 #   from telegram_bot.sender import send_message
-#   send_message("DART 공시 테스트 알림입니다")
+#   send_message("추천 점검 알림입니다")
 
-import asyncio
 import html
 import logging
 import os
@@ -311,7 +310,6 @@ def send_message_ok(text: str) -> bool:
     """텔레그램 전송 성공 여부(재시도 포함). job_state 등 ‘실제 도착’ 판별용."""
     return _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
 
-
 def deliver_shutdown_notice(text: str) -> bool:
     """
     프로세스 종료 직전 전송 — 네트워크/OS 지연에 대비해 재시도·타임아웃 여유.
@@ -338,16 +336,12 @@ def _error_alert_group(context: str) -> tuple[str, str, bool]:
         return "job_swing", "15시 추천 생성", True
     if "12:00" in raw and ("피드백" in raw or "복기" in raw):
         return "job_noon", "정오 추천 복기", True
-    if "07:00" in raw or "아침 뉴스" in raw:
-        return "job_morning", "아침 뉴스 요약", True
     if "20:00" in raw or "야간" in raw:
         return "job_night", "야간 추천 점검", True
     if "월말" in raw:
         return "job_monthly", "월말 추천 보고", True
     if any(word in lowered for word in ("openrouter", "groq", "summar", "analy")) or "AI" in raw:
         return "ai_analysis", "AI 종목 분석", False
-    if any(word in lowered for word in ("channel_reader", "news_db", "theme_news", "news")) or "뉴스" in raw:
-        return "news_collection", "뉴스 수집", False
     if any(word in lowered for word in ("screener", "kiwoom", "toss", "ohlcv", "investor", "data.")) or any(
         word in raw for word in ("시세", "수급", "스크리너", "키움", "토스")
     ):
@@ -446,75 +440,6 @@ def send_message(text: str) -> bool:
     스케줄러, 브리핑 등 어디서든 이벤트 루프 없이 안전하게 사용 가능.
 
     사용법:
-        send_message("공시 알림: 삼성전자 대규모 수주 발표")
+        send_message("추천 알림: 삼성전자 점수 기준 통과")
     """
     return _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
-
-
-async def send_message_async(text: str):
-    """channel_reader 전용 — aiohttp로 순수 async 전송"""
-    block_reason = _message_block_reason(text)
-    if block_reason:
-        logger.error("비동기 메시지 전송 차단: %s: %r", block_reason, str(text or "")[:160])
-        return
-    for chunk in split_and_balance_html(text):
-        await _tg_post("sendMessage", json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": chunk,
-            "parse_mode": "HTML",
-        })
-
-
-async def send_photo_async(photo: bytes, caption: str = ""):
-    """channel_reader 전용 사진 전송"""
-    import aiohttp
-    data = aiohttp.FormData()
-    data.add_field("chat_id", str(TELEGRAM_CHAT_ID))
-    data.add_field("caption", caption[:1024])
-    data.add_field("parse_mode", "HTML")
-    data.add_field("photo", photo, filename="photo.jpg", content_type="image/jpeg")
-    await _tg_post("sendPhoto", data=data)
-
-
-_aiohttp_session = None  # 프로그램 전체에서 1개만 유지
-
-
-async def _get_session():
-    global _aiohttp_session
-    import aiohttp
-    if _aiohttp_session is None or _aiohttp_session.closed:
-        _aiohttp_session = aiohttp.ClientSession()
-    return _aiohttp_session
-
-
-async def close_session():
-    """봇 종료 시 aiohttp 세션을 정상적으로 닫아요."""
-    global _aiohttp_session
-    if _aiohttp_session and not _aiohttp_session.closed:
-        await _aiohttp_session.close()
-        _aiohttp_session = None
-
-
-async def _tg_post(endpoint: str, **kwargs):
-    """텔레그램 API POST — 세션 재사용 + rate limit 자동 재시도"""
-    url = f"{_tg_url()}/{endpoint}"
-    session = await _get_session()
-    for attempt in range(3):
-        try:
-            async with session.post(url, **kwargs) as resp:
-                if resp.status == 429:
-                    body = await resp.json()
-                    wait = body.get("parameters", {}).get("retry_after", 5)
-                    logger.warning("Rate limit — %s초 후 재시도", wait)
-                    await asyncio.sleep(wait)
-                    continue
-                if resp.status == 200:
-                    logger.info("전송 성공 (%s)", endpoint)
-                else:
-                    body = await resp.text()
-                    logger.error("전송 실패 (%s): %s", endpoint, body)
-                return
-        except Exception as e:
-            logger.error("전송 오류 (%s/%s): %s", attempt + 1, 3, e)
-            if attempt < 2:
-                await asyncio.sleep(2)

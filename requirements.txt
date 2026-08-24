@@ -1,44 +1,13 @@
-# 소리(SORI) 프로젝트 필요 라이브러리
-
-# 텔레그램 봇 (job-queue = 자동 스케줄 기능 포함)
-python-telegram-bot[job-queue]==21.6
-
-# .env 파일에서 설정값 불러오기
+# SORI 운영 의존성
+python-telegram-bot[job-queue]==22.7
 python-dotenv==1.0.1
-
-# HTTP 요청
 requests==2.32.3
-
-# RSS 뉴스 파싱
-feedparser==6.0.11
-
-# 비동기 HTTP (채널 리더 → 텔레그램 전송용)
-aiohttp==3.9.5
-
-# 텔레그램 채널 리더 (유저 계정으로 채널 감시)
-telethon==1.42.0
-
-# AI 요약 (Claude primary / Groq fallback / Gemini fallback)
-anthropic>=0.30.0
-openai>=1.30.0
-groq==1.1.2
-google-genai==1.70.0
-
-# 시간대 처리 (한국 KST)
-pytz==2026.1
-
-# 국내 주식 데이터 (B파트 — KRX 직접 연동)
-pykrx                  # OHLCV, 투자자매매, PER/PBR, 시가총액
-finance-datareader     # pykrx fallback + 종목 리스트 (KOSPI/KOSDAQ)
-plotly                 # finance-datareader 의존성
-holidays               # 한국 공휴일 자동 감지
-
-# WebSocket (Kiwoom 조건검색 실시간)
+openai==2.32.0
+pytz==2026.1.post1
+holidays==0.95
+finance-datareader==0.9.110
+pykrx
 websocket-client==1.9.0
-
-# 데이터 분석 (Z-Score ATR 계산)
-pandas
-numpy
-
-sqlalchemy==2.0.40
-
+pandas==3.0.2
+numpy==2.4.4
+SQLAlchemy==2.0.40

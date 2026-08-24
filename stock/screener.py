@@ -23,11 +23,9 @@
 #   ETF/ETN:   장후 18:00~20:00 연장 가능
 #   관리종목:  시간외 거래 불가
 
-import re
 import logging
 import os
-from datetime import date, datetime, time as dt_time
-from zoneinfo import ZoneInfo
+from datetime import date, datetime
 
 from stock.data import (
     get_ohlcv,
@@ -37,9 +35,7 @@ from stock.data import (
     get_realtime_price,
     _norm_stk_cd,
 )
-from news.digest import lookup_stock as lookup_news_digest
-from news.news_db import search_company_news, search_news
-from stock.strategy_score import score_stock, issues_to_news_texts
+from stock.strategy_score import score_stock
 from stock.backtest import get_blended_adaptive_weight_adjustments
 from stock.overnight_technical import analyze_overnight_setup
 from stock.sori_discipline import analyze_entry_discipline
@@ -56,8 +52,6 @@ from stock.v3_engine import (
     V3_WEIGHTS,
     select_live_v3_candidates,
 )
-
-_KSTZ = ZoneInfo("Asia/Seoul")
 
 logger = logging.getLogger("sori.stock.screener")
 
@@ -119,12 +113,6 @@ MIXED_V2_DIVERSIFICATION_MAX_DAILY_GAIN_NXT = float(os.getenv("SCREENER_MIXED_V2
 MIXED_V2_DIVERSIFICATION_MIN_VOLUME_RATIO = float(os.getenv("SCREENER_MIXED_V2_DIVERSIFICATION_MIN_VOLUME_RATIO", "0.3"))
 
 _ETF_KEYWORDS = {"ETF", "ETN", "레버리지", "인버스", "TIGER", "KODEX", "ARIRANG", "KINDEX", "KOSEF"}
-
-_FALLBACK_ISSUE_STOPWORDS = {
-    "오늘", "관련", "기자", "시장", "증시", "주가", "종목", "뉴스", "속보", "단독",
-    "공시", "발표", "확인", "전망", "실적", "상승", "하락", "투자", "분석",
-}
-
 
 def _bounded(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, float(value or 0.0)))
@@ -219,8 +207,6 @@ def _overnight_edge_score(stock: dict) -> dict:
         penalty += 12.0
     elif day_gain >= 20.0:
         penalty += 7.0
-    if any("악재" in w or "유상증자" in w or "소송" in w for w in warnings):
-        penalty += 12.0
     if upper_wick >= 4.0:
         penalty += 5.0
 
@@ -292,8 +278,6 @@ def _two_way_main_decision(stock: dict, *, min_trading_value: int) -> tuple[bool
         blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
     if inv_foreign < 0 and inv_inst < 0:
         blockers.append("외인+기관 동시매도")
-    if any("악재 뉴스" in w for w in warnings):
-        blockers.append("악재 뉴스")
     if overnight_verdict in ("위험", "보류", "데이터 부족"):
         blockers.append(f"오버나이트 기술엔진 {overnight_verdict}")
 
@@ -457,8 +441,6 @@ def _mixed_v2_main_decision(stock: dict, *, min_trading_value: int) -> tuple[boo
         blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
     if inv_foreign < 0 and inv_inst < 0:
         blockers.append("외인+기관 동시매도")
-    if any("악재" in w for w in warnings):
-        blockers.append("악재 뉴스")
     if overnight_verdict == "데이터 부족":
         blockers.append("기술 데이터 부족")
 
@@ -520,8 +502,6 @@ def _mixed_v2_diversification_fill_ok(stock: dict) -> tuple[bool, list[str]]:
         blockers.append(f"거래량 부족 ({volume_ratio:.2g}배)")
     if overnight_verdict == "데이터 부족":
         blockers.append("기술 데이터 부족")
-    if any("악재" in str(x) for x in (stock.get("risk_warnings") or [])):
-        blockers.append("악재 뉴스")
 
     return not blockers, list(dict.fromkeys(blockers))
 
@@ -608,59 +588,6 @@ def _is_kiwoom_configured() -> bool:
 
 def _is_etf(name: str) -> bool:
     return any(kw in name.upper() for kw in _ETF_KEYWORDS)
-
-
-def _fallback_issues_from_news_search(
-    name: str,
-    theme: str = "",
-    code: str = "",
-    limit: int = 3,
-    until_dt: datetime | None = None,
-) -> list[str]:
-    """
-    digest 이슈가 비었을 때 news_db 검색 결과에서 짧은 이슈 키워드를 뽑아 보강한다.
-    until_dt: 주어지면 그 시각 이전 뉴스만 사용(워크포워드용).
-    """
-    rows = search_company_news(
-        code,
-        name,
-        limit=max(1, limit),
-        until_dt=until_dt,
-    )
-    if not rows and theme:
-        rows = search_news(theme, limit=max(1, limit), until_dt=until_dt)
-    issues: list[str] = []
-    seen: set[str] = set()
-
-    for row in rows:
-        text = str(row or "")
-        # "[YYYY-MM-DD] 제목 — 본문스니펫" 형식에서 제목 우선 추출
-        if "—" in text:
-            text = text.split("—", 1)[0]
-        text = re.sub(r"^\[[^\]]+\]\s*", "", text).strip()
-        if not text:
-            continue
-
-        # 종목명 제거 + 짧은 한글 토큰 추출
-        text = text.replace(name, " ").replace(theme, " ")
-        tokens = re.findall(r"[가-힣A-Za-z0-9]{2,16}", text)
-        token = next(
-            (
-                t for t in tokens
-                if t not in _FALLBACK_ISSUE_STOPWORDS
-            ),
-            None,
-        )
-        issue = token or text[:24]
-        issue = issue.strip()
-        if not issue or issue in seen:
-            continue
-        seen.add(issue)
-        issues.append(issue)
-        if len(issues) >= 3:
-            break
-
-    return issues
 
 
 def _get_trading_hours(name: str, code: str = "") -> dict:
@@ -809,7 +736,6 @@ def _attach_entry_guidance(enriched: dict, df=None) -> dict:
         df,
         enriched,
         current_price=enriched.get("current_price") or enriched.get("close_price"),
-        news_texts=enriched.get("news_issues") or [],
     )
     enriched["discipline_json"] = guidance
     enriched["entry_guidance"] = guidance.get("summary", "")
@@ -1197,8 +1123,7 @@ def screen_stocks(
             adaptive = get_blended_adaptive_weight_adjustments()
             if adaptive:
                 logger.info(
-                    "점수표 적응(블렌드 25%%): news=%.3f flow=%.3f quant=%.3f theme=%.3f sample=%d",
-                    adaptive.get("news", 1.0),
+                    "점수표 적응(블렌드 25%%): flow=%.3f quant=%.3f theme=%.3f sample=%d",
                     adaptive.get("flow", 1.0),
                     adaptive.get("quant", 1.0),
                     adaptive.get("theme", 1.0),
@@ -1206,10 +1131,6 @@ def screen_stocks(
                 )
         except Exception as _ae:
             logger.warning("적응 가중치 로드 실패(중립 유지): %s", _ae)
-
-    news_cutoff: datetime | None = None
-    if as_of is not None:
-        news_cutoff = datetime.combine(as_of, dt_time(23, 59, 59), tzinfo=_KSTZ)
 
     # ── 투자자별 전 종목 1회 사전 로드 ──────────────────────────
     # 15:00 추천은 장중 최신성이 중요하므로 ka10063을 우선 사용한다.
@@ -1270,51 +1191,8 @@ def screen_stocks(
         gap = e.get("catchup_gap", 0)
         stock_diff = e.get("stock_diff", 0)
 
-        # ════════════════════════════════════
-        # 뉴스 다이제스트 조회 (이슈/키워드 기반)
-        # ════════════════════════════════════
-        news_info = None if as_of is not None else lookup_news_digest(name)
-        issues = []
-        if news_info:
-            raw_issues = news_info.get("issues", [])
-            if isinstance(raw_issues, list):
-                issues = [str(x).strip() for x in raw_issues if str(x).strip()]
-            elif isinstance(raw_issues, str) and raw_issues.strip():
-                issues = [raw_issues.strip()]
-            # 하위호환: 구형 digest(sentiment/reason)만 있는 경우 최소 이슈를 보강한다.
-            if not issues:
-                reason = str(news_info.get("reason") or "").strip()
-                sentiment = str(news_info.get("sentiment") or "").strip()
-                if reason:
-                    issues = [reason]
-                elif sentiment:
-                    issues = [f"감성:{sentiment}"]
-        if not issues and as_of is None:
-            issues = _fallback_issues_from_news_search(
-                name,
-                stock.get("theme", ""),
-                code=str(stock.get("stock_code") or ""),
-                limit=3,
-                until_dt=news_cutoff,
-            )
-        e["news_issues"] = issues
-        e["news_summary"] = str(news_info.get("summary", "")) if news_info else ""
-
-        # 뉴스 기반 리스크 체크
-        RISK_KEYWORDS = {
-            "유상증자", "유증", "오너리스크", "불법", "조사", "압수수색",
-            "회생", "파산", "손실", "적자", "분식회계", "배임", "횡령",
-            "감사보고", "제재", "소송", "배상", "청구", "상장폐지", "퇴출",
-        }
-        news_risks = []
-        for issue in issues:
-            for rk in RISK_KEYWORDS:
-                if rk in issue:
-                    news_risks.append(issue)
-                    break
-
         # 공통 전략 점수표 적용 (참고값) + 실제 종가베팅 선발 점수 계산
-        score = score_stock(e, issues_to_news_texts(issues), adaptive=adaptive)
+        score = score_stock(e, adaptive=adaptive)
         legacy_total = float(score.get("total") or 0.0)
         edge = _overnight_edge_score(e)
         score_with_edge = dict(score)
@@ -1356,10 +1234,6 @@ def screen_stocks(
             ultra_reasons.append(f"외국인({inv_f:+,})+기관({inv_i:+,}) 동시 매도")
         if not e.get("above_ma5", True):
             ultra_reasons.append(f"종가 < MA5({e.get('ma5',0):,.0f})")
-
-        # 요청 반영: 악재 하나라도 있으면 즉시 초고위험
-        if news_risks:
-            ultra_reasons.append(f"악재 뉴스 감지: {', '.join(news_risks[:3])}")
 
         if rsi > MAX_RSI_MAIN:
             warnings.append(f"RSI {rsi:.1f} 과매수")
@@ -1631,8 +1505,7 @@ def screen_stocks(
         return result
 
     if selected_mode == "two_way":
-        # Ultra-high-risk rows are hard blocks: thin liquidity, bad news,
-        # broken trend, or other reasons that should never refill an empty slot.
+        # Ultra-high-risk rows are hard blocks that should never refill an empty slot.
         all_pool = main_pool + high_risk_pool
         two_way_main_pool: list[dict] = []
         risk_pool: list[dict] = []

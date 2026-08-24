@@ -18,7 +18,6 @@ def _minimal_candidate(**extra):
         "inv_foreign": 100,
         "inv_inst": 100,
         "is_sanghan": False,
-        "news_issues": [],
         "overnight_verdict": "위험",
         "overnight_score": 45.0,
         "screen_score": 70.0,
@@ -38,12 +37,10 @@ def test_overnight_verdict_below_floor_is_not_forced_into_recommendation(monkeyp
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 45.0},
+        lambda s, adaptive=None: {"total": 45.0},
     )
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
@@ -67,10 +64,8 @@ def test_default_floor_keeps_non_blocked_candidate_as_risk(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 30.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 30.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 18.0, "components": {}, "notes": []},
@@ -90,10 +85,8 @@ def test_two_way_blocks_plus_15_chase_from_recommendations(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 90.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 90.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 88.0, "components": {}, "notes": []},
@@ -129,10 +122,8 @@ def test_two_way_prefers_calm_risk_over_soft_chase_candidate(monkeypatch):
         return {"total": float(stock["edge"]), "components": {}, "notes": []}
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 90.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 90.0})
     monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
     monkeypatch.setattr("stock.screener.TWO_WAY_MAX_RECOMMENDATIONS", 1)
 
@@ -167,12 +158,10 @@ def test_overnight_verdict_danger_cannot_be_main_by_legacy_score(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 56.0},
+        lambda s, adaptive=None: {"total": 56.0},
     )
 
     candidate = _minimal_candidate(stock_diff=13.0, overnight_verdict="위험", overnight_score=52.0)
@@ -193,12 +182,10 @@ def test_no_main_does_not_promote_best_risk_as_center_candidate(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 54.0},
+        lambda s, adaptive=None: {"total": 54.0},
     )
 
     candidate = _minimal_candidate(stock_diff=18.0, overnight_verdict="위험", overnight_score=48.0)
@@ -216,12 +203,10 @@ def test_no_main_does_not_promote_fatal_technical_data_gap(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 60.0},
+        lambda s, adaptive=None: {"total": 60.0},
     )
 
     candidate = _minimal_candidate(
@@ -244,12 +229,10 @@ def test_two_way_blocks_thin_liquidity_from_risk_recommendations(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 90.0},
+        lambda s, adaptive=None: {"total": 90.0},
     )
 
     candidate = _minimal_candidate(
@@ -278,10 +261,8 @@ def test_two_way_keeps_moderate_liquidity_as_small_risk_recommendation(monkeypat
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 90.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 90.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 70.0, "components": {}, "notes": []},
@@ -318,10 +299,8 @@ def test_two_way_uses_safe_reserve_to_reach_two_daily_picks(monkeypatch):
         return {"total": total, "components": {}, "notes": []}
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 41.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 41.0})
     monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
     monkeypatch.setattr("stock.screener.TWO_WAY_MIN_RECOMMEND_SCORE", 52.0)
 
@@ -358,12 +337,10 @@ def test_two_way_main_uses_optimized_policy(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 41.0},
+        lambda s, adaptive=None: {"total": 41.0},
     )
 
     candidate = _minimal_candidate(overnight_verdict="양호", overnight_score=70.0, stock_diff=8.0)
@@ -382,12 +359,10 @@ def test_does_not_fill_slots_with_hard_blocked_candidates(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 90.0},
+        lambda s, adaptive=None: {"total": 90.0},
     )
 
     good = _minimal_candidate(
@@ -431,10 +406,8 @@ def test_no_main_day_caps_when_all_risk_picks_are_overheated(monkeypatch):
         return {"total": float(stock["edge"]), "components": {}, "notes": []}
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 41.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 41.0})
     monkeypatch.setattr("stock.screener._overnight_edge_score", fake_edge)
 
     candidates = [
@@ -502,12 +475,10 @@ def test_screen_stocks_prefers_ka10063_intraday_investor_cache(monkeypatch):
         },
     )
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
     monkeypatch.setattr(
         "stock.screener.score_stock",
-        lambda s, texts, adaptive=None: {"total": 41.0},
+        lambda s, adaptive=None: {"total": 41.0},
     )
 
     buckets = screen_stocks(
@@ -529,10 +500,8 @@ def test_mixed_v2_selects_main_with_blended_score(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 70.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 70.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 60.0, "components": {}, "notes": []},
@@ -564,10 +533,8 @@ def test_mixed_v2_keeps_non_main_as_risk_without_skipping(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 45.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 45.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 50.0, "components": {}, "notes": []},
@@ -596,10 +563,8 @@ def test_mixed_v2_uses_daily_fill_to_avoid_empty_recommendation(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 40.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 40.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 30.0, "components": {}, "notes": []},
@@ -631,10 +596,8 @@ def test_v3_shadow_mode_guarantees_one_pick_without_changing_default(monkeypatch
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 70.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 70.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 70.0, "components": {}, "notes": []},
@@ -682,10 +645,8 @@ def test_mixed_v2_can_attach_three_unsent_v3_shadow_variants(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 70.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 70.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 70.0, "components": {}, "notes": []},
@@ -732,10 +693,8 @@ def test_v3_shadow_failure_never_breaks_operational_mixed_v2(monkeypatch):
         return _attach_entry_guidance(dict(stock), None)
 
     monkeypatch.setattr("stock.screener.enrich_stock", fake_enrich)
-    monkeypatch.setattr("stock.screener.lookup_news_digest", lambda _n: None)
-    monkeypatch.setattr("stock.screener._fallback_issues_from_news_search", lambda *a, **k: [])
     monkeypatch.setattr("stock.screener.get_blended_adaptive_weight_adjustments", lambda: None)
-    monkeypatch.setattr("stock.screener.score_stock", lambda s, texts, adaptive=None: {"total": 70.0})
+    monkeypatch.setattr("stock.screener.score_stock", lambda s, adaptive=None: {"total": 70.0})
     monkeypatch.setattr(
         "stock.screener._overnight_edge_score",
         lambda _s: {"total": 70.0, "components": {}, "notes": []},

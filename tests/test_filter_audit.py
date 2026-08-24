@@ -35,10 +35,9 @@ def test_filter_audit_counts_reasons_and_formats_message():
     )
     audit = attach_delivery_result(
         audit,
-        approved_main=0,
-        approved_risk=1,
-        ai_candidate_count=1,
-        held_count=0,
+        delivered_main=0,
+        delivered_risk=1,
+        candidate_count=1,
         json_count=1,
         db_record_ok_count=1,
     )

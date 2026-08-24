@@ -35,21 +35,11 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 # 내 텔레그램 채팅 ID (메시지를 받을 곳)
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# DART 공시 API 키 (opendart.fss.or.kr에서 발급)
-DART_API_KEY = os.getenv("DART_API_KEY")
-
-# Telethon API 키 (my.telegram.org에서 발급)
-TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
-TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
-
 # OpenRouter API 키 (openrouter.ai)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 # Groq API 키 (console.groq.com에서 발급) — fallback 전용
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-# Telethon StringSession 문자열 (generate_session.py로 생성, 로컬 영구 세션용)
-TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "")
 
 # 키움증권 REST API (openapi.kiwoom.com에서 발급)
 KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")

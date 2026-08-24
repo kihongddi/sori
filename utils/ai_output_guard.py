@@ -13,7 +13,7 @@ _PROMPT_DRAFT_PATTERNS = (
     re.compile(r"\bthus\s+start\s*:", re.IGNORECASE),
     re.compile(r"\bneed\s+justification\s*:", re.IGNORECASE),
     re.compile(r"\bwe['’]?ll\s+write\b", re.IGNORECASE),
-    re.compile(r"\bthen\s+(?:the\s+)?(?:theme|sections?|technical|volume|news|risk|strategy)\b", re.IGNORECASE),
+    re.compile(r"\bthen\s+(?:the\s+)?(?:theme|sections?|technical|volume|risk|strategy)\b", re.IGNORECASE),
     re.compile(r"\bthen\s+maybe\b", re.IGNORECASE),
     re.compile(r"\beach\s+(?:section|part)\b", re.IGNORECASE),
     re.compile(r"\ball\s+sections?\b", re.IGNORECASE),

@@ -327,7 +327,7 @@ def build_v3_candidate_rows(
         "per_day": per_day,
         "known_limitations": [
             "다음 거래일 일봉 시가를 공통 매도 기준으로 사용하며 NXT 08:00 첫 가격과 다를 수 있음",
-            "뉴스와 당시 투자자 수급은 과거 시점으로 재현하지 않아 V3 핵심 가격·거래량 점수만 검증함",
+            "당시 투자자 수급은 과거 시점으로 재현하지 않아 V3 핵심 가격·거래량 점수만 검증함",
         ],
     }
     if universe_codes_by_date is None:
@@ -796,7 +796,7 @@ def optimise_v3_policy(rows: list[dict], config: V3WalkforwardConfig | None = No
             "reasons": [
                 "현재 상장 종목 기준 생존편향이 남아 있음",
                 "일봉 시가는 NXT 08:00 첫 매도 가격을 재현하지 못함",
-                "과거 뉴스·투자자 수급을 포함하지 않은 핵심 가격·거래량 시험임",
+                "과거 투자자 수급을 포함하지 않은 핵심 가격·거래량 시험임",
                 "연구 방법을 다듬는 동안 마지막 구간 결과를 이미 관찰했으므로 봉인된 최종시험으로 볼 수 없음",
                 "최종 구간 최대 낙폭이 운영 목표 후보인 -10%보다 큼",
             ],
@@ -923,7 +923,7 @@ def render_v3_walkforward_markdown(payload: dict, dataset_summary: dict) -> str:
     lines.extend(f"- {item}" for item in dataset_summary.get("known_limitations", []))
     lines.extend(
         [
-            "- 이 결과가 양호해도 뉴스·과거 수급·NXT 첫 가격을 합친 최종 시뮬레이션 전에는 운영 V3로 전환하지 않는다.",
+            "- 이 결과가 양호해도 과거 수급·NXT 첫 가격을 합친 최종 시뮬레이션 전에는 운영 V3로 전환하지 않는다.",
             "- 최소 1종목 보강 성과와 일반 추천 성과를 다음 단계에서 따로 비교한다.",
             "",
         ]

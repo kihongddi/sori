@@ -20,23 +20,13 @@ _KST = pytz.timezone("Asia/Seoul")
 _STATE_PATH = Path("data/job_state.json")
 _WEEKDAYS = (0, 1, 2, 3, 4)
 
-# Archived jobs are excluded from boot/missed catch-up until the user wants them back.
-_DISABLED_JOBS = {
-    "job_morning_review",
-    "job_swing_recommendation_evening",
-}
-
 # (job_name, scheduled_time, 설명)
-_ALL_JOBS = [
-    ("job_morning_review", time(7, 0), "아침 뉴스 브리핑"),
+_JOBS = [
     ("job_noon_feedback", time(12, 0), "정오 피드백"),
-    ("job_news_digest", time(14, 50), "뉴스 다이제스트"),
     ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
-    ("job_swing_recommendation_evening", time(19, 30), "야간 추천"),
     ("job_close_issue_check", time(20, 0), "20시 추천 상세 점검"),
     ("job_holiday_notice", time(20, 0), "휴장 안내"),
 ]
-_JOBS = [job for job in _ALL_JOBS if job[0] not in _DISABLED_JOBS]
 
 
 def _load_state() -> dict:
@@ -141,7 +131,7 @@ def run_catchup():
                 "Missed job 발견: %s (%s, scheduled %s)",
                 job_name, desc, scheduled.strftime("%H:%M"),
             )
-            success = _run_job_sync(job_name, "news.scheduler", job_name)
+            success = _run_job_sync(job_name, "scheduler.jobs", job_name)
             if success:
                 state[job_name] = now.strftime("%Y-%m-%dT%H:%M:%S")
                 updated = True

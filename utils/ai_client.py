@@ -1,5 +1,5 @@
-# summarizer.py
-# AI LLM 관리 — OpenRouter 단일 게이트웨이 + 모델 fallback
+# ai_client.py
+# 설명문 생성용 AI 관리 — 무료 OpenRouter + 제한된 Groq fallback
 #
 # 우선순위: OPENROUTER_MODEL → OPENROUTER_FALLBACK_* 순서
 
@@ -43,8 +43,12 @@ _last_success_provider = ""
 _last_success_model = ""
 _ai_cache: dict[str, dict[str, float | str]] = {}
 _AI_CACHE_TTL_SEC = int(os.getenv("AI_CACHE_TTL_SEC", "600"))
+_GROQ_DAILY_CALL_LIMIT = int(os.getenv("GROQ_DAILY_CALL_LIMIT", "5"))
+_GROQ_MAX_INPUT_CHARS = int(os.getenv("GROQ_MAX_INPUT_CHARS", "12000"))
+_GROQ_MAX_OUTPUT_TOKENS = int(os.getenv("GROQ_MAX_OUTPUT_TOKENS", "900"))
+_groq_call_count = 0
+_groq_call_date = date.today()
 _PERM_ERROR_HINTS = ("401", "403", "invalid_api_key", "authentication", "unauthorized", "forbidden")
-_UNSTABLE_OPENROUTER_META_MODELS = {"openrouter/free", "openrouter/auto"}
 _MODEL_SPECIAL_TOKEN_RE = re.compile(
     r"(?i)(?:"
     r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
@@ -124,20 +128,19 @@ def _has_budget(max_tokens: int) -> bool:
 
 def _model_chain() -> list[str]:
     chain = [
-        os.getenv("OPENROUTER_MODEL", "openrouter/free"),
+        os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-nano-30b-a3b:free"),
         os.getenv("OPENROUTER_FALLBACK_1", "nvidia/nemotron-3-nano-30b-a3b:free"),
         os.getenv("OPENROUTER_FALLBACK_2", "openai/gpt-oss-20b:free"),
         os.getenv("OPENROUTER_FALLBACK_3", "google/gemma-3-27b-it:free"),
         os.getenv("OPENROUTER_FALLBACK_4", "meta-llama/llama-3.3-70b-instruct:free"),
     ]
     deduped = []
-    allow_meta = os.getenv("OPENROUTER_ALLOW_META_MODEL", "0").strip().lower() in {"1", "true", "yes"}
     for m in chain:
         model = str(m or "").strip()
         if not model:
             continue
-        if model in _UNSTABLE_OPENROUTER_META_MODELS and not allow_meta:
-            logger.warning("OpenRouter meta model 제외: %s (OPENROUTER_ALLOW_META_MODEL=1 로 허용 가능)", model)
+        if not model.endswith(":free"):
+            logger.warning("무료 표시가 없는 OpenRouter 모델 제외: %s", model)
             continue
         if model not in deduped:
             deduped.append(model)
@@ -202,7 +205,7 @@ def get_token_usage() -> dict:
     """현재 토큰 사용량 조회 (외부용)."""
     _check_token_reset()
     models = _model_chain()
-    primary_model = models[0]
+    primary_model = models[0] if models else "무료 모델 없음"
     fallback_models = []
     for idx, model in enumerate(models[1:], start=1):
         key = f"openrouter_fb_{idx}"
@@ -222,6 +225,8 @@ def get_token_usage() -> dict:
         "secondary_provider": "groq",
         "secondary_status": "Groq 활성 (External Fallback)" if _groq_client else "미설정",
         "secondary_model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        "groq_calls": _groq_call_count,
+        "groq_call_limit": _GROQ_DAILY_CALL_LIMIT,
         "fallback_models": fallback_models,
         "health": _provider_health,
         "last_success_provider": _last_success_provider,
@@ -239,23 +244,8 @@ def get_token_usage() -> dict:
 
 
 # ─────────────────────────────────────────
-# AI 호출 — OpenRouter 모델 체인
+# AI 호출
 # ─────────────────────────────────────────
-
-_SYSTEM_TERM = """
-너는 주식 뉴스 텍스트에서 일반인이 모를 전문 경제/금융 용어에만 괄호로 짧은 뜻을 추가하는 도구야.
-
-처리 방법:
-- 원문을 그대로 유지하면서 어려운 전문 용어 뒤에만 (뜻) 추가
-- 괄호 안 설명은 한국어로 10글자 이내
-- 어려운 용어 없으면 원문 그대로 반환
-
-풀이할 용어 예시: 유상증자, 무상증자, 공매도, 숏커버링, 수주, 밸류업, IPO, EPS, PER, PBR, ROE, 파생상품, 컨센서스, 어닝서프라이즈, 사이드카, 서킷브레이커, VI발동, 인수전
-
-풀이하지 않을 것: 상한가, 하한가, 순매수, 순매도, 공시, 패닉, 달러, 미국, 주가, 손실, 계약, 협력, 급등, 급락 같은 주식 투자자라면 아는 단어
-
-절대 금지: 문장 추가, 요약, 설명 텍스트 출력, 한자(漢字) 사용
-"""
 
 
 def _call_openrouter_model(model: str, system: str, user: str, max_tokens: int = 400) -> str:
@@ -280,8 +270,19 @@ def _call_openrouter_model(model: str, system: str, user: str, max_tokens: int =
 
 
 def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
+    global _groq_call_count, _groq_call_date
     if not _groq_client:
         raise RuntimeError("GROQ_API_KEY 미설정")
+    if date.today() != _groq_call_date:
+        _groq_call_date = date.today()
+        _groq_call_count = 0
+    if _groq_call_count >= _GROQ_DAILY_CALL_LIMIT:
+        raise RuntimeError("Groq 일일 호출 한도 도달")
+    if len(system) + len(user) > _GROQ_MAX_INPUT_CHARS:
+        raise RuntimeError("Groq 입력 크기 제한 초과")
+    if max_tokens > _GROQ_MAX_OUTPUT_TOKENS:
+        raise RuntimeError("Groq 출력 크기 제한 초과")
+    _groq_call_count += 1
     resp = _groq_client.chat.completions.create(
         model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
         messages=[
@@ -375,170 +376,5 @@ def _call_ai(system: str, user: str, max_tokens: int = 400, alert_on_fail: bool 
 
 
 def call_ai(system: str, user: str, max_tokens: int = 1500, alert_on_fail: bool = True) -> str:
-    """외부에서 AI 폭백 체인을 직접 호출할 때 사용 (analyzer.py 등)."""
+    """설명문 생성용 무료 우선 AI 호출."""
     return _call_ai(system, user, max_tokens, alert_on_fail=alert_on_fail)
-
-
-# ─────────────────────────────────────────
-# 공개 함수 — 뉴스 처리용
-# ─────────────────────────────────────────
-
-def simplify(text: str) -> str:
-    """RSS/브리핑용: 어려운 용어에만 (뜻) 추가."""
-    if not text or not text.strip():
-        return text
-    result = _call_ai(_SYSTEM_TERM, text)
-    return result if result else text
-
-
-def _dedupe_messages(messages: list[str], *, limit: int = 40) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for msg in messages:
-        text = re.sub(r"\s+", " ", str(msg or "")).strip()
-        if not text:
-            continue
-        key = text.lower()[:180]
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(text)
-        if len(out) >= limit:
-            break
-    return out
-
-
-def _english_ratio(text: str) -> float:
-    letters = [ch for ch in str(text or "") if ch.isalpha()]
-    if not letters:
-        return 0.0
-    ascii_letters = [ch for ch in letters if ch.isascii()]
-    return len(ascii_letters) / len(letters)
-
-
-def _clean_catchup_summary(text: str) -> str:
-    """
-    아침 브리핑용 AI 출력 후처리.
-    영어 원문 나열, 번호 목록, 중복 줄이 텔레그램에 그대로 나가지 않게 막는다.
-    """
-    cleaned_lines: list[str] = []
-    seen: set[str] = set()
-    for raw in str(text or "").splitlines():
-        line = raw.strip()
-        if not line:
-            if cleaned_lines and cleaned_lines[-1]:
-                cleaned_lines.append("")
-            continue
-        if re.match(r"^\d+\.\s", line):
-            continue
-        if "Telegram:" in line or "프리마켓 뉴스:" in line:
-            continue
-        if not re.search(r"[가-힣]", line) and _english_ratio(line) >= 0.55:
-            continue
-        key = re.sub(r"\s+", " ", line).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        cleaned_lines.append(line)
-
-    while cleaned_lines and cleaned_lines[-1] == "":
-        cleaned_lines.pop()
-    return "\n".join(cleaned_lines).strip()
-
-
-def _fallback_korean_catchup_summary(messages: list[str]) -> str:
-    korean_titles = []
-    for msg in _dedupe_messages(messages, limit=12):
-        text = re.sub(r"^\[[^\]]+\]\s*", "", msg).strip()
-        if not re.search(r"[가-힣]", text):
-            continue
-        korean_titles.append(text[:90])
-        if len(korean_titles) >= 8:
-            break
-    if not korean_titles:
-        return (
-            "[아침 뉴스]\n"
-            "- 영문 원문 뉴스 비중이 높아 한국어 요약 품질이 기준에 못 미쳤습니다.\n"
-            "- 원문을 그대로 보내지 않도록 이번 브리핑에서는 영어 제목 나열을 생략했습니다."
-        )
-    lines = ["[아침 뉴스]"]
-    lines.extend(f"- {title}" for title in korean_titles)
-    return "\n".join(lines)
-
-
-def summarize_catchup(messages: list[str]) -> str:
-    """오프라인 동안 쌓인 채널 메시지들을 종합 요약."""
-    if not messages:
-        return ""
-    deduped = _dedupe_messages(messages, limit=40)
-    combined = "\n\n---\n\n".join(deduped[:30])
-    prompt = f"""아래 주식/경제 속보들을 투자자 관점에서 종합 정리하세요.
-
-출력 예시:
-[지정학적 리스크/중동]
-- 📉 내용 (1~2줄)
-- 📉 내용 (1~2줄)
-
-[연준/금리]
-- 📈 내용 (1~2줄)
-
-[방산]
-- 📈 내용 (1~2줄)
-
-규칙:
-- 같은 주제는 [대괄호] 헤더로 묶기
-- 각 항목은 '- '로 시작, 이모지 포함
-- 1~2줄로 짧게, 중요도 높은 것부터
-- 어려운 용어엔 (짧은뜻) 추가
-- 반드시 한국어로만 작성
-- 영어 원문 제목을 그대로 복사하지 말고 한국어로 요약
-- 번호 목록(예: 1., 2., 23.) 출력 금지
-- 같은 문장, 같은 뉴스, 같은 표현 반복 금지
-- 전체는 최대 12개 항목까지만
-- 서론, 마무리, 사고 과정, 주의사항, 구조 설명, 계획 등 절대 금지
-- 오직 최종 요약 결과만 출력
-
-속보들:
-{combined}"""
-
-    result = _call_ai(
-        "주식/경제 속보 요약 전문가. 반드시 한국어로만 답한다. "
-        "영어 원문 제목, 번호 목록, 중복 문장 출력 금지. 오직 최종 요약 본문만 출력. "
-        "서론, 마무리, 사고 과정, 분석 단계, 주의사항, 계획 수립, 구조 설명 등은 절대 출력하지 않음.",
-        prompt,
-        max_tokens=2000,
-    )
-    cleaned = _clean_catchup_summary(result or "")
-    if not cleaned or _english_ratio(cleaned) >= 0.45:
-        logger.warning("아침 뉴스 AI 요약 품질 미달 — 한국어 fallback 사용")
-        return _fallback_korean_catchup_summary(deduped)
-    return cleaned
-
-
-def simplify_batch(titles: list[str]) -> list[str]:
-    """제목 여러 개를 한 번의 AI 호출로 처리 (토큰 절약)."""
-    if not titles:
-        return titles
-
-    numbered = "\n".join(f"{i+1}. {t}" for i, t in enumerate(titles))
-    prompt = (
-        "아래 뉴스 제목 목록에서, 일반인이 모를 어려운 경제/금융 용어 뒤에만 (짧은뜻) 추가해줘. "
-        "번호와 제목 순서는 절대 바꾸지 말고, 번호 포함해서 그대로 반환해. "
-        "용어 없으면 원문 그대로. 설명 텍스트 추가 금지.\n\n"
-        + numbered
-    )
-    result = _call_ai(_SYSTEM_TERM, prompt, max_tokens=1500)
-    if not result:
-        return titles
-
-    out = list(titles)
-    for line in result.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        dot = line.find(".")
-        if dot > 0 and line[:dot].isdigit():
-            idx = int(line[:dot]) - 1
-            if 0 <= idx < len(titles):
-                out[idx] = line[dot+1:].strip()
-    return out

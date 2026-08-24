@@ -24,7 +24,6 @@ def _make_rec(**kwargs):
         inv_foreign=0,
         inv_inst=0,
         inv_indiv=0,
-        news_issues="[]",
         risk_warnings="[]",
         stock_diff=0.0,
         trading_hours_json="{}",
@@ -175,7 +174,6 @@ def test_feedback_detail_report_counts_actual_outcomes_not_reference_highs():
                 "inv_inst": 0,
                 "inv_indiv": 0,
                 "stock_diff": 5.0,
-                "news_issues": [],
                 "risk_warnings": [],
                 "discipline_summary": "",
             },
@@ -207,7 +205,6 @@ def test_feedback_detail_report_counts_actual_outcomes_not_reference_highs():
                 "inv_inst": 0,
                 "inv_indiv": 0,
                 "stock_diff": 3.0,
-                "news_issues": [],
                 "risk_warnings": [],
                 "discipline_summary": "",
             },
@@ -233,7 +230,7 @@ def test_learning_report_prompt_uses_actual_trade_outcomes(monkeypatch):
         captured["prompt"] = prompt
         return "핵심 교훈: 실제 매도 기준으로만 승패를 본다."
 
-    monkeypatch.setattr("news.summarizer.call_ai", fake_call_ai)
+    monkeypatch.setattr("utils.ai_client.call_ai", fake_call_ai)
 
     base = {
         "rec_date": "2026-06-30",
@@ -256,7 +253,6 @@ def test_learning_report_prompt_uses_actual_trade_outcomes(monkeypatch):
         "inv_foreign": 0,
         "inv_inst": 0,
         "inv_indiv": 0,
-        "news_issues": [],
         "risk_warnings": [],
         "stock_diff": 5.0,
         "discipline_summary": "",
@@ -614,7 +610,6 @@ def test_feedback_detail_report_escapes_dynamic_html():
                 "inv_inst": 0,
                 "inv_indiv": 0,
                 "stock_diff": 5.0,
-                "news_issues": ["계약 <확대>"],
                 "risk_warnings": ["확인 <필요>"],
                 "discipline_summary": "한 줄 <판단>",
             }
@@ -623,7 +618,6 @@ def test_feedback_detail_report_escapes_dynamic_html():
 
     assert "A&lt;B전자" in text
     assert "테마&lt;강세&gt;" in text
-    assert "계약 &lt;확대&gt;" in text
     assert "확인 &lt;필요&gt;" in text
     assert "한 줄 &lt;판단&gt;" in text
     assert "score=80" in text
@@ -687,7 +681,6 @@ def test_feedback_detail_report_marks_all_zero_screener_metrics_as_missing():
                 "inv_inst": 0,
                 "inv_indiv": 0,
                 "stock_diff": 0.0,
-                "news_issues": [],
                 "risk_warnings": [],
                 "discipline_summary": "",
             }
@@ -732,11 +725,10 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
                             "selected_risk": ["하림", "원익홀딩스"],
                         },
                         "delivery": {
-                            "ai_candidate_count": 3,
-                            "approved_main": 0,
-                            "approved_risk": 2,
-                            "approved_total": 2,
-                            "held_count": 1,
+                            "candidate_count": 3,
+                            "delivered_main": 1,
+                            "delivered_risk": 2,
+                            "selected_total": 3,
                         },
                     }
                 }
@@ -775,88 +767,14 @@ def test_feedback_summary_includes_candidate_flow_from_filter_audit(monkeypatch,
                 "actual_buy_qty": 400,
                 "outcome": "승",
                 "actual_return_pct": 1.2,
-                "ai_verdict": "held",
             },
         ]
     )
 
-    assert "후보 3개" in text
-    assert "AI 보류 1개(동우팜투테이블)" in text
-    assert "채점 3개" in text
-    assert "AI 보류 매매 1건 포함 채점" in text
     assert "승 3 / 패 0 / 보류 0" in text
     assert "시드 분배(실제매수가×매수수량):\n- 메인" in text
     assert "메인 0원 (0.0%) / 위험" not in text
     assert "위험 2,015,000원 (68.2%)" in text
-    assert "보류 938,000원 (31.8%)" in text
-    assert "보류 비중 31.8%는 큽니다" in text
-    assert "보류매매 동우팜투테이블" in text
-
-
-def test_record_held_candidate_is_excluded_by_default_but_available_for_tracking(monkeypatch):
-    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
-    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
-    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
-    bt.Base.metadata.create_all(engine)
-    bt._ensure_tables()
-
-    ok = bt.record_held_candidate(
-        {
-            "stock_code": "088910_AL",
-            "name": "동우팜투테이블",
-            "current_price": 2345,
-            "bucket": "main",
-        },
-        reason="오버나이트 진입 판단: 보류",
-        rec_date="2026-06-11",
-    )
-
-    assert ok is True
-    assert bt.get_recommendations_by_date(date(2026, 6, 11)) == []
-    rows = bt.get_recommendations_by_date(date(2026, 6, 11), include_held=True)
-    assert rows[0]["code"] == "088910"
-    assert rows[0]["ai_verdict"] == "held"
-    assert "보류" in rows[0]["ai_hold_reason"]
-
-
-def test_feedback_detail_marks_held_trade_as_separate_review():
-    text = bt.build_feedback_stock_detail_reports(
-        [
-            {
-                "code": "088910",
-                "name": "동우팜투테이블",
-                "market_tag": "[KRX]",
-                "bucket": "main",
-                "rec_date": "2026-06-11",
-                "entry": 2345,
-                "t1_marks": 2410,
-                "t1_marks_hhmm": "09:03",
-                "t1_close": 2380,
-                "actual_buy_price": 2380,
-                "actual_buy_qty": 10,
-                "actual_buy_at": "2026-06-11T19:55:00+09:00",
-                "buy_source_label": "토스 공식 체결",
-                "buy_vs_recommend_amount": 35,
-                "buy_vs_recommend_pct": 1.49,
-                "actual_sell_price": 2400,
-                "actual_sell_qty": 10,
-                "actual_sell_at": "2026-06-12T09:05:00+09:00",
-                "actual_return_pct": 2.35,
-                "high_miss_pct": 0.41,
-                "high_miss_amount": 10,
-                "outcome": "승",
-                "sell_source_label": "토스 공식 체결",
-                "ai_verdict": "held",
-                "ai_hold_reason": "오버나이트 진입 판단: 보류",
-            }
-        ]
-    )[0]
-
-    assert text.startswith("✅")
-    assert "[12:00 AI 보류 매매 복기 1]" in text
-    assert "AI 판정: 보류 (실제 매매 승패 집계 포함)" in text
-    assert "AI는 보류였지만 실제 매매 결과는 승으로 채점합니다." in text
-    assert "보류 근거" in text
 
 
 def test_feedback_actual_return_uses_official_buy_price(monkeypatch):

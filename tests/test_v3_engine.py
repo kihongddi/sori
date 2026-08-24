@@ -81,7 +81,7 @@ def test_live_selector_uses_safe_reserve_before_legacy_hard_block():
     blocked = _live_candidate(
         "000001",
         legacy_bucket="ultra_high_risk",
-        risk_warnings=["악재 뉴스 감지: 횡령"],
+        risk_warnings=["횡령 위험"],
     )
     safe = _live_candidate("000002", stock_diff=-2.0, trading_value=20_000_000_000)
 
@@ -112,11 +112,11 @@ def test_live_selector_keeps_minimum_one_as_emergency_when_all_are_blocked():
     assert any("매수 전 위험 확인 필수" in note for note in result["risk"][0]["risk_warnings"])
 
 
-def test_emergency_prefers_mild_liquidity_block_over_bad_news():
-    bad_news = _live_candidate(
+def test_emergency_prefers_mild_liquidity_block_over_company_risk():
+    company_risk = _live_candidate(
         "000001",
         legacy_bucket="ultra_high_risk",
-        risk_warnings="악재 뉴스 감지: 횡령",
+        risk_warnings="횡령 위험",
     )
     thin_value = _live_candidate(
         "000002",
@@ -126,7 +126,7 @@ def test_emergency_prefers_mild_liquidity_block_over_bad_news():
     )
 
     result = select_live_v3_candidates(
-        [bad_news, thin_value],
+        [company_risk, thin_value],
         regular_threshold=99.0,
     )
 

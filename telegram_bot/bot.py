@@ -1,6 +1,6 @@
 # bot.py
 # 나 → 로봇 방향으로 메시지를 받아서 처리하는 파일
-# 종목명/코드를 보내면 뉴스 RAG + 기술적 지표 분석 → 매수/매도/관망 추천
+# 종목명/코드를 보내면 가격·수급·기술 지표를 분석합니다.
 
 import asyncio
 import html
@@ -95,9 +95,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/token — AI 토큰 사용량\n"
         "/help — 전체 명령어 안내\n\n"
         "<b>💬 일반 입력</b>\n"
-        "뉴스 / news — 실시간 뉴스 요약\n"
-        "종목명 또는 종목코드 — AI 종목 분석(매수/매도/관망)\n\n"
-        "💡 예: 삼성전자, 005930, 뉴스"
+        "종목명 또는 종목코드 — 종목 분석\n\n"
+        "💡 예: 삼성전자, 005930"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -119,7 +118,7 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = await update.message.reply_text("🧪 테스트 시작... (텔레그램 OK, AI 호출 확인 중)")
     try:
-        from news.summarizer import call_ai, get_token_usage
+        from utils.ai_client import call_ai, get_token_usage
         loop = asyncio.get_event_loop()
         ai_out = await loop.run_in_executor(
             None,
@@ -203,7 +202,7 @@ async def _run_tests_with_mode(update: Update, mode: str):
 
         steps = [
             ("compileall", [sys.executable, "-m", "compileall", "-q", "."]),
-            ("news_smoke", [sys.executable, "-c", "from main import run_news_test; run_news_test()"]),
+            ("core_smoke", [sys.executable, "main.py", "--test"]),
         ]
         if mode == "full":
             steps.append(("pytest", [sys.executable, "-m", "pytest"]))
@@ -243,12 +242,12 @@ async def runtests_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def runtests_quick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """ /runtestsquick — compileall + news_smoke """
+    """ /runtestsquick — compileall + core_smoke """
     await _run_tests_with_mode(update, "quick")
 
 
 async def runtests_full_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """ /runtestsfull — compileall + news_smoke + pytest """
+    """ /runtestsfull — compileall + core_smoke + pytest """
     await _run_tests_with_mode(update, "full")
 
 
@@ -261,17 +260,11 @@ async def _run_analysis(update: Update, query: str):
     msg = await update.message.reply_text(f"⏳ <b>{query}</b> 분석 중...", parse_mode="HTML")
 
     try:
-        import asyncio
         from stock.analyzer import analyze_stock
-        from news.news_db import search_news
-        requested_at = update.message.date if update and update.message and update.message.date else datetime.now(timezone.utc)
 
-        # 분석 동시 실행 수 제한으로 CPU/API/DB 폭주 방지
+        # 분석 동시 실행 수 제한으로 CPU/API 폭주 방지
         async with _ANALYSIS_SEMAPHORE:
-            # search_news는 SQLite 동기 호출 → executor로 감싸서 봇 멈춤 방지
-            loop = asyncio.get_event_loop()
-            news_snippets = await loop.run_in_executor(None, lambda: search_news(query, 5, requested_at))
-            result = await analyze_stock(query, news_snippets)
+            result = await analyze_stock(query)
 
         # Telegram editMessage 한도: 4096자 → 초과 시 줄 단위 분할 전송
         from telegram_bot.sender import split_and_balance_html
@@ -296,7 +289,7 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _check_command_cooldown(update, "/token"):
         return
 
-    from news.summarizer import get_token_usage
+    from utils.ai_client import get_token_usage
     usage = get_token_usage()
     health = usage.get("health", {})
 
@@ -313,12 +306,9 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return "호출 이력 없음"
     provider_labels = {
         "openrouter": "OpenRouter",
-        "openai": "OpenAI",
-        "gemini": "Gemini",
         "groq": "Groq",
-        "cerebras": "Cerebras",
     }
-    primary_provider = usage.get("primary_provider", "openai")
+    primary_provider = usage.get("primary_provider", "openrouter")
     primary_name = provider_labels.get(primary_provider, primary_provider.upper())
     primary_status_key = f"{primary_provider}_status"
     primary_status = usage.get(primary_status_key, usage.get("primary_status", "미설정"))
@@ -350,16 +340,6 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"├ 모델: {fb.get('model', '-')}\n"
                 f"└ 상태: {_status_line(health_key, fb.get('status', '미설정'))}\n"
             )
-    else:
-        for provider in ("openai", "gemini", "cerebras"):
-            if provider == primary_provider:
-                continue
-            status = usage.get(f"{provider}_status", "미설정")
-            sections.append(
-                f"• <b>{provider_labels[provider]} Fallback</b>\n"
-                f"└ 상태: {_status_line(provider, status)}\n"
-            )
-
     secondary_provider = usage.get("secondary_provider", "")
     if secondary_provider:
         secondary_name = provider_labels.get(secondary_provider, secondary_provider.upper())
@@ -371,18 +351,15 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"└ 상태: {_status_line('groq_external', secondary_status)}\n"
         )
 
-    if "openrouter_used" in usage:
-        sections.append(
-            f"🔑 <b>OpenRouter 예산</b>\n"
-            f"├ 사용: {usage['openrouter_used']:,} / {usage['openrouter_limit']:,}\n"
-            f"└ 잔여: {usage['openrouter_remaining']:,} ({100-usage['openrouter_pct']:.0f}%)"
-        )
-    else:
-        sections.append(
-            f"🔑 <b>Groq 예산</b>\n"
-            f"├ 사용: {usage['groq_used']:,} / {usage['groq_limit']:,}\n"
-            f"└ 잔여: {usage['groq_remaining']:,} ({100-usage['groq_pct']:.0f}%)"
-        )
+    sections.append(
+        f"🔑 <b>OpenRouter 예산</b>\n"
+        f"├ 사용: {usage['openrouter_used']:,} / {usage['openrouter_limit']:,}\n"
+        f"└ 잔여: {usage['openrouter_remaining']:,} ({100-usage['openrouter_pct']:.0f}%)"
+    )
+    sections.append(
+        f"🛟 <b>Groq 예비 호출</b>\n"
+        f"└ 오늘 {usage.get('groq_calls', 0)} / {usage.get('groq_call_limit', 0)}회"
+    )
 
     if "ai_cache_hits" in usage:
         net_calls = int(usage.get("ai_cache_misses", 0))
@@ -400,7 +377,7 @@ async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /theme — 키움 급상승 테마 TOP5 + 이유 + 관련 뉴스 1줄
+    /theme — 키움 급상승 테마 TOP5
     (요청 시각 기준 데이터 컷오프 적용)
     """
     if not await _check_command_cooldown(update, "/theme", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
@@ -411,8 +388,6 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         get_theme_cache_age_sec,
         get_theme_stocks,
     )
-    from news.news_db import search_news
-    requested_at = update.message.date if update and update.message and update.message.date else datetime.now(timezone.utc)
     msg = await update.message.reply_text("⏳ 테마 검색 중...")
 
     try:
@@ -462,15 +437,12 @@ async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f", 대표종목 {main_stock}"
             )
 
-            related = search_news(theme_name, limit=1, until_dt=requested_at)
-            news_line = related[0] if related else "관련 뉴스 없음"
             lines.append(
                 f"{idx}) <b>{theme_name}</b>\n"
-                f" - 이유: {reason}\n"
-                f" - 뉴스: {news_line}"
+                f" - 이유: {reason}"
             )
 
-        ts_text = requested_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        ts_text = datetime.now(tz=_KST).strftime("%Y-%m-%d %H:%M:%S KST")
         cache_age = get_theme_cache_age_sec()
         cache_text = f"{cache_age}초 경과" if cache_age >= 0 else "캐시 없음"
         lines.append(f"\n⏱ 기준시각: {ts_text}")
@@ -606,7 +578,7 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         rec_date = previous_market_day(sell_dt.date()).isoformat()
-        recs = get_recommendations_by_date(datetime.fromisoformat(rec_date).date(), include_held=True)
+        recs = get_recommendations_by_date(datetime.fromisoformat(rec_date).date())
         rec_map = {
             _base_stock_code(str(r.get("code") or r.get("stock_code") or "")): r
             for r in recs
@@ -682,44 +654,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     일반 텍스트 메시지 → 전부 종목 분석으로 처리.
     "삼성전자 분석해줘" → "삼성전자" 추출 후 분석
-    "뉴스" → 실시간 뉴스 요약
     """
     text = update.message.text.strip()
     user_name = update.effective_user.first_name
     _safe_print(f"📩 '{user_name}'님: {text}")
-
-    # "뉴스" 키워드 → 실시간 뉴스 요약
-    if text.lower() in ("뉴스", "news"):
-        msg = await update.message.reply_text("⏳ 뉴스 요약 중...")
-        try:
-            from news.news_db import get_today_news, get_news_since
-            from news.summarizer import summarize_catchup
-
-            loop = asyncio.get_event_loop()
-            news = await loop.run_in_executor(None, get_today_news, 100)
-            title_prefix = "📰 <b>[실시간 뉴스 요약]</b>"
-            # 새벽/휴장 시간대에는 오늘자(00:00 이후)가 0건일 수 있어
-            # 최근 24시간 데이터로 자동 fallback한다.
-            if not news:
-                news = await loop.run_in_executor(
-                    None, lambda: get_news_since(days_back=1, limit=100)
-                )
-                if news:
-                    title_prefix = "📰 <b>[최근 24시간 뉴스 요약]</b>"
-            if news:
-                texts = [f"[{n.get('source','')}] {n['title']}" for n in news if n.get("title")]
-                if texts:
-                    summary = await loop.run_in_executor(None, summarize_catchup, texts)
-                    if summary:
-                        await msg.edit_text(
-                            f"{title_prefix} {len(texts)}건\n\n{summary}",
-                            parse_mode="HTML"
-                        )
-                        return
-            await msg.edit_text("📭 수집된 뉴스가 없습니다.")
-        except Exception as e:
-            await msg.edit_text(f"❌ 뉴스 요약 오류: {e}")
-        return
 
     # "분석해줘", "봐줘" 등 불필요한 말 제거 → 순수 종목명/코드만 추출
     query = re.sub(r"(분석|봐줘|해줘|어때|알려줘|매수|매도)", "", text).strip()
@@ -760,8 +698,8 @@ def run_bot(token=None):
         # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-        # 자동 스케줄 등록 (아침 브리핑, DART 2분마다, 장 마감)
-        from news.scheduler import setup_jobs
+        # 추천·성과 스케줄 등록
+        from scheduler.jobs import setup_jobs
         setup_jobs(app)
 
         _safe_print("✅ 봇 준비 완료! 텔레그램에서 메시지를 보내보세요.")
