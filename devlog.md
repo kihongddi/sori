@@ -4,6 +4,51 @@
 
 ## 2026-08-24
 
+### AI 연결·출력 검사·사용량 기록 단순화
+
+**변경 파일 목록**
+- `utils/ai_client.py` - AI 연결과 무료 모델 전환만 중심으로 남기고 미사용 함수·임시 중복 상태·불필요한 보고 항목을 제거.
+- `utils/ai_output_guard.py` - 세 파일에 복사돼 있던 AI 내부 메모·깨진 특수문자 검사를 한곳으로 통합.
+- `utils/ai_usage_store.py` - 요청 성공·실패·모델 상태·토큰 기록을 묶어 DB 작업 횟수를 축소.
+- `scheduler/jobs.py`, `telegram_bot/sender.py` - 복사된 AI 깨짐 검사 대신 공통 검사를 사용.
+- `tests/test_ai_usage_reporting.py` - 캐시 재사용, OpenRouter→Groq 전환, 사용량 기록, DB 작업 횟수를 검사.
+
+**변경 이유 (왜)**
+- 같은 AI 답변 검사가 세 파일에 복사돼 있어 한곳만 고치면 다른 경로는 오래된 기준으로 남을 수 있었다.
+- AI 호출 한 번이 성공할 때 사용량 DB를 약 10번 열어 같은 성공·모델·토큰 정보를 여러 번 기록했다.
+- 재시작하면 사라지는 임시 성공 상태와 DB의 영구 상태를 함께 관리해 서로 다른 숫자가 보일 수 있었다.
+- 실제 사용하지 않는 `call_ai()`, 단일 오류 속성, `/token` 미사용 결과가 AI 연결 파일을 길게 만들었다.
+
+**리스크/롤백 포인트**
+- 실제 OpenRouter·Groq 연결은 계속 `ai_client.py` 한 곳에서만 수행한다.
+- OpenRouter는 무료 표시가 있는 모델만 허용하고 Groq는 제한된 예비 경로로 유지한다.
+- AI 실패 시 계산 설명으로 추천을 계속하는 기존 안전장치는 유지한다.
+- 텔레그램 최종 전송 직전 검사도 공통 검사를 호출하는 방식으로 계속 유지한다.
+- 정상 AI 호출의 사용량 DB 연결은 자동검사 기준 최대 4회로 줄었다.
+- `ai_client.py`는 776줄에서 598줄로 줄었고 운영 코드 전체는 105줄 줄었다.
+- 기존 AI 사용량 DB 형식은 강제로 바꾸거나 원본 기록을 삭제하지 않았다. `.env`, 추천·성과·체결 데이터도 수정하지 않았다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q tests/test_ai_usage_reporting.py tests/test_ai_explanation_boundary.py tests/test_sender.py tests/test_swing_prompt_leak_filter.py tests/test_backtest_rec_date_stats.py
+# 67 passed
+py -X utf8 -m pytest -q
+# 232 passed
+py main.py --test
+# 핵심 모듈 점검 완료
+git diff --check
+# 통과
+```
+
+**Handoff**
+- **Done**: AI 출력 검사 단일화, 사용량 DB 기록 축소, 임시·영구 상태 이중 관리 제거, 미사용 코드 삭제를 완료했다.
+- **Not done**: AI가 작성하는 개별 종목·정오·월말 프롬프트 내용은 각 기능 파일 점검 때 다룬다.
+- **Next top 3**: `ai_output_guard.py` 최종 확인 / `ai_usage_store.py` 저장 항목 확인 / 남은 `utils` 공통 코드 점검.
+
+---
+
+## 2026-08-24
+
 ### 거래일 달력과 요일 스케줄 단순화
 
 **변경 파일 목록**

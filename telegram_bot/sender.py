@@ -13,7 +13,7 @@ import re
 import requests
 import time
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-from utils.ai_output_guard import has_prompt_draft_artifacts
+from utils.ai_output_guard import contains_model_artifacts, has_prompt_draft_artifacts
 
 logger = logging.getLogger("sori.sender")
 
@@ -25,14 +25,6 @@ SAFE_CHUNK_LEN = 3200
 # 텔레그램 HTML 태그 중 chunk 경계에서 균형을 맞춰야 하는 태그
 _BALANCE_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "tg-spoiler", "code", "pre"}
 _TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)(?:\s[^>]*)?>")
-_MODEL_SPECIAL_TOKEN_RE = re.compile(
-    r"(?i)(?:"
-    r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
-    r"|&lt;\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*&gt;"
-    r"|\[(?:PAD|UNK|MASK|EOS|BOS|CLS|SEP)\]"
-    r"|<\|[^>|]{1,40}\|>"
-    r")"
-)
 
 
 def _plain_text_from_html(text: str) -> str:
@@ -208,23 +200,10 @@ def _looks_encoding_corrupted(text: str) -> bool:
     return run_chars >= 12 and question_count > hangul_count * 2
 
 
-def _looks_model_artifact_corrupted(text: str) -> bool:
-    """모델 특수토큰/디코딩 찌꺼기가 보이면 전송 전에 차단한다."""
-    body = str(text or "")
-    if not body:
-        return False
-    if _MODEL_SPECIAL_TOKEN_RE.search(body):
-        return True
-    lowered = f" {body.lower()} "
-    standalone_de = len(re.findall(r"(?<![a-z])de(?![a-z])", lowered))
-    hangul_count = len(re.findall(r"[가-힣]", body))
-    return hangul_count >= 8 and standalone_de >= 4
-
-
 def _message_block_reason(text: str) -> str:
     if _looks_encoding_corrupted(text):
         return "인코딩 깨짐 의심"
-    if _looks_model_artifact_corrupted(text):
+    if contains_model_artifacts(text):
         return "모델 특수토큰/디코딩 찌꺼기 의심"
     if has_prompt_draft_artifacts(text):
         return "AI 내부 작성 메모 노출 의심"

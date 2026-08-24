@@ -21,13 +21,7 @@ _COUNTER_COLUMNS = {
     "final_failures",
     "replacements",
     "quality_blocked",
-    "openrouter_attempts",
-    "openrouter_successes",
-    "openrouter_failures",
     "openrouter_tokens",
-    "groq_attempts",
-    "groq_successes",
-    "groq_failures",
     "cache_hits",
     "cache_misses",
 }
@@ -42,14 +36,22 @@ def _today_text() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-def _next_reset_text() -> str:
+def _next_openrouter_reset() -> datetime:
     now_utc = datetime.now(timezone.utc)
-    next_midnight_utc = datetime.combine(
+    return datetime.combine(
         now_utc.date() + timedelta(days=1),
         time.min,
         tzinfo=timezone.utc,
     )
-    return next_midnight_utc.astimezone(_KST).strftime("%Y-%m-%d %H:%M KST")
+
+
+def next_openrouter_reset_at() -> str:
+    """OpenRouter의 다음 UTC 일일 초기화 시각을 저장용 형식으로 반환한다."""
+    return _next_openrouter_reset().isoformat(timespec="seconds")
+
+
+def _next_reset_text() -> str:
+    return _next_openrouter_reset().astimezone(_KST).strftime("%Y-%m-%d %H:%M KST")
 
 
 def _connect() -> sqlite3.Connection:
@@ -66,13 +68,7 @@ def _connect() -> sqlite3.Connection:
             final_failures INTEGER NOT NULL DEFAULT 0,
             replacements INTEGER NOT NULL DEFAULT 0,
             quality_blocked INTEGER NOT NULL DEFAULT 0,
-            openrouter_attempts INTEGER NOT NULL DEFAULT 0,
-            openrouter_successes INTEGER NOT NULL DEFAULT 0,
-            openrouter_failures INTEGER NOT NULL DEFAULT 0,
             openrouter_tokens INTEGER NOT NULL DEFAULT 0,
-            groq_attempts INTEGER NOT NULL DEFAULT 0,
-            groq_successes INTEGER NOT NULL DEFAULT 0,
-            groq_failures INTEGER NOT NULL DEFAULT 0,
             cache_hits INTEGER NOT NULL DEFAULT 0,
             cache_misses INTEGER NOT NULL DEFAULT 0,
             last_success_provider TEXT NOT NULL DEFAULT '',
@@ -181,20 +177,35 @@ def increment_counters(**deltas: int) -> None:
         )
 
 
-def record_model_status(provider: str, model: str, status: str, issue_code: str = "") -> None:
-    """모델별 마지막 상태만 보관한다. 원문 오류는 받지도 저장하지도 않는다."""
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO ai_model_health (provider, model, status, issue_code, checked_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(provider, model) DO UPDATE SET
-                status = excluded.status,
-                issue_code = excluded.issue_code,
-                checked_at = excluded.checked_at
-            """,
-            (str(provider), str(model), str(status), str(issue_code), _now_text()),
-        )
+def record_request(*, cache_hit: bool, cached_success: bool = False) -> None:
+    """AI 요청·캐시 결과를 한 번의 DB 작업으로 기록한다."""
+    deltas = {
+        "requests": 1,
+        "cache_hits" if cache_hit else "cache_misses": 1,
+    }
+    if cached_success:
+        deltas["successes"] = 1
+    increment_counters(**deltas)
+
+
+def _upsert_model_status(
+    conn: sqlite3.Connection,
+    provider: str,
+    model: str,
+    status: str,
+    issue_code: str = "",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO ai_model_health (provider, model, status, issue_code, checked_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(provider, model) DO UPDATE SET
+            status = excluded.status,
+            issue_code = excluded.issue_code,
+            checked_at = excluded.checked_at
+        """,
+        (str(provider), str(model), str(status), str(issue_code), _now_text()),
+    )
 
 
 def update_provider_limits(
@@ -273,6 +284,94 @@ def increment_provider_counters(
         )
 
 
+def record_provider_success(
+    provider: str,
+    model: str,
+    *,
+    tokens: int = 0,
+) -> int:
+    """제공처 성공·모델 상태·토큰을 한 번에 기록하고 누적 토큰을 반환한다."""
+    provider_name = str(provider)
+    token_delta = max(0, int(tokens)) if provider_name == "openrouter" else 0
+    now = _now_text()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO ai_daily_usage (usage_date) VALUES (?)",
+            (_today_text(),),
+        )
+        conn.execute(
+            """
+            UPDATE ai_daily_usage
+            SET successes = successes + 1,
+                openrouter_tokens = openrouter_tokens + ?,
+                last_success_provider = ?,
+                last_success_model = ?,
+                last_success_at = ?
+            WHERE usage_date = ?
+            """,
+            (token_delta, provider_name, str(model), now, _today_text()),
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_provider_limits (
+                provider, successes, updated_at
+            ) VALUES (?, 1, ?)
+            ON CONFLICT(provider) DO UPDATE SET
+                successes = successes + 1,
+                updated_at = excluded.updated_at
+            """,
+            (provider_name, now),
+        )
+        _upsert_model_status(conn, provider_name, model, "ok", "")
+        row = conn.execute(
+            "SELECT openrouter_tokens FROM ai_daily_usage WHERE usage_date = ?",
+            (_today_text(),),
+        ).fetchone()
+    return int(row[0] if row is not None else 0)
+
+
+def record_provider_failure(
+    provider: str,
+    model: str,
+    status: str,
+    issue_code: str,
+    *,
+    quality_blocked: bool = False,
+    tokens: int = 0,
+) -> None:
+    """제공처 실패·모델 상태·형식 차단을 한 번의 DB 작업으로 기록한다."""
+    provider_name = str(provider)
+    token_delta = max(0, int(tokens)) if provider_name == "openrouter" else 0
+    now = _now_text()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO ai_daily_usage (usage_date) VALUES (?)",
+            (_today_text(),),
+        )
+        if quality_blocked:
+            conn.execute(
+                "UPDATE ai_daily_usage SET quality_blocked = quality_blocked + 1 WHERE usage_date = ?",
+                (_today_text(),),
+            )
+        if token_delta:
+            conn.execute(
+                "UPDATE ai_daily_usage SET openrouter_tokens = openrouter_tokens + ? WHERE usage_date = ?",
+                (token_delta, _today_text()),
+            )
+        conn.execute(
+            """
+            INSERT INTO ai_provider_limits (
+                provider, failures, updated_at
+            ) VALUES (?, 1, ?)
+            ON CONFLICT(provider) DO UPDATE SET
+                failures = failures + 1,
+                updated_at = excluded.updated_at
+            """,
+            (provider_name, now),
+        )
+        _upsert_model_status(conn, provider_name, model, status, issue_code)
+
+
 def _provider_limit_rows(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM ai_provider_limits ORDER BY provider"
@@ -299,26 +398,6 @@ def _provider_limit_rows(conn: sqlite3.Connection) -> list[dict]:
                 pass
         result.append(row)
     return result
-
-
-def record_success(provider: str, model: str) -> None:
-    now = _now_text()
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO ai_daily_usage (usage_date) VALUES (?)",
-            (_today_text(),),
-        )
-        conn.execute(
-            """
-            UPDATE ai_daily_usage
-            SET successes = successes + 1,
-                last_success_provider = ?,
-                last_success_model = ?,
-                last_success_at = ?
-            WHERE usage_date = ?
-            """,
-            (str(provider), str(model), now, _today_text()),
-        )
 
 
 def record_final_failure(context: str, issue_code: str) -> None:

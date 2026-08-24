@@ -33,7 +33,10 @@ from telegram_bot.sender import (
     send_status_alert,
 )
 from utils.market_calendar import is_market_day
-from utils.ai_output_guard import has_prompt_draft_artifacts
+from utils.ai_output_guard import (
+    contains_model_artifacts as _has_model_artifact_text,
+    has_prompt_draft_artifacts,
+)
 import pytz
 
 logger = logging.getLogger("sori.scheduler")
@@ -599,28 +602,6 @@ _PROMPT_LEAK_PATTERNS = (
     "작성하세요",
     "답변해",
 )
-
-_MODEL_SPECIAL_TOKEN_RE = re.compile(
-    r"(?i)(?:"
-    r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
-    r"|&lt;\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*&gt;"
-    r"|\[(?:PAD|UNK|MASK|EOS|BOS|CLS|SEP)\]"
-    r"|<\|[^>|]{1,40}\|>"
-    r")"
-)
-
-
-def _has_model_artifact_text(text: str) -> bool:
-    body = str(text or "")
-    if not body:
-        return False
-    if _MODEL_SPECIAL_TOKEN_RE.search(body):
-        return True
-    lowered = f" {body.lower()} "
-    standalone_de = len(re.findall(r"(?<![a-z])de(?![a-z])", lowered))
-    hangul_count = len(re.findall(r"[가-힣]", body))
-    return hangul_count >= 8 and standalone_de >= 4
-
 
 def _strip_prompt_leak_lines(text: str) -> str:
     """AI가 내부 작성 규칙을 본문에 섞어 보내는 경우 전송 전에 제거한다."""

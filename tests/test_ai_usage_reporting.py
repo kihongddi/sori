@@ -32,7 +32,9 @@ def test_usage_db_keeps_only_current_openrouter_window(monkeypatch, tmp_path):
     db_path = tmp_path / "ai_usage.db"
     monkeypatch.setattr(ai_usage_store, "_DB_PATH", db_path)
 
-    ai_usage_store.increment_counters(requests=2, openrouter_attempts=3)
+    ai_usage_store.record_request(cache_hit=False)
+    ai_usage_store.record_request(cache_hit=True, cached_success=True)
+    ai_usage_store.increment_provider_counters("openrouter", attempts=3)
     with ai_usage_store._connect() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO ai_daily_usage (usage_date, requests) VALUES (?, ?)",
@@ -44,6 +46,8 @@ def test_usage_db_keeps_only_current_openrouter_window(monkeypatch, tmp_path):
         rows = conn.execute("SELECT usage_date, requests FROM ai_daily_usage").fetchall()
 
     assert usage["requests"] == 2
+    provider = next(row for row in usage["provider_limits"] if row["provider"] == "openrouter")
+    assert provider["attempts"] == 3
     assert len(rows) == 1
     assert rows[0]["usage_date"] == datetime.now(timezone.utc).date().isoformat()
 
@@ -176,3 +180,87 @@ def test_ai_issue_dm_explains_location_reason_and_replacement():
     assert "AI 응답 형식 오류" in text
     assert "계산된 수치 설명으로 대신 전송" in text
     assert "종목 선정에는 영향 없음" in text
+
+
+def test_ai_success_records_once_and_reuses_memory_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(ai_usage_store, "_DB_PATH", tmp_path / "ai_usage.db")
+    monkeypatch.setattr(ai_client, "_openrouter_client", object())
+    monkeypatch.setattr(ai_client, "_groq_client", None)
+    monkeypatch.setattr(ai_client, "_model_chain", lambda: ["openrouter/free"])
+    monkeypatch.setattr(
+        ai_client,
+        "_call_openrouter_model",
+        lambda *args, **kwargs: ("정상 한국어 설명입니다.", 12),
+    )
+    ai_client._ai_cache.clear()
+
+    first = ai_client._call_ai_result("system", "user", max_tokens=30)
+    second = ai_client._call_ai_result("system", "user", max_tokens=30)
+    usage = ai_usage_store.get_today_usage()
+    provider = next(row for row in usage["provider_limits"] if row["provider"] == "openrouter")
+
+    assert first.text == "정상 한국어 설명입니다."
+    assert second.text == first.text
+    assert usage["requests"] == 2
+    assert usage["successes"] == 2
+    assert usage["cache_hits"] == 1
+    assert usage["cache_misses"] == 1
+    assert usage["openrouter_tokens"] == 12
+    assert provider["attempts"] == 1
+    assert provider["successes"] == 1
+
+
+def test_ai_success_uses_at_most_four_usage_db_connections(monkeypatch, tmp_path):
+    monkeypatch.setattr(ai_usage_store, "_DB_PATH", tmp_path / "ai_usage.db")
+    monkeypatch.setattr(ai_client, "_openrouter_client", object())
+    monkeypatch.setattr(ai_client, "_groq_client", None)
+    monkeypatch.setattr(ai_client, "_model_chain", lambda: ["openrouter/free"])
+    monkeypatch.setattr(
+        ai_client,
+        "_call_openrouter_model",
+        lambda *args, **kwargs: ("중복 기록을 줄인 정상 설명입니다.", 10),
+    )
+    ai_client._ai_cache.clear()
+    original_connect = ai_usage_store._connect
+    connect_calls = []
+
+    def counted_connect():
+        connect_calls.append(True)
+        return original_connect()
+
+    monkeypatch.setattr(ai_usage_store, "_connect", counted_connect)
+
+    result = ai_client._call_ai_result("system-db-count", "user", max_tokens=20)
+
+    assert result.text
+    assert len(connect_calls) <= 4
+
+
+def test_bad_openrouter_output_uses_groq_and_shared_guard(monkeypatch, tmp_path):
+    monkeypatch.setattr(ai_usage_store, "_DB_PATH", tmp_path / "ai_usage.db")
+    monkeypatch.setattr(ai_client, "_openrouter_client", object())
+    monkeypatch.setattr(ai_client, "_groq_client", object())
+    monkeypatch.setattr(ai_client, "_model_chain", lambda: ["openrouter/free"])
+    monkeypatch.setattr(ai_client, "_groq_model", lambda: "groq/free")
+    monkeypatch.setattr(
+        ai_client,
+        "_call_openrouter_model",
+        lambda *args, **kwargs: ("이동평균선<pad><pad> de 정배열 de MACD de 골든크로스 de", 15),
+    )
+    monkeypatch.setattr(
+        ai_client,
+        "_call_groq",
+        lambda *args, **kwargs: "Groq가 만든 정상 한국어 설명입니다.",
+    )
+    ai_client._ai_cache.clear()
+
+    result = ai_client._call_ai_result("system-fallback", "user", max_tokens=30)
+    usage = ai_usage_store.get_today_usage()
+    providers = {row["provider"]: row for row in usage["provider_limits"]}
+
+    assert result.text == "Groq가 만든 정상 한국어 설명입니다."
+    assert usage["quality_blocked"] == 1
+    assert usage["openrouter_tokens"] == 15
+    assert providers["openrouter"]["failures"] == 1
+    assert providers["groq"]["attempts"] == 1
+    assert providers["groq"]["successes"] == 1

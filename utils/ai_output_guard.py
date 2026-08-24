@@ -1,4 +1,4 @@
-"""AI 답변에 섞인 내부 작성 메모를 공통으로 감지한다."""
+"""AI 답변에 섞인 내부 작성 메모와 깨진 모델 문자를 공통으로 감지한다."""
 
 from __future__ import annotations
 
@@ -25,8 +25,42 @@ _PROMPT_DRAFT_PATTERNS = (
     re.compile(r"\b(?:system\s+prompt|system\s+instruction|answer\s+in\s+korean)\b", re.IGNORECASE),
 )
 
+_MODEL_SPECIAL_TOKEN_RE = re.compile(
+    r"(?i)(?:"
+    r"<\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*>"
+    r"|&lt;\s*/?\s*(?:pad|unk|mask|eos|bos|cls|sep)\s*&gt;"
+    r"|\[(?:PAD|UNK|MASK|EOS|BOS|CLS|SEP)\]"
+    r"|<\|[^>|]{1,40}\|>"
+    r")"
+)
+
 
 def has_prompt_draft_artifacts(text: str) -> bool:
     """모델의 계획·작성 지침 문구가 사용자 본문에 노출됐는지 판정한다."""
     body = str(text or "")
     return bool(body) and any(pattern.search(body) for pattern in _PROMPT_DRAFT_PATTERNS)
+
+
+def contains_model_artifacts(text: str) -> bool:
+    """특수 토큰이나 반복 디코딩 찌꺼기가 섞였는지 판정한다."""
+    body = str(text or "")
+    if not body:
+        return False
+    if _MODEL_SPECIAL_TOKEN_RE.search(body):
+        return True
+    lowered = f" {body.lower()} "
+    standalone_de = len(re.findall(r"(?<![a-z])de(?![a-z])", lowered))
+    hangul_count = len(re.findall(r"[가-힣]", body))
+    return hangul_count >= 8 and standalone_de >= 4
+
+
+def ai_output_quality_error(text: str) -> str:
+    """AI 답변을 버려야 하는 이유를 내부용 짧은 코드로 반환한다."""
+    body = str(text or "").strip()
+    if not body:
+        return "empty_output"
+    if contains_model_artifacts(body):
+        return "model_artifact_output"
+    if has_prompt_draft_artifacts(body):
+        return "prompt_draft_output"
+    return ""
