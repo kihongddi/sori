@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
-from config import TELEGRAM_BOT_TOKEN
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from telegram_bot.sender import send_message
 
 # 한국 종목코드 패턴 (6자리 숫자)
@@ -56,6 +56,15 @@ def _chat_id(update: Update) -> str:
     return str(update.effective_chat.id) if update and update.effective_chat else ""
 
 
+async def _require_owner_chat(update: Update) -> bool:
+    """프로세스를 바꾸는 명령은 설정된 사용자 채팅에서만 허용한다."""
+    if _chat_id(update) == str(TELEGRAM_CHAT_ID or "").strip():
+        return True
+    if update and update.message:
+        await update.message.reply_text("⛔ 이 명령을 사용할 권한이 없습니다.")
+    return False
+
+
 async def _check_command_cooldown(
     update: Update,
     name: str,
@@ -89,6 +98,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>📌 사용 명령어</b>\n"
         "/ping — 봇 상태 확인\n"
         "/restart — 봇 재시작\n"
+        "/stop — 봇 종료\n"
         "/test — 텔레그램/AI 연결 테스트\n"
         "/report — 실매매 성적표(최근 7일)\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
@@ -160,12 +170,24 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /restart — 봇 프로세스 재시작
     """
+    if not await _require_owner_chat(update):
+        return
     if not await _check_command_cooldown(update, "/restart", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
 
     await update.message.reply_text("♻️ 소리 봇 재시작 중... (약 3~10초)")
     await asyncio.sleep(1)
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    os.execv(sys.executable, [sys.executable, str(_ROOT / "main.py")])
+
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ /stop — 사용자 요청으로 봇을 정상 종료한다. 자동 종료 DM은 보내지 않는다. """
+    if not await _require_owner_chat(update):
+        return
+    if not await _check_command_cooldown(update, "/stop", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
+        return
+    await update.message.reply_text("⏹️ 소리 봇을 종료합니다.")
+    context.application.stop_running()
 
 
 async def _run_tests_with_mode(update: Update, mode: str):
@@ -718,6 +740,7 @@ def run_bot(token=None):
         # 명령어 핸들러 등록
         app.add_handler(CommandHandler("ping", ping_command))
         app.add_handler(CommandHandler("restart", restart_command))
+        app.add_handler(CommandHandler("stop", stop_command))
         app.add_handler(CommandHandler("test", test_command))
         app.add_handler(CommandHandler("report", report_command))
         app.add_handler(CommandHandler("theme", theme_command))
@@ -742,6 +765,7 @@ def run_bot(token=None):
                 BotCommand("ping", "봇 상태 확인"),
                 BotCommand("test", "텔레그램/AI 연결 테스트"),
                 BotCommand("restart", "봇 재시작"),
+                BotCommand("stop", "봇 종료"),
                 BotCommand("report", "실매매 성적표(최근 7일)"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
                 BotCommand("token", "AI 비용·성공·오류 현황"),

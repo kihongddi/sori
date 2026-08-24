@@ -362,14 +362,6 @@ def send_ai_issue_alert(
         )
     )
 
-def deliver_shutdown_notice(text: str) -> bool:
-    """
-    프로세스 종료 직전 전송 — 네트워크/OS 지연에 대비해 재시도·타임아웃 여유.
-    (여전히 작업 끝내기·즉시 전원 등으로 프로세스가 즉사하면 불가능할 수 있음)
-    """
-    return _post_send_message_chunks(text, max_attempts=18, timeout_sec=15)
-
-
 _ERROR_REPEAT_WINDOW_SECONDS = 15 * 60
 _ERROR_COOLDOWN_SECONDS = 6 * 60 * 60
 _ERROR_REPEAT_THRESHOLD = 3

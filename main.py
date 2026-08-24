@@ -11,18 +11,16 @@ import sys
 import logging
 import re
 import subprocess
-import signal
-import atexit
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import config
 from config import check_config, TELEGRAM_BOT_TOKEN
 from telegram_bot.bot import run_bot
-from telegram_bot.sender import send_message, deliver_shutdown_notice
+from telegram_bot.sender import send_message
 
-_PID_FILE = Path(".sori.pid")
 _SORI_ROOT = Path(__file__).resolve().parent
+_PID_FILE = _SORI_ROOT / ".sori.pid"
 _SENSITIVE_LOG_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
 _SENSITIVE_CONFIG_NAMES = (
     "TELEGRAM_BOT_TOKEN",
@@ -56,195 +54,105 @@ class _SensitiveLogFilter(logging.Filter):
         record.msg = _redact_sensitive_log_text(record.getMessage())
         record.args = ()
         return True
-_shutdown_notice_sent = False
-# SetConsoleCtrlHandler 콜백은 GC 되면 안 됨 — 참조 유지
-_WINDOWS_CTRL_HANDLER = None
 
 
-def _shutdown_fallback_deliver(text: str):
-    """
-    인프로세스 전송 실패 시 짧은 자식 프로세스로 재시도(분리 실행).
-    부모가 전원종료 등으로 즉사해도 자식이 더 오래 살아남을 때가 있다(보장은 아님).
-    """
-    try:
-        import tempfile
-
-        fd, tpath = tempfile.mkstemp(prefix="sori_sd_", suffix=".txt")
-        os.write(fd, text.encode("utf-8"))
-        os.close(fd)
-        code = (
-            "import os, sys;"
-            "os.chdir(sys.argv[2]); sys.path.insert(0, sys.argv[2]);"
-            "from pathlib import Path;"
-            "from telegram_bot.sender import deliver_shutdown_notice;"
-            "p=Path(sys.argv[1]);"
-            "t=p.read_text(encoding='utf-8');"
-            "deliver_shutdown_notice(t);"
-            "p.unlink(missing_ok=True)"
-        )
-        cf = 0
-        if os.name == "nt":
-            cf = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200
-            )
-        subprocess.Popen(
-            [sys.executable, "-c", code, tpath, str(_SORI_ROOT)],
-            cwd=str(_SORI_ROOT),
-            creationflags=cf,
-            close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception as e:
-        logging.getLogger("sori.main").warning("종료 알림 폴백 프로세스 실패: %s", e)
-
-
-def _send_shutdown_notice(reason: str = ""):
-    """종료 알림 — 강 재시도 + 실패 시 분리 프로세스 폴백. 1회만 본문 시도(전역 플래그)."""
-    global _shutdown_notice_sent
-    if _shutdown_notice_sent:
-        return
-    _shutdown_notice_sent = True
-    suffix = f" ({reason})" if reason else ""
-    text = f"🔴 서버가 종료되었습니다{suffix}"
-    try:
-        if deliver_shutdown_notice(text):
-            return
-        logging.getLogger("sori.main").error(
-            "종료 알림: 인프로세스 deliver_shutdown_notice 실패 → 폴백 프로세스 실행"
-        )
-        _shutdown_fallback_deliver(text)
-    except Exception as e:
-        _safe_print(f"⚠️ 종료 알림 전송 실패: {e}")
-        try:
-            _shutdown_fallback_deliver(text)
-        except Exception:
-            pass
-
-
-def _on_exit():
-    _send_shutdown_notice("프로세스 종료")
-
-
-def _on_signal(signum, frame):
-    name = signal.Signals(signum).name if signum else str(signum)
-    _send_shutdown_notice(f"신호 수신: {name}")
-
-
-def _install_shutdown_hooks():
-    atexit.register(_on_exit)
-    for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
-        if sig is None:
-            continue
-        try:
-            signal.signal(sig, _on_signal)
-        except Exception:
-            pass
-
-    prev_excepthook = sys.excepthook
-
-    def _excepthook(exc_type, exc_value, exc_traceback):
-        _send_shutdown_notice(f"치명적 예외: {exc_type.__name__}")
-        prev_excepthook(exc_type, exc_value, exc_traceback)
-
-    sys.excepthook = _excepthook
-
-
-def _install_windows_console_shutdown():
-    """
-    Windows에서 전원(종료/재시작)·로그오프·콘솔 창 닫기(X)시 OS가
-    atexit/정상 finally보다 먼저 콘솔 제어용 핸들러를 호출해 준다.
-    atexit alone은 시스템 전원 끄기에선 대부분 실행되지 않는다.
-    (작업 끝내기·감전 등으로 프로세스가 죽으면 이것도 불릴 수 없음)
-    """
-    global _WINDOWS_CTRL_HANDLER
+def _find_sori_process_ids() -> list[int]:
+    """현재 프로젝트의 main.py로 실행된 다른 Python 프로세스만 찾는다."""
     if os.name != "nt":
-        return
+        return []
+    claimed_pid = 0
+    pid_file_mtime = 0.0
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        # wincon.h — 콘솔 닫기(2) / 로그오프(5) / 시스템 종료(6)
-        _CLOSE, _LOGOFF, _SHUTDOWN = 2, 5, 6
-
-        kernel32 = ctypes.windll.kernel32
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
-        def _handler(ctrl_type: int) -> wintypes.BOOL:
-            if int(ctrl_type) in (_CLOSE, _LOGOFF, _SHUTDOWN):
-                if int(ctrl_type) == _SHUTDOWN:
-                    r = "Windows 시스템 전원 끄기(종료/재시작)"
-                elif int(ctrl_type) == _LOGOFF:
-                    r = "Windows 로그오프"
-                else:
-                    r = "콘솔 창 닫기"
-                _send_shutdown_notice(r)
-            # False = 기본/다음 핸들러로 넘겨 OS가 이어서 정리(프로세스 정상·강제 종료)
-            return wintypes.BOOL(False)
-
-        _WINDOWS_CTRL_HANDLER = _handler
-        if not kernel32.SetConsoleCtrlHandler(_WINDOWS_CTRL_HANDLER, True):
-            logging.getLogger("sori.main").warning("SetConsoleCtrlHandler 등록 실패")
-    except Exception as e:
-        logging.getLogger("sori.main").debug("SetConsoleCtrlHandler 생략: %s", e)
-
-
-def _kill_previous_sori():
-    """이전 SORI 프로세스가 있으면 종료 (중복 실행 방지)."""
-    current_pid = os.getpid()
-    killed = set()
-
-    # 1) PID 파일 기반
-    if _PID_FILE.exists():
-        try:
-            old_pid = int(_PID_FILE.read_text().strip())
-            if old_pid != current_pid and old_pid not in killed:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(old_pid)],
-                    capture_output=True,
-                    check=False,
-                )
-                killed.add(old_pid)
-                _safe_print(f"🔴 이전 SORI 프로세스(PID {old_pid}) 종료")
-        except (ValueError, OSError):
-            pass
-
-    # 2) 프로세스 목록 기반 — 동일 작업폴더에서 실행된 main.py만 정리
+        claimed_pid = int(_PID_FILE.read_text(encoding="utf-8").strip())
+        pid_file_mtime = _PID_FILE.stat().st_mtime
+    except (OSError, ValueError):
+        pass
+    root_ps = str(_SORI_ROOT).replace("'", "''")
+    command = (
+        f"$root = '{root_ps}'; $claimedPid = {claimed_pid}; "
+        "Get-CimInstance Win32_Process "
+        "| Where-Object { $_.Name -in @('python.exe','pythonw.exe') -and "
+        "$_.CommandLine -and $_.CommandLine -like '*main.py*' -and "
+        "($_.CommandLine.Contains($root) -or $_.ProcessId -eq $claimedPid) } "
+        "| ForEach-Object { "
+        "$isRoot = $_.CommandLine.Contains($root); "
+        "$started = ([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds(); "
+        "Write-Output \"$($_.ProcessId)|$isRoot|$started\" }"
+    )
     try:
         result = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "Get-WmiObject Win32_Process -Filter \"Name='python.exe'\" "
-                "| Where-Object { $_.CommandLine -like '*main.py*' -and $_.CommandLine -like '*OneDrive\\Desktop\\sori*' } "
-                "| Select-Object -ExpandProperty ProcessId",
-            ],
+            ["powershell", "-NoProfile", "-Command", command],
             capture_output=True,
             text=True,
             check=False,
         )
-        for line in result.stdout.strip().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                pid = int(line)
-                if pid != current_pid and pid not in killed:
-                    subprocess.run(
-                        ["taskkill", "/F", "/PID", str(pid)],
-                        capture_output=True,
-                        check=False,
-                    )
-                    killed.add(pid)
-                    _safe_print(f"🔴 중복 SORI 프로세스(PID {pid}) 종료")
-            except (ValueError, OSError):
-                pass
-    except Exception:
-        pass
+    except OSError as exc:
+        logging.getLogger("sori.main").warning("SORI 프로세스 조회 실패: %s", exc)
+        return []
+    if result.returncode != 0:
+        logging.getLogger("sori.main").warning(
+            "SORI 프로세스 조회 실패(code=%s)", result.returncode
+        )
+        return []
+    current_pid = os.getpid()
+    pids: list[int] = []
+    for line in result.stdout.splitlines():
+        try:
+            raw_pid, raw_root_match, raw_started = line.strip().split("|", 2)
+            pid = int(raw_pid)
+            root_match = raw_root_match.lower() == "true"
+            started_at = float(raw_started)
+        except (TypeError, ValueError):
+            continue
+        # 전체 경로가 없는 과거 실행은 PID 파일이 프로세스 시작 직후 만들어진
+        # 경우에만 인정한다. 오래된 PID가 다른 프로그램에 재사용된 경우는 건너뛴다.
+        if not root_match and (
+            pid != claimed_pid
+            or pid_file_mtime <= 0
+            or abs(pid_file_mtime - started_at) > 120
+        ):
+            continue
+        if pid != current_pid and pid not in pids:
+            pids.append(pid)
+    return pids
 
-    _PID_FILE.write_text(str(current_pid))
+
+def _prepare_single_instance(*, replace: bool) -> bool:
+    """자동 시작은 기존 봇을 유지하고, 수동 시작만 검증된 기존 봇을 교체한다."""
+    existing = _find_sori_process_ids()
+    if existing and not replace:
+        _safe_print(f"🟢 SORI가 이미 실행 중입니다 (PID {existing[0]}).")
+        return False
+
+    for pid in existing:
+        result = subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            logging.getLogger("sori.main").error(
+                "기존 SORI 종료 실패(PID %s, code=%s)", pid, result.returncode
+            )
+            return False
+        _safe_print(f"🔴 기존 SORI 프로세스(PID {pid}) 종료")
+
+    try:
+        _PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError as exc:
+        logging.getLogger("sori.main").error("PID 파일 저장 실패: %s", exc)
+        return False
+    return True
+
+
+def _clear_own_pid_file() -> None:
+    """정상 종료할 때 현재 프로세스가 만든 PID 파일만 지운다."""
+    try:
+        if _PID_FILE.exists() and _PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            _PID_FILE.unlink()
+    except OSError as exc:
+        logging.getLogger("sori.main").warning("PID 파일 정리 실패: %s", exc)
 
 
 def _configure_console_encoding():
@@ -282,17 +190,28 @@ def _setup_logging():
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
+
+    # main()이 같은 프로세스에서 다시 불려도 같은 로그가 두 번 찍히지 않게 한다.
+    if any(getattr(handler, "_sori_handler", False) for handler in root.handlers):
+        return
     root.addFilter(secret_filter)
 
     # 콘솔 출력
     ch = logging.StreamHandler(sys.stdout)
+    ch._sori_handler = True
     ch.setFormatter(fmt)
     ch.addFilter(secret_filter)
     root.addHandler(ch)
 
     # 파일 출력 (5MB × 3개 보관) — 서버 환경에서 실패해도 콘솔 로그로 계속 실행
     try:
-        fh = RotatingFileHandler("sori.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        fh = RotatingFileHandler(
+            _SORI_ROOT / "sori.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        fh._sori_handler = True
         fh.setFormatter(fmt)
         fh.addFilter(secret_filter)
         root.addHandler(fh)
@@ -314,13 +233,6 @@ def main():
         run_core_test()
         return
 
-    _kill_previous_sori()
-    _install_shutdown_hooks()
-    _install_windows_console_shutdown()
-
-    active_token = TELEGRAM_BOT_TOKEN
-    bot_label = "소리"
-    display_label = bot_label
     _safe_print("=" * 40)
     _safe_print(f"  소리(SORI) - 주식 추천·복기 알림봇")
     _safe_print("=" * 40)
@@ -333,9 +245,13 @@ def main():
         _safe_print("\n💡 .env 파일을 열어서 값을 입력해주세요!")
         return
 
+    # 자동 시작은 이미 실행 중인 봇을 유지하고, 바탕화면 수동 시작만 교체한다.
+    if not _prepare_single_instance(replace="--replace" in sys.argv):
+        return
+
     # ── 2. 시작 알림 전송 ───────────────────
     try:
-        send_message(f"🟢 {bot_label} 시작")
+        send_message("🟢 소리 시작")
     except Exception as e:
         _safe_print(f"⚠️ 시작 알림 전송 실패: {e}")
 
@@ -349,9 +265,9 @@ def main():
 
     # ── 3. 봇 실행 ──────────────────────────
     try:
-        run_bot(token=active_token)
+        run_bot(token=TELEGRAM_BOT_TOKEN)
     finally:
-        _send_shutdown_notice(f"{bot_label} 봇 종료")
+        _clear_own_pid_file()
 
 
 def run_core_test():

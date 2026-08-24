@@ -1,17 +1,17 @@
 Set WshShell = CreateObject("WScript.Shell")
-Set WMIService = GetObject("winmgmts:\\.\root\cimv2")
-Set processes = WMIService.ExecQuery("Select * from Win32_Process Where Name = 'python.exe'")
-
-alreadyRunning = False
-For Each process in processes
-    If InStr(process.CommandLine, "main.py") > 0 Then
-        alreadyRunning = True
-        Exit For
+Set FileSystem = CreateObject("Scripting.FileSystemObject")
+SoriRoot = FileSystem.GetParentFolderName(WScript.ScriptFullName)
+ReplaceArg = ""
+If WScript.Arguments.Count > 0 Then
+    If LCase(WScript.Arguments(0)) = "--replace" Then
+        ReplaceArg = " --replace"
     End If
-Next
-
-If Not alreadyRunning Then
-    WshShell.Run "cmd /c cd /d C:\Users\k1203\OneDrive\Desktop\sori && py -3 -X utf8 main.py >> stdout.txt 2>> stderr.txt", 0, False
 End If
 
+Command = "cmd /c cd /d """ & SoriRoot & """ && py -3 -X utf8 """ _
+    & SoriRoot & "\main.py""" & ReplaceArg _
+    & " >> """ & SoriRoot & "\stdout.txt"" 2>> """ & SoriRoot & "\stderr.txt"""
+WshShell.Run Command, 0, False
+
 Set WshShell = Nothing
+Set FileSystem = Nothing
