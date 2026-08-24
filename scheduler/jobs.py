@@ -19,11 +19,13 @@ from typing import Callable
 from telegram.ext import ContextTypes
 from scheduler.state import is_month_end_kst as _is_month_end_kst
 from scheduler.state import load_daily_recommendations as _load_daily_recommendations
+from scheduler.state import load_job_state as _load_job_state
 from scheduler.state import load_monthly_report_state as _load_monthly_report_state
 from scheduler.state import record_job_run as _record_job_run
 from scheduler.state import save_monthly_report_state as _save_monthly_report_state
 from scheduler.state import save_today_filter_audit as _save_today_filter_audit
 from scheduler.state import save_today_recommendations as _save_today_recommendations
+from scheduler.state import should_run_job_today as _should_run_job_today
 from telegram_bot.sender import (
     format_ai_issue_message,
     send_message,
@@ -39,6 +41,12 @@ logger = logging.getLogger("sori.scheduler")
 _KST = pytz.timezone("Asia/Seoul")
 _WEEKDAYS = (0, 1, 2, 3, 4)  # 월~금 (python-telegram-bot: 0=Mon, 6=Sun)
 _swing_reco_running: bool = False
+_CATCHUP_JOBS = (
+    ("job_noon_feedback", time(12, 0), "정오 피드백"),
+    ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
+    ("job_close_issue_check", time(20, 0), "20시 추천 상세 점검"),
+    ("job_holiday_notice", time(20, 0), "휴장 안내"),
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -2136,22 +2144,13 @@ async def send_month_end_report_now(force: bool = True) -> bool:
 
 
 async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
-    """
-    절전/슬립 등으로 `run_daily` 틱이 사라질 때 12:00 정오 피드백 등이 통째로 빠질 수 있다.
-    `main.py` 부팅 시 `boot_catchup`은 재시작할 때만 돌기 때문에, **이미 봇이 켜진 채**로 낮잠만 잔 경우
-    복구되지 않는다. `boot_catchup`과 동일한 `_should_run` 판정으로 주기적으로 누락을 메운다.
-    (async job을 `await`하므로 `asyncio.run` 중첩이 없다.)
-    """
-    try:
-        from boot_catchup import _load_state, _should_run, _JOBS, _is_market_day
-    except Exception as e:
-        logger.error("missed catch-up import 실패: %s", e)
+    """시작·절전 복귀 후 오늘 놓친 정기 작업을 순서대로 실행한다."""
+    now = datetime.now(tz=_KST)
+    if not is_market_day(now):
         return
-    if not _is_market_day():
-        return
-    state = _load_state()
-    for job_name, scheduled, desc in _JOBS:
-        if not _should_run(job_name, scheduled, state):
+    state = _load_job_state()
+    for job_name, scheduled, desc in _CATCHUP_JOBS:
+        if not _should_run_job_today(job_name, scheduled, state, now=now):
             continue
         func = globals().get(job_name)
         if not callable(func):
@@ -2167,7 +2166,9 @@ async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
             await func(context)
         except Exception as e:
             logger.error("missed catch-up 실패 %s: %s", job_name, e, exc_info=True)
-        state = _load_state()
+        state = _load_job_state()
+        if _should_run_job_today(job_name, scheduled, state, now=datetime.now(tz=_KST)):
+            logger.warning("missed catch-up 미완료: %s — 다음 점검에서 재시도", job_name)
 
 
 async def job_trace_recommended_sells(context: ContextTypes.DEFAULT_TYPE):
@@ -2218,8 +2219,9 @@ def setup_jobs(application):
     job_queue.run_repeating(
         job_missed_schedule_catchup,
         interval=600,
-        first=120,
+        first=5,
         name="놓친스케줄복구",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 300},
     )
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_WEEKDAYS, name="오버나이트추천")
@@ -2234,6 +2236,6 @@ def setup_jobs(application):
     logger.info(" - 20:00 추천 상세 점검 (실제 매수/종가/내일 기준)")
     logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
     logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")
-    logger.info(" - 10분마다 누락 스케줄 점검(절전/슬립 복구, boot_catchup와 동일 판정)")
+    logger.info(" - 시작 5초 후·이후 10분마다 당일 누락 스케줄 복구")
     logger.info(" - 매월 25일 10:00 공휴일 업데이트")
     logger.info(" - 매일 20:00 휴장일 안내")

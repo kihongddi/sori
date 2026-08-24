@@ -36,8 +36,7 @@ SORI는 사용자가 직접 매매할 종목을 고르는 데 필요한 수치, 
 
 - `main.py`: 설정 확인, 단일 실행, 시작과 핵심 점검
 - `config.py`: `.env` 설정 읽기
-- `boot_catchup.py`: 놓친 정기 작업 복구
-- `scheduler/jobs.py`: 추천, 복기, 월말 보고 스케줄
+- `scheduler/jobs.py`: 추천, 복기, 월말 보고와 당일 누락 작업 복구
 - `scheduler/state.py`: 추천과 작업 상태 저장
 - `stock/`: 데이터, 지표, 추천, V2·V3, 성과, 체결 복기
 - `telegram_bot/`: 명령어와 메시지 전송

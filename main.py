@@ -257,14 +257,6 @@ def main():
     except Exception as e:
         _safe_print(f"⚠️ 시작 알림 전송 실패: {e}")
 
-    # ── 2.5 부팅 시 놓친 스케줄 catch-up ───
-    try:
-        from boot_catchup import run_catchup
-        run_catchup()
-    except Exception as e:
-        logger = logging.getLogger("sori.main")
-        logger.warning("Boot catch-up 오류 (무시): %s", e)
-
     # ── 3. 봇 실행 ──────────────────────────
     try:
         run_bot(token=TELEGRAM_BOT_TOKEN)

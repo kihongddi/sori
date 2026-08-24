@@ -3,7 +3,7 @@ from __future__ import annotations
 import calendar
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, time
 from pathlib import Path
 
 import pytz
@@ -131,13 +131,56 @@ def is_month_end_kst(now: datetime) -> bool:
     return now.day == last_day
 
 
-def record_job_run(job_name: str, now: datetime | None = None) -> None:
-    """정상 스케줄 실행 후 job_state.json에 기록해 boot catch-up 중복을 막는다."""
-    now = now or datetime.now(tz=_KST)
+def load_job_state() -> dict:
+    """정기 작업의 마지막 완료 시각을 읽는다."""
+    if not _JOB_STATE_PATH.exists():
+        return {}
     try:
-        state = json.loads(_JOB_STATE_PATH.read_text(encoding="utf-8")) if _JOB_STATE_PATH.exists() else {}
-    except Exception:
-        state = {}
+        payload = json.loads(_JOB_STATE_PATH.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except Exception as e:
+        logger.warning("job_state.json 로드 실패: %s", e)
+        return {}
+
+
+def _parse_job_run_time(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").strip())
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return _KST.localize(parsed)
+    return parsed.astimezone(_KST)
+
+
+def should_run_job_today(
+    job_name: str,
+    scheduled_time: time,
+    state: dict,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """오늘 예정 시각이 지났고 아직 완료 기록이 없으면 True를 반환한다."""
+    now = now or datetime.now(tz=_KST)
+    if now.tzinfo is None:
+        now = _KST.localize(now)
+    else:
+        now = now.astimezone(_KST)
+
+    scheduled_today = _KST.localize(
+        datetime.combine(now.date(), scheduled_time.replace(tzinfo=None))
+    )
+    if now < scheduled_today:
+        return False
+
+    last_run = _parse_job_run_time(state.get(job_name, ""))
+    return last_run is None or last_run < scheduled_today
+
+
+def record_job_run(job_name: str, now: datetime | None = None) -> None:
+    """정상 스케줄 실행 후 기록해 누락 복구의 중복 실행을 막는다."""
+    now = now or datetime.now(tz=_KST)
+    state = load_job_state()
     state[job_name] = now.strftime("%Y-%m-%dT%H:%M:%S")
     try:
         _JOB_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)

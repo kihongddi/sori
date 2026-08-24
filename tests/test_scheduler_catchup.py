@@ -1,0 +1,108 @@
+import asyncio
+from datetime import datetime, time
+
+import pytz
+
+from scheduler import jobs
+from scheduler import state as scheduler_state
+
+
+_KST = pytz.timezone("Asia/Seoul")
+
+
+def test_should_run_job_today_respects_time_and_current_day_state():
+    scheduled = time(12, 0)
+    before = _KST.localize(datetime(2026, 8, 24, 11, 59))
+    after = _KST.localize(datetime(2026, 8, 24, 12, 1))
+
+    assert not scheduler_state.should_run_job_today("job", scheduled, {}, now=before)
+    assert scheduler_state.should_run_job_today("job", scheduled, {}, now=after)
+    assert scheduler_state.should_run_job_today(
+        "job",
+        scheduled,
+        {"job": "2026-08-23T20:00:00"},
+        now=after,
+    )
+    assert not scheduler_state.should_run_job_today(
+        "job",
+        scheduled,
+        {"job": "2026-08-24T12:00:00"},
+        now=after,
+    )
+
+
+def test_catchup_runs_due_jobs_in_order_and_retries_unrecorded_failure(monkeypatch):
+    completed = {}
+    calls = []
+
+    async def job_first(context):
+        calls.append("first")
+        completed["job_first"] = "2026-08-24T12:00:00"
+
+    async def job_failed(context):
+        calls.append("failed")
+        raise RuntimeError("temporary failure")
+
+    async def job_last(context):
+        calls.append("last")
+        completed["job_last"] = "2026-08-24T20:00:00"
+
+    monkeypatch.setattr(jobs, "job_first", job_first, raising=False)
+    monkeypatch.setattr(jobs, "job_failed", job_failed, raising=False)
+    monkeypatch.setattr(jobs, "job_last", job_last, raising=False)
+    monkeypatch.setattr(
+        jobs,
+        "_CATCHUP_JOBS",
+        (
+            ("job_first", time(12, 0), "first"),
+            ("job_failed", time(15, 0), "failed"),
+            ("job_last", time(20, 0), "last"),
+        ),
+    )
+    monkeypatch.setattr(jobs, "is_market_day", lambda now: True)
+    monkeypatch.setattr(jobs, "_load_job_state", lambda: dict(completed))
+    monkeypatch.setattr(
+        jobs,
+        "_should_run_job_today",
+        lambda job_name, scheduled, state, now=None: job_name not in state,
+    )
+
+    asyncio.run(jobs.job_missed_schedule_catchup(None))
+
+    assert calls == ["first", "failed", "last"]
+    assert "job_failed" not in completed
+
+    calls.clear()
+    asyncio.run(jobs.job_missed_schedule_catchup(None))
+
+    assert calls == ["failed"]
+
+
+def test_setup_jobs_checks_catchup_after_five_seconds_then_every_ten_minutes():
+    repeating_calls = []
+
+    class FakeJobQueue:
+        def get_jobs_by_name(self, name):
+            return []
+
+        def run_repeating(self, callback, **kwargs):
+            repeating_calls.append((callback, kwargs))
+
+        def run_daily(self, callback, **kwargs):
+            return None
+
+    class FakeApplication:
+        job_queue = FakeJobQueue()
+
+    jobs.setup_jobs(FakeApplication())
+
+    _, options = next(
+        call for call in repeating_calls if call[0] is jobs.job_missed_schedule_catchup
+    )
+    assert options["first"] == 5
+    assert options["interval"] == 600
+    assert options["job_kwargs"] == {
+        "max_instances": 1,
+        "coalesce": True,
+        "misfire_grace_time": 300,
+    }
