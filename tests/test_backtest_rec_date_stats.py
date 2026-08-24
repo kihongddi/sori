@@ -226,11 +226,13 @@ def test_learning_report_prompt_uses_actual_trade_outcomes(monkeypatch):
 
     captured = {}
 
-    def fake_call_ai(system, prompt, max_tokens=0):
+    def fake_call_ai(system, prompt, max_tokens=0, **_kwargs):
         captured["prompt"] = prompt
-        return "핵심 교훈: 실제 매도 기준으로만 승패를 본다."
+        from utils.ai_client import AIResult
 
-    monkeypatch.setattr("utils.ai_client.call_ai", fake_call_ai)
+        return AIResult("핵심 교훈: 실제 매도 기준으로만 승패를 본다.")
+
+    monkeypatch.setattr("utils.ai_client.call_ai_with_status", fake_call_ai)
 
     base = {
         "rec_date": "2026-06-30",

@@ -39,7 +39,12 @@ def test_ai_failure_returns_rule_explanation(monkeypatch):
         lambda *args, **kwargs: {"summary": "계산 기준 통과", "notes": []},
     )
     monkeypatch.setattr(analyzer, "_get_learning_context", lambda: "학습 데이터 없음")
-    monkeypatch.setattr(ai_client, "call_ai", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(
+        ai_client,
+        "call_ai_with_status",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")),
+    )
+    monkeypatch.setattr(ai_client, "record_ai_replacement", lambda *args, **kwargs: None)
 
     result = asyncio.run(
         analyzer.analyze_swing(

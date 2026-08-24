@@ -310,6 +310,58 @@ def send_message_ok(text: str) -> bool:
     """텔레그램 전송 성공 여부(재시도 포함). job_state 등 ‘실제 도착’ 판별용."""
     return _post_send_message_chunks(text, max_attempts=3, timeout_sec=10)
 
+
+def format_ai_issue_message(
+    location: str,
+    *,
+    targets: list[str] | tuple[str, ...] | None = None,
+    reasons: list[str] | tuple[str, ...] | None = None,
+    handling: str = "계산된 수치 설명으로 대신 전송",
+    impact: str = "종목 선정에는 영향 없음",
+) -> str:
+    """AI 원문 오류나 프롬프트를 노출하지 않는 짧은 사용자 안내."""
+    safe_location = html.escape(str(location or "AI 설명"), quote=False)
+    clean_targets = list(dict.fromkeys(str(item).strip() for item in (targets or []) if str(item).strip()))
+    clean_reasons = list(dict.fromkeys(str(item).strip() for item in (reasons or []) if str(item).strip()))
+    lines = [
+        "⚠️ <b>[AI 설명 대체]</b>",
+        f"위치: {safe_location}",
+    ]
+    if clean_targets:
+        lines.append(
+            "대상: "
+            + html.escape(", ".join(clean_targets[:8]), quote=False)
+            + (f" 외 {len(clean_targets) - 8}건" if len(clean_targets) > 8 else "")
+        )
+    lines.append(
+        "원인: "
+        + html.escape(", ".join(clean_reasons[:3]) if clean_reasons else "AI 설명 생성 오류", quote=False)
+    )
+    lines.append(f"처리: {html.escape(str(handling), quote=False)}")
+    lines.append(f"영향: {html.escape(str(impact), quote=False)}")
+    return "\n".join(lines)
+
+
+def send_ai_issue_alert(
+    location: str,
+    *,
+    targets: list[str] | tuple[str, ...] | None = None,
+    reasons: list[str] | tuple[str, ...] | None = None,
+    handling: str = "계산된 수치 설명으로 대신 전송",
+    impact: str = "종목 선정에는 영향 없음",
+) -> bool:
+    return bool(
+        send_message(
+            format_ai_issue_message(
+                location,
+                targets=targets,
+                reasons=reasons,
+                handling=handling,
+                impact=impact,
+            )
+        )
+    )
+
 def deliver_shutdown_notice(text: str) -> bool:
     """
     프로세스 종료 직전 전송 — 네트워크/OS 지연에 대비해 재시도·타임아웃 여유.

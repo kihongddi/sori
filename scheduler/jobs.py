@@ -24,7 +24,12 @@ from scheduler.state import record_job_run as _record_job_run
 from scheduler.state import save_monthly_report_state as _save_monthly_report_state
 from scheduler.state import save_today_filter_audit as _save_today_filter_audit
 from scheduler.state import save_today_recommendations as _save_today_recommendations
-from telegram_bot.sender import send_message, send_message_ok, send_status_alert
+from telegram_bot.sender import (
+    format_ai_issue_message,
+    send_message,
+    send_message_ok,
+    send_status_alert,
+)
 from utils.market_calendar import is_market_day
 from utils.ai_output_guard import has_prompt_draft_artifacts
 import pytz
@@ -897,6 +902,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
     recommend_anchor_kst = datetime.now(tz=_KST).replace(hour=15, minute=0, second=0, microsecond=0)
     rec_date_iso = recommend_anchor_kst.date().isoformat()
     swing_dm_state: dict[str, float] = {}
+    ai_explanation_issues: list[dict] = []
+    ai_issue_codes_seen: set[str] = set()
 
     async def _begin_15m_dm(label: str = "15:00 swing message") -> float:
         return await _wait_before_swing_dm_build(label=label, state=swing_dm_state)
@@ -1132,18 +1139,44 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                         report = ""
                     _analysis_cache[dedupe_key] = report or ""
 
+                issue_labels_for_stock = list(stock.get("ai_explanation_issue_labels") or [])
+                issue_codes_for_stock = list(stock.get("ai_explanation_issue_codes") or [])
+
                 if (
                     not report
                     or report.strip().startswith("❌")
                     or _has_model_artifact_text(report)
                     or has_prompt_draft_artifacts(report)
                 ):
+                    if not issue_codes_for_stock:
+                        from utils.ai_client import issue_labels, record_ai_replacement
+
+                        issue_codes_for_stock = (
+                            ["format_error"]
+                            if _has_model_artifact_text(report) or has_prompt_draft_artifacts(report)
+                            else ["empty_output"]
+                        )
+                        issue_labels_for_stock = issue_labels(issue_codes_for_stock)
+                        record_ai_replacement(
+                            f"15시 추천 · {stock_name}",
+                            issue_codes_for_stock,
+                        )
                     report = (
                         f"선정 근거: 규칙 점수 {float(stock.get('screen_score', 0) or 0):.1f}점\n"
                         f"• 테마: {stock.get('theme', '미확인')}\n"
                         f"• 가격: {float(stock.get('stock_diff', 0) or 0):+.1f}% / "
                         f"거래량 {float(stock.get('volume_ratio20', 0) or 0):.1f}배\n"
                         "• 외부 설명을 받지 못해 계산된 수치만 표시합니다."
+                    )
+
+                issue_key = f"{stock_code}|{','.join(issue_codes_for_stock)}"
+                if issue_codes_for_stock and issue_key not in ai_issue_codes_seen:
+                    ai_issue_codes_seen.add(issue_key)
+                    ai_explanation_issues.append(
+                        {
+                            "name": stock_name,
+                            "reasons": issue_labels_for_stock,
+                        }
                     )
 
                 # 저장 직전 가격을 잠근다: DM 표기값과 DB entry_price를 동일하게 고정.
@@ -1231,6 +1264,21 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 if ok:
                     delivered_risk += 1
                     selected_items.append(stock)
+
+        if ai_explanation_issues:
+            combined_reasons: list[str] = []
+            for issue in ai_explanation_issues:
+                for reason in issue.get("reasons") or []:
+                    if reason not in combined_reasons:
+                        combined_reasons.append(reason)
+            await _send_15m_dm(
+                format_ai_issue_message(
+                    "15시 추천 설명",
+                    targets=[str(issue.get("name") or "") for issue in ai_explanation_issues],
+                    reasons=combined_reasons,
+                ),
+                label="15:00 AI explanation replacement alert",
+            )
 
         # 20:00 재점검/12:00 피드백용으로 15시 추천 종목 저장
         to_save_items = selected_items

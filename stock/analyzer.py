@@ -154,13 +154,31 @@ async def analyze_stock(query: str) -> str:
     # 4. AI 분석
     prompt = build_prompt(name, code, indicators, fund, investor, realtime)
     try:
-        from utils.ai_client import call_ai
-        result = await loop.run_in_executor(
-            None,
-            lambda: call_ai("너는 한국 주식 전문 애널리스트야. 한국어 본문만 답변하고 내부 작성 지침은 출력하지 마.", prompt, max_tokens=2500)
-        )
+        from utils.ai_client import AIResult, call_ai_with_status, issue_labels
+        try:
+            ai_result = await loop.run_in_executor(
+                None,
+                lambda: call_ai_with_status(
+                    "너는 한국 주식 전문 애널리스트야. 한국어 본문만 답변하고 내부 작성 지침은 출력하지 마.",
+                    prompt,
+                    max_tokens=2500,
+                    context_label=f"종목 직접 분석 · {name}",
+                )
+            )
+        except Exception as ai_error:
+            logger.warning("종목 직접 분석 AI 호출 예외 (%s): %s", name, ai_error)
+            ai_result = AIResult(None, ("provider_error",))
+        result = ai_result.text
         if not result:
-            return "❌ AI 분석 결과를 받지 못했어요."
+            from telegram_bot.sender import format_ai_issue_message
+
+            return format_ai_issue_message(
+                "종목 직접 분석",
+                targets=[name],
+                reasons=issue_labels(ai_result.issue_codes),
+                handling="AI 설명을 보내지 않고 오류 위치를 안내",
+                impact="가격·기술지표 조회 결과는 변경하지 않음",
+            )
 
         # 헤더 붙여서 반환
         header_change = realtime.get("change_pct")
@@ -454,18 +472,30 @@ async def analyze_swing(stock: dict) -> str:
             entry_guidance=entry_guidance,
         )
 
-        from utils.ai_client import call_ai
-        result = await loop.run_in_executor(
-            None,
-            lambda: call_ai(
-                "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어 본문만 답변하고 내부 작성 지침은 출력하지 마.",
-                prompt,
-                max_tokens=700,
-                alert_on_fail=False,
+        from utils.ai_client import AIResult, call_ai_with_status, issue_labels, record_ai_replacement
+        try:
+            ai_result = await loop.run_in_executor(
+                None,
+                lambda: call_ai_with_status(
+                    "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어 본문만 답변하고 내부 작성 지침은 출력하지 마.",
+                    prompt,
+                    max_tokens=700,
+                    alert_on_fail=False,
+                    context_label=f"15시 추천 · {name}",
+                )
             )
-        )
+        except Exception as ai_error:
+            logger.warning("추천 설명 AI 호출 예외 (%s): %s", name, ai_error)
+            ai_result = AIResult(None, ("provider_error",))
+        result = ai_result.text
         if not result:
+            stock["ai_explanation_issue_codes"] = list(ai_result.issue_codes)
+            stock["ai_explanation_issue_labels"] = issue_labels(ai_result.issue_codes)
+            record_ai_replacement(f"15시 추천 · {name}", ai_result.issue_codes)
             result = _build_swing_fallback_report(stock, indicators)
+        else:
+            stock.pop("ai_explanation_issue_codes", None)
+            stock.pop("ai_explanation_issue_labels", None)
 
         th = stock.get("trading_hours", {})
         nxt_tag = " + NXT" if th.get('nxt') else ""

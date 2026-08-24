@@ -4,6 +4,55 @@
 
 ## 2026-08-24
 
+### AI 오류 DM·사용 현황·제공처별 초기화 최적화
+
+**변경 파일 목록**
+- `utils/ai_client.py`, `utils/ai_usage_store.py` - OpenRouter 무료 라우터와 Groq 예비 경로의 성공·실패·대체 사용을 안전한 분류로 기록하고 제공처별 초기화 시각을 적용.
+- `telegram_bot/bot.py`, `telegram_bot/sender.py` - `/token`을 비용·성공·오류·남은 요청·초기화 시각 중심으로 개편하고 AI 설명 실패 안내 형식을 추가.
+- `scheduler/jobs.py`, `stock/analyzer.py`, `stock/backtest.py` - 15시 추천, 직접 종목 분석, 정오 학습 보고, 월말 보고에서 AI 설명 실패 위치와 대체 처리를 알리도록 연결.
+- `AGENTS.md`, `docs/program-guide.md` - 현재 AI 운영 방식과 실수 방지 기록을 간단히 최신화.
+- `tests/test_ai_usage_reporting.py`, 관련 기존 테스트 - 무료 모델 차단, 제공처별 초기화, 짧은 오류 DM, 계산 설명 대체를 검증.
+
+**변경 이유 (왜)**
+- AI 설명이 비거나 잘못된 형식일 때 추천 전체 실패처럼 보이지 않도록 실제 실패 위치와 계산 설명 대체 여부를 사용자에게 알려야 했다.
+- OpenRouter와 Groq를 한국 자정에 함께 초기화하면 실제 무료 제한 창과 어긋난다. OpenRouter는 공식 UTC 일일 창, Groq는 응답 헤더의 움직이는 초기화 시각을 각각 따라야 한다.
+- 메모리 숫자는 봇 재시작 때 사라지고 장기 DB는 계속 커질 수 있어, 비밀·프롬프트·응답 본문 없이 현재 사용 창만 작은 SQLite DB에 보관하도록 했다.
+- 과거 Groq 기본 모델은 현재 지원 목록에서 제외되어 실행 시 지원 모델 `openai/gpt-oss-20b`로 안전하게 바꾸도록 했다. `.env`는 수정하지 않았다.
+
+**리스크/롤백 포인트**
+- `data/ai_usage.db`는 운영 중 자동 생성되는 무시 파일이다. OpenRouter의 이전 UTC 날짜 행은 제거하고, 제공처 제한은 한 행씩 덮어쓰며, 모델 상태는 최근 20개까지만 둔다.
+- OpenRouter 초기화는 UTC 00:00, 즉 한국시간 09:00이다. Groq는 고정 자정이 아니라 정상 응답의 `x-ratelimit-reset-*` 값을 따른다.
+- 검증 도중 OpenRouter 공식 무료 라우터를 한 번 실제 호출했으며 해당 1회는 정확한 현황을 위해 삭제하지 않았다. Groq는 모델 목록 조회만 했고 유료·주문 호출은 하지 않았다.
+- 실행 중인 기존 봇은 테스트를 위해 종료하거나 재시작하지 않았다. 새 `/token`과 오류 DM을 운영에 반영하려면 검증된 커밋 뒤 정상 재시작이 필요하다.
+- `.env`, 원본 추천·성과·체결 데이터, 주문 흐름은 수정하지 않았다.
+
+**공식 확인 자료**
+- OpenRouter API 키 사용량: `https://openrouter.ai/docs/api/api-reference/api-keys/create-keys`
+- OpenRouter 무료 모델 제한과 UTC 초기화: `https://openrouter.ai/docs/faq`
+- Groq 응답 헤더 제한: `https://console.groq.com/docs/rate-limits`
+- Groq 현재 지원 모델: `https://console.groq.com/docs/models`
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m compileall -q utils telegram_bot scheduler stock tests
+# 통과
+py -X utf8 -m pytest -q
+# 206 passed
+py -X utf8 main.py --test
+# 핵심 모듈 점검 완료, 운영 봇 미실행
+git diff --check
+# 통과
+```
+
+**Handoff**
+- **Done**: 제공처별 실제 초기화, 누적 방지 DB, 직관적인 `/token`, AI 오류 위치·대체 처리 DM, 관련 문서와 자동 검사를 구현했다.
+- **Not done**: 실행 중인 운영 봇 재시작과 실제 텔레그램 화면 확인은 하지 않았다.
+- **Next top 3**: 사용자 승인 후 봇 정상 재시작 / `/token` 실제 화면 확인 / 다음 추천 작업에서 묶음 오류 DM과 계산 설명 대체 확인.
+
+---
+
+## 2026-08-24
+
 ### 추천·복기 중심으로 운영 구조 단순화
 
 **변경 파일 목록**

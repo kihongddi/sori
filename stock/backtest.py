@@ -1722,7 +1722,11 @@ def generate_learning_report(results: list[dict]) -> str | None:
     if not results:
         return None
 
-    from utils.ai_client import call_ai
+    from utils.ai_client import (
+        call_ai_with_status,
+        issue_labels,
+        record_ai_replacement,
+    )
 
     # 결과 데이터를 텍스트로 정리
     stock_details = []
@@ -1811,14 +1815,26 @@ def generate_learning_report(results: list[dict]) -> str | None:
 - `미기록` 값은 실제 0으로 해석하지 말고 분석 근거에서 제외해라.
 - 수급 숫자는 금액이 아니라 수량이다. 외국인/기관/개인 수급에 `원`을 붙이지 마라."""
 
-    report = call_ai(
+    ai_result = call_ai_with_status(
         "너는 주식 오버나이트 스윙 전략을 백테스트하는 퀀트 애널리스트야. 데이터 기반으로만 판단해.",
         prompt,
         max_tokens=2000,
+        context_label="정오 추천 복기 · AI 학습 보고서",
     )
+    report = ai_result.text
 
     if not report:
         logger.warning("학습 보고서 AI 응답 없음")
+        record_ai_replacement("정오 추천 복기 · AI 학습 보고서", ai_result.issue_codes)
+        from telegram_bot.sender import send_ai_issue_alert
+
+        send_ai_issue_alert(
+            "정오 추천 복기",
+            targets=["AI 학습 보고서"],
+            reasons=issue_labels(ai_result.issue_codes),
+            handling="AI 학습 문단은 생략하고 계산된 성과 복기는 계속 진행",
+            impact="추천 성과 수치에는 영향 없음",
+        )
         return None
     report = _clean_learning_report_text(report)
 
@@ -2860,7 +2876,11 @@ def generate_monthly_ai_report(
                 f"| RSI {float(r.rsi or 0):.1f} | 거래량배율 {float(r.volume_ratio or 0):.2f}"
             )
 
-        from utils.ai_client import call_ai
+        from utils.ai_client import (
+            call_ai_with_status,
+            issue_labels,
+            record_ai_replacement,
+        )
 
         prompt = f"""아래는 SORI 월간 성과 데이터다.
 기간: {since_date.isoformat()} ~ {until_date.isoformat()}
@@ -2884,12 +2904,25 @@ def generate_monthly_ai_report(
 3) 어려운 용어를 쓰면 바로 옆에 쉬운 뜻을 붙여라.
 4) 과장하지 말고 데이터 기반으로만 작성."""
 
-        report = call_ai(
+        ai_result = call_ai_with_status(
             "너는 초보 투자자에게 월간 리포트를 쉽게 설명하는 분석가다. 한국어로만 답해.",
             prompt,
             max_tokens=2600,
+            context_label="월말 성과 보고 · AI 설명",
         )
-        return report or None
+        if ai_result.text:
+            return ai_result.text
+        record_ai_replacement("월말 성과 보고 · AI 설명", ai_result.issue_codes)
+        from telegram_bot.sender import send_ai_issue_alert
+
+        send_ai_issue_alert(
+            "월말 성과 보고",
+            targets=["AI 설명"],
+            reasons=issue_labels(ai_result.issue_codes),
+            handling="AI 설명은 생략하고 계산된 월간 성과만 전송",
+            impact="월간 수익률·승률 계산에는 영향 없음",
+        )
+        return None
     except Exception as e:
         logger.error("generate_monthly_ai_report 실패: %s", e)
         return None

@@ -92,7 +92,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/test — 텔레그램/AI 연결 테스트\n"
         "/report — 실매매 성적표(최근 7일)\n"
         "/theme — 키움 급상승 테마 TOP5\n\n"
-        "/token — AI 토큰 사용량\n"
+        "/token — AI 비용·성공·오류 현황\n"
         "/help — 전체 명령어 안내\n\n"
         "<b>💬 일반 입력</b>\n"
         "종목명 또는 종목코드 — 종목 분석\n\n"
@@ -118,17 +118,19 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = await update.message.reply_text("🧪 테스트 시작... (텔레그램 OK, AI 호출 확인 중)")
     try:
-        from utils.ai_client import call_ai, get_token_usage
+        from utils.ai_client import call_ai_with_status, get_token_usage, issue_labels
         loop = asyncio.get_event_loop()
-        ai_out = await loop.run_in_executor(
+        ai_result = await loop.run_in_executor(
             None,
-            lambda: call_ai(
+            lambda: call_ai_with_status(
                 "짧고 단순하게 한 줄로 응답하는 테스트 봇.",
                 "연결 테스트 성공 문구를 한국어로 10자 이내로 답해줘.",
                 max_tokens=30,
                 alert_on_fail=False,
+                context_label="/test AI 연결 확인",
             ),
         )
+        ai_out = ai_result.text
         usage = get_token_usage()
         provider = usage.get("primary_provider", "-")
         model = usage.get("primary_model", "-")
@@ -142,10 +144,13 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"└ 응답: {ai_out}"
             )
         else:
+            reason = ", ".join(issue_labels(ai_result.issue_codes)) or "AI 설명 생성 오류"
             await msg.edit_text(
                 f"⚠️ /test 부분 성공\n"
                 f"├ Telegram: 수신/응답 OK\n"
-                f"└ AI: 빈 응답 (Provider: {provider}, Model: {model})"
+                f"├ AI 위치: 연결 확인\n"
+                f"├ 원인: {reason}\n"
+                f"└ 처리: 테스트 응답 생략 (Provider: {provider}, Model: {model})"
             )
     except Exception as e:
         await msg.edit_text(f"❌ /test 실패: {e}")
@@ -285,94 +290,119 @@ async def _run_analysis(update: Update, query: str):
 
 
 async def token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/token — AI 토큰 사용량 조회."""
+    """/token — 재시작 전후를 합친 AI 비용·성공·오류 현황."""
     if not await _check_command_cooldown(update, "/token"):
         return
 
     from utils.ai_client import get_token_usage
     usage = get_token_usage()
-    health = usage.get("health", {})
+    await update.message.reply_text(_format_ai_usage_message(usage), parse_mode="HTML")
 
-    def _status_line(provider: str, configured_status: str) -> str:
-        row = health.get(provider, {}) if isinstance(health, dict) else {}
-        ok = row.get("ok")
-        if configured_status == "미설정":
-            return "미설정"
-        if ok is True:
-            return f"정상 (최근성공: {row.get('last_ok_at','-')})"
-        if ok is False:
-            err = row.get("last_error", "최근 호출 실패")
-            return f"오류 ({err})"
-        return "호출 이력 없음"
-    provider_labels = {
-        "openrouter": "OpenRouter",
-        "groq": "Groq",
+
+def _format_ai_usage_message(usage: dict) -> str:
+    """비용·성공·대체 여부가 먼저 보이는 /token 본문."""
+    from utils.ai_client import issue_labels
+
+    requests_count = int(usage.get("requests", 0) or 0)
+    successes = int(usage.get("successes", 0) or 0)
+    failures = int(usage.get("final_failures", 0) or 0)
+    replacements = int(usage.get("replacements", 0) or 0)
+    blocked = int(usage.get("quality_blocked", 0) or 0)
+
+    if requests_count == 0:
+        status = "⚪ 오늘 AI 설명 요청 없음"
+    elif successes == 0 and failures:
+        status = "🔴 AI 설명 실패 · 계산 설명으로 대체 중"
+    elif replacements:
+        status = "🟡 일부 AI 설명을 계산 설명으로 대체"
+    else:
+        status = "🟢 AI 설명 정상"
+
+    openrouter_attempts = int(usage.get("openrouter_attempts", 0) or 0)
+    openrouter_request_limit = max(1, int(usage.get("openrouter_request_limit", 50) or 50))
+    pct = max(0.0, min(100.0, openrouter_attempts / openrouter_request_limit * 100))
+    filled = min(10, int(pct // 10))
+    bar = "█" * filled + "░" * (10 - filled)
+
+    configured = {str(usage.get("primary_model") or "")}
+    configured.update(
+        str(row.get("model") or "")
+        for row in (usage.get("fallback_models") or [])
+        if isinstance(row, dict)
+    )
+    configured.discard("")
+    health_rows = {
+        str(row.get("model") or ""): row
+        for row in (usage.get("models") or [])
+        if isinstance(row, dict) and row.get("provider") == "openrouter"
     }
-    primary_provider = usage.get("primary_provider", "openrouter")
-    primary_name = provider_labels.get(primary_provider, primary_provider.upper())
-    primary_status_key = f"{primary_provider}_status"
-    primary_status = usage.get(primary_status_key, usage.get("primary_status", "미설정"))
+    normal_models = sum(1 for model in configured if (health_rows.get(model) or {}).get("status") == "ok")
+    problem_models = sum(
+        1
+        for model in configured
+        if (health_rows.get(model) or {}).get("status")
+        in {"quality_error", "unavailable", "rate_limited", "auth_error", "error"}
+    )
+    unchecked_models = max(0, len(configured) - normal_models - problem_models)
 
-    sections = [
-        "🤖 <b>AI 사용 현황</b>\n",
-        (
-            f"⭐ <b>Primary: {primary_name}</b>\n"
-            f"├ 모델: {usage.get('primary_model', '-')}\n"
-            f"└ 상태: {_status_line(primary_provider, primary_status)}\n"
-        ),
+    lines = [
+        "🤖 <b>[현재 AI 사용 현황]</b>",
+        "",
+        f"현재 상태: {status}",
+        "비용 정책: OpenRouter 무료 모델만 사용 · Groq 제공 한도 준수",
+        "",
+        f"요청 {requests_count}건",
+        f"├ AI 설명 성공: {successes}건",
+        f"├ 최종 실패: {failures}건",
+        f"├ 계산 설명 대체: {replacements}건",
+        f"└ 형식 차단: {blocked}건",
+        "",
+        "<b>OpenRouter 무료 모델</b>",
+        f"├ 정상 {normal_models}개 / 문제 {problem_models}개 / 미확인 {unchecked_models}개",
+        f"├ 무료 요청: {openrouter_attempts} / {openrouter_request_limit}회",
+        f"├ 남음: {int(usage.get('openrouter_request_remaining', 0) or 0)}회 {bar}",
+        f"└ 초기화: {html.escape(str(usage.get('next_reset_at') or '매일 09:00 KST'), quote=False)}",
+        "",
+        "<b>Groq 예비 경로</b>",
+        f"├ 성공 {int(usage.get('groq_successes', 0) or 0)} / 시도 {int(usage.get('groq_attempts', 0) or 0)}회",
+        _groq_limit_line(usage),
+        _groq_reset_line(usage),
     ]
 
-    last_provider = usage.get("last_success_provider", "")
-    last_model = usage.get("last_success_model", "")
-    if last_provider and last_model:
-        provider_name = provider_labels.get(last_provider, last_provider.upper())
-        sections.append(
-            "🎯 <b>현재 사용 중(최근 성공 기준)</b>\n"
-            f"└ {provider_name} / {last_model}\n"
+    last_success_at = str(usage.get("last_success_at") or "")
+    if last_success_at:
+        lines.extend(
+            [
+                "",
+                f"최근 성공: {html.escape(last_success_at, quote=False)} · "
+                f"{html.escape(str(usage.get('last_success_provider') or ''), quote=False)}",
+            ]
         )
+    last_issue = str(usage.get("last_issue_code") or "")
+    if last_issue:
+        reason = issue_labels([last_issue])[0]
+        location = html.escape(str(usage.get("last_issue_context") or "AI 설명"), quote=False)
+        lines.append(f"최근 문제: {location} · {html.escape(reason, quote=False)}")
+    return "\n".join(lines)
 
-    fallback_models = usage.get("fallback_models", [])
-    if isinstance(fallback_models, list) and fallback_models:
-        for fb in fallback_models:
-            health_key = fb.get("health_key", "")
-            sections.append(
-                f"• <b>{fb.get('name', 'Fallback')}</b>\n"
-                f"├ 모델: {fb.get('model', '-')}\n"
-                f"└ 상태: {_status_line(health_key, fb.get('status', '미설정'))}\n"
-            )
-    secondary_provider = usage.get("secondary_provider", "")
-    if secondary_provider:
-        secondary_name = provider_labels.get(secondary_provider, secondary_provider.upper())
-        secondary_model = usage.get("secondary_model", "-")
-        secondary_status = usage.get("secondary_status", "미설정")
-        sections.append(
-            f"• <b>External Fallback: {secondary_name}</b>\n"
-            f"├ 모델: {secondary_model}\n"
-            f"└ 상태: {_status_line('groq_external', secondary_status)}\n"
-        )
 
-    sections.append(
-        f"🔑 <b>OpenRouter 예산</b>\n"
-        f"├ 사용: {usage['openrouter_used']:,} / {usage['openrouter_limit']:,}\n"
-        f"└ 잔여: {usage['openrouter_remaining']:,} ({100-usage['openrouter_pct']:.0f}%)"
-    )
-    sections.append(
-        f"🛟 <b>Groq 예비 호출</b>\n"
-        f"└ 오늘 {usage.get('groq_calls', 0)} / {usage.get('groq_call_limit', 0)}회"
-    )
+def _groq_limit_line(usage: dict) -> str:
+    limit = usage.get("groq_call_limit")
+    remaining = usage.get("groq_request_remaining")
+    if not limit or remaining is None:
+        return "├ 제공처 남은 요청: 첫 정상 호출 후 확인"
+    return f"├ 제공처 남은 요청: {int(remaining):,} / {int(limit):,}회"
 
-    if "ai_cache_hits" in usage:
-        net_calls = int(usage.get("ai_cache_misses", 0))
-        sections.append(
-            f"🧠 <b>AI 캐시</b>\n"
-            f"├ TTL: {usage.get('ai_cache_ttl_sec', 0)}초\n"
-            f"├ 엔트리: {usage.get('ai_cache_size', 0)}개\n"
-            f"├ Hit/Miss: {usage.get('ai_cache_hits', 0)} / {usage.get('ai_cache_misses', 0)}\n"
-            f"├ 히트율: {usage.get('ai_cache_hit_rate', 0.0):.1f}%\n"
-            f"└ 오늘 실제 AI 호출: {net_calls}회"
-        )
 
-    await update.message.reply_text("\n".join(sections), parse_mode="HTML")
+def _groq_reset_line(usage: dict) -> str:
+    raw = str(usage.get("groq_reset_requests_at") or "")
+    if not raw:
+        return "└ 초기화: Groq 응답 헤더 확인 전"
+    try:
+        reset_dt = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(_KST)
+        return f"└ 초기화: {reset_dt.strftime('%m-%d %H:%M:%S KST')}"
+    except ValueError:
+        return "└ 초기화: Groq 응답 헤더 확인 전"
 
 
 async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -714,7 +744,7 @@ def run_bot(token=None):
                 BotCommand("restart", "봇 재시작"),
                 BotCommand("report", "실매매 성적표(최근 7일)"),
                 BotCommand("theme", "키움 급상승 테마 TOP5"),
-                BotCommand("token", "AI 토큰 사용량"),
+                BotCommand("token", "AI 비용·성공·오류 현황"),
                 BotCommand("help", "전체 명령어 안내"),
             ])
         asyncio.get_event_loop().run_until_complete(_setup_commands())
