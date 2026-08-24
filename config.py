@@ -1,78 +1,52 @@
-# config.py
-# .env 파일에서 설정값을 불러오는 파일
-# 봇 토큰, 채팅 ID 같은 중요한 값들을 여기서 관리해요
+"""SORI 외부 서비스 연결 설정."""
 
-import io
 import os
-import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-# .env — UTF-8 꼬임(BOM/복붙/CP949)에도 import 단계에서 죽지 않게 (python-dotenv + 보조 디코딩)
-_env_path = Path(__file__).resolve().parent / ".env"
-if _env_path.is_file():
-    try:
-        load_dotenv(_env_path, encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        _raw = _env_path.read_bytes()
-        _text = None
-        for _enc in ("cp949", "utf-16", "utf-16-le", "utf-16-be", "latin-1"):
-            try:
-                _text = _raw.decode(_enc)
-                break
-            except (UnicodeDecodeError, UnicodeError):
-                continue
-        if _text is None:
-            _text = _raw.decode("utf-8", errors="replace")
-        load_dotenv(stream=io.StringIO(_text))
-else:
-    load_dotenv()
+_ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(_ENV_PATH, encoding="utf-8-sig")
+
+
+def _env(name: str, default: str = "") -> str:
+    """환경값 앞뒤의 실수로 들어간 공백을 제거해 읽는다."""
+    return os.getenv(name, default).strip()
 
 # 텔레그램 봇 토큰 (BotFather에서 받은 것)
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")
 
 # 내 텔레그램 채팅 ID (메시지를 받을 곳)
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+TELEGRAM_CHAT_ID = _env("TELEGRAM_CHAT_ID")
 
 # OpenRouter API 키 (openrouter.ai)
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_API_KEY = _env("OPENROUTER_API_KEY")
 
 # Groq API 키 (console.groq.com에서 발급) — fallback 전용
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_API_KEY = _env("GROQ_API_KEY")
 
 # 키움증권 REST API (openapi.kiwoom.com에서 발급)
-KIWOOM_APP_KEY = os.getenv("KIWOOM_APP_KEY")
-KIWOOM_SECRET_KEY = os.getenv("KIWOOM_SECRET_KEY")
+KIWOOM_APP_KEY = _env("KIWOOM_APP_KEY")
+KIWOOM_SECRET_KEY = _env("KIWOOM_SECRET_KEY")
 
 # 토스증권 Open API (토스증권 WTS > Open API에서 발급)
 # 실제 키는 절대 코드에 쓰지 않고 .env 에만 둔다.
-TOSS_CLIENT_ID = os.getenv("TOSS_CLIENT_ID")
-TOSS_CLIENT_SECRET = os.getenv("TOSS_CLIENT_SECRET")
-TOSS_ACCOUNT_SEQ = os.getenv("TOSS_ACCOUNT_SEQ", "")
-TOSS_API_BASE_URL = os.getenv("TOSS_API_BASE_URL", "https://openapi.tossinvest.com")
-SORI_BROKER = os.getenv("SORI_BROKER", "toss").strip().lower()
-
-def _safe_print(text: str):
-    """cp949 콘솔에서도 이모지 출력 시 예외를 방지."""
-    try:
-        print(text)
-    except UnicodeEncodeError:
-        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
-        print(safe)
+TOSS_CLIENT_ID = _env("TOSS_CLIENT_ID")
+TOSS_CLIENT_SECRET = _env("TOSS_CLIENT_SECRET")
+TOSS_ACCOUNT_SEQ = _env("TOSS_ACCOUNT_SEQ")
+TOSS_API_BASE_URL = _env("TOSS_API_BASE_URL", "https://openapi.tossinvest.com")
+SORI_BROKER = _env("SORI_BROKER", "toss").lower()
 
 
-# 설정값이 제대로 들어왔는지 확인하는 함수
 def check_config():
-    """
-    .env 파일에 값이 제대로 입력됐는지 확인해요.
-    프로그램 시작할 때 한 번 호출하면 됩니다.
-    """
-    if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "여기에_봇_토큰_입력":
-        raise ValueError("❌ TELEGRAM_BOT_TOKEN을 입력해주세요!")
+    """프로그램 시작에 꼭 필요한 연결 설정만 확인한다."""
+    required = {
+        "TELEGRAM_BOT_TOKEN": TELEGRAM_BOT_TOKEN,
+        "TELEGRAM_CHAT_ID": TELEGRAM_CHAT_ID,
+    }
+    missing = [name for name, value in required.items() if not value or value.startswith("여기에_")]
+    if missing:
+        raise ValueError(f"❌ 필수 설정 누락: {', '.join(missing)}")
 
-    if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "여기에_채팅ID_입력":
-        raise ValueError("❌ TELEGRAM_CHAT_ID를 입력해주세요!")
-
-    _safe_print("✅ 설정값 확인 완료!")
+    if SORI_BROKER not in {"toss", "kiwoom"}:
+        raise ValueError("❌ SORI_BROKER는 toss 또는 kiwoom만 사용할 수 있습니다.")

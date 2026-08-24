@@ -4,6 +4,49 @@
 
 ## 2026-08-24
 
+### 연결 설정 파일 단순화
+
+**변경 파일 목록**
+- `config.py` - 외부 서비스 연결 설정만 남기고 중복 출력·과도한 문자 복구 코드를 제거했으며 필수값 검사를 명확히 정리.
+- `stock/data.py` - 토스·키움 우선순위가 `config.py`의 증권사 선택값을 실제로 사용하도록 연결.
+- `tests/test_config.py` - 정상 설정, 필수값 동시 누락, 잘못된 증권사 이름을 검사.
+
+**변경 이유 (왜)**
+- 증권사 선택값을 설정 파일과 데이터 파일에서 따로 읽어 한 설정이 두 갈래로 나뉘어 있었다.
+- 숨김 실행에서 보이지 않는 성공 출력과 현재 환경에 필요 없는 여러 문자 복구 단계가 설정 파일을 불필요하게 복잡하게 만들었다.
+- 추천 점수와 시간 기준은 옮기지 않고 텔레그램·AI·토스·키움 연결만 담당하도록 역할을 좁혔다.
+
+**리스크/롤백 포인트**
+- `config.py`는 78줄에서 52줄로 줄었다.
+- 현재 `.env`는 표준 UTF-8 읽기와 필수 설정 검사를 정상 통과했다. `.env` 값은 표시하거나 수정하지 않았다.
+- 토스·키움·AI 연결은 모두 유지했고 추천 점수, 스케줄, 원본 성과·체결 데이터는 수정하지 않았다.
+- 검증 후 운영 봇을 PID 43832에서 28464로 교체했고 새 프로세스와 전체 스케줄 등록을 확인했다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -c "import config; config.check_config(); print('CONFIG_OK')"
+# CONFIG_OK
+py -X utf8 -m pytest -q tests/test_config.py tests/test_toss_api.py tests/test_kiwoom_graceful_degradation.py tests/test_stock_data_nxt.py
+# 15 passed
+py -X utf8 -m compileall -q config.py stock tests
+# 통과
+py -X utf8 -m pytest -q
+# 217 passed
+py -X utf8 main.py --test
+# 핵심 모듈 점검 완료
+git diff --check
+# 통과
+```
+
+**Handoff**
+- **Done**: 연결 설정 역할 축소, 증권사 선택 연결, 필수 설정 검증, 운영 적용을 완료했다.
+- **Not done**: 추천 점수·시간·캐시 설정은 해당 기능 파일 점검 때 다룬다.
+- **Next top 3**: `boot_catchup.py` 점검 / 누락 작업의 중복 실행 확인 / 불필요한 복구 DM 확인.
+
+---
+
+## 2026-08-24
+
 ### 바탕화면 재시작 무반응 수정
 
 **변경 파일 목록**

@@ -14,6 +14,8 @@ from functools import lru_cache
 from zoneinfo import ZoneInfo
 import time
 
+from config import SORI_BROKER
+
 logger = logging.getLogger("sori.stock.data")
 _TTL_SHORT = 60.0
 _ohlcv_cache: dict[tuple[str, int], tuple[float, pd.DataFrame]] = {}
@@ -23,7 +25,7 @@ _investor_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 try:
     from stock import toss_api as toss
     _TOSS = toss.is_configured()
-    _TOSS_FIRST = _TOSS and os.environ.get("SORI_BROKER", "toss").strip().lower() != "kiwoom"
+    _TOSS_FIRST = _TOSS and SORI_BROKER != "kiwoom"
     if _TOSS_FIRST:
         logger.info("토스증권 Open API 우선 사용")
 except ImportError:
