@@ -347,6 +347,11 @@ def test_actual_trade_report_uses_buy_sell_prices(monkeypatch):
     monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
     bt.Base.metadata.create_all(engine)
     bt._ensure_tables()
+    monkeypatch.setattr(
+        bt,
+        "_json_recommendation_keys_in_period",
+        lambda since_date, until_date: {("2026-06-12", "000001")},
+    )
 
     sess = bt.SessionLocal()
     sess.add(
@@ -393,9 +398,13 @@ def test_actual_trade_report_uses_buy_sell_prices(monkeypatch):
         actual_trades=True,
     )
 
-    assert "채점 1건 | 승 0 | 패 1 | 보류 0" in report
-    assert "매수 11,000→매도 10,500 (-4.5%)" in report
-    assert "평가고가 12,000 [패]" in report
+    assert "전체 추천: 1종목" in report
+    assert "승: 0종목" in report
+    assert "패: 1종목" in report
+    assert "보류: 0종목" in report
+    assert "매수 11,000원 → 매도 10,500원" in report
+    assert "수익률 -4.5% / 패" in report
+    assert "평가고가" not in report
     assert "(+20.0%) [승]" not in report
 
 
@@ -407,6 +416,11 @@ def test_actual_trade_report_holds_missing_sell(monkeypatch):
     monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
     bt.Base.metadata.create_all(engine)
     bt._ensure_tables()
+    monkeypatch.setattr(
+        bt,
+        "_json_recommendation_keys_in_period",
+        lambda since_date, until_date: {("2026-06-12", "000001")},
+    )
 
     sess = bt.SessionLocal()
     sess.add(
@@ -442,9 +456,66 @@ def test_actual_trade_report_holds_missing_sell(monkeypatch):
         actual_trades=True,
     )
 
-    assert "채점 0건 | 승 0 | 패 0 | 보류 1" in report
-    assert "매수 11,000 / 매도 미확인" in report
+    assert "전체 추천: 1종목" in report
+    assert "승: 0종목" in report
+    assert "패: 0종목" in report
+    assert "보류: 1종목" in report
+    assert "매수 11,000원 / 매도 미확인" in report
     assert "보류 사유: 매도 미확인" in report
+
+
+def test_actual_trade_report_counts_delivered_unevaluated_recommendation(monkeypatch):
+    """금요일 추천도 T+1 평가 전이라 빠지지 않고 미매매 보류로 센다."""
+    from stock import trade_review
+
+    engine = __import__("sqlalchemy").create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(bt, "_get_engine", lambda: engine)
+    monkeypatch.setattr(bt, "SessionLocal", sessionmaker(bind=engine))
+    bt.Base.metadata.create_all(engine)
+    bt._ensure_tables()
+    monkeypatch.setattr(
+        bt,
+        "_json_recommendation_keys_in_period",
+        lambda since_date, until_date: {("2026-08-28", "000001")},
+    )
+    monkeypatch.setattr(trade_review, "get_execution_rows_for_recommendation", lambda *args: [])
+    monkeypatch.setattr(trade_review, "get_buy_execution_for_recommendation", lambda *args: None)
+    monkeypatch.setattr(trade_review, "get_sell_execution_for_recommendation", lambda *args: None)
+
+    sess = bt.SessionLocal()
+    sess.add_all(
+        [
+            _make_rec(
+                rec_date="2026-08-28",
+                stock_code="000001",
+                stock_name="실제발송",
+                evaluated=0,
+                entry_price=10000,
+            ),
+            _make_rec(
+                rec_date="2026-08-28",
+                stock_code="000002",
+                stock_name="발송실패",
+                evaluated=1,
+                entry_price=20000,
+            ),
+        ]
+    )
+    sess.commit()
+    sess.close()
+
+    report = bt.get_report_for_period(
+        date(2026, 8, 24),
+        date(2026, 8, 28),
+        as_of=datetime(2026, 8, 28, 21, 0),
+        title="📆 [주간 보고] 2026년 8월 4째주",
+        actual_trades=True,
+    )
+
+    assert "전체 추천: 1종목" in report
+    assert "보류: 1종목" in report
+    assert "실제발송" in report
+    assert "발송실패" not in report
 
 
 def test_reprice_until_rec_date_iso_filters(monkeypatch):

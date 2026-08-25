@@ -364,6 +364,27 @@ def _json_code_set_for_rec_date(iso: str) -> set[str]:
     return out
 
 
+def _json_recommendation_keys_in_period(since_date: date, until_date: date) -> set[tuple[str, str]]:
+    """실제로 15시 DM 발송 후 저장된 추천일·종목코드."""
+    if not _DAILY_RECOMM_PATH.exists():
+        return set()
+    try:
+        store = json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("주간 추천 목록 읽기 실패: %s", e)
+        return set()
+
+    keys: set[tuple[str, str]] = set()
+    for rec_date, block in store.items():
+        if not (since_date.isoformat() <= str(rec_date)[:10] <= until_date.isoformat()):
+            continue
+        for item in (block or {}).get("items") or []:
+            code = _norm_stk_cd(str((item or {}).get("stock_code") or ""))
+            if code:
+                keys.add((str(rec_date)[:10], code))
+    return keys
+
+
 def merge_json_into_db_recommendations(iso: str) -> dict:
     """
     daily_recommendations.json 해당일의 current_price·종목명 등을 DB에 맞춘다.
@@ -2508,6 +2529,27 @@ def _fetch_evaluated_rows_in_period(
     )
 
 
+def _fetch_delivered_rows_in_period(session, since_date: date, until_date: date):
+    """주간 보고용: 평가 여부와 무관하게 실제 발송된 추천만 읽는다."""
+    keys = _json_recommendation_keys_in_period(since_date, until_date)
+    if not keys:
+        return []
+    rows = (
+        session.query(Recommendation)
+        .filter(
+            func.substr(Recommendation.rec_date, 1, 10) >= since_date.isoformat(),
+            func.substr(Recommendation.rec_date, 1, 10) <= until_date.isoformat(),
+        )
+        .order_by(Recommendation.rec_date.desc(), Recommendation.id.desc())
+        .all()
+    )
+    return [
+        row
+        for row in rows
+        if (str(row.rec_date)[:10], _norm_stk_cd(str(row.stock_code or ""))) in keys
+    ]
+
+
 def _actual_report_bucket_lines(results: list[dict]) -> list[str]:
     lines: list[str] = []
     for b in ("main", "risk"):
@@ -2535,7 +2577,6 @@ def _build_actual_trade_report(
     rows,
     since_date: date,
     until_date: date,
-    as_of_utc: datetime,
     title: str,
 ) -> str:
     """실제 BUY/SELL 체결 기준 report."""
@@ -2556,21 +2597,24 @@ def _build_actual_trade_report(
     hit_stop = sum(1 for r in results if r.get("hit_stop"))
 
     lines = [
-        f"📊 <b>{_html(title)}</b>\n",
-        "기준: 승패/수익률은 실제 매수·매도 체결가 기준. 실제 매도 전 -5% 터치가 있으면 패.\n",
-        "참고: 고가/+3%/-5%는 추천 평가구간 기준 보조 지표입니다.\n",
+        f"<b>{_html(title)}</b>",
+        "",
         f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
-        f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-        f"전체 {total}건 | 채점 {scored}건 | 승 {wins} | 패 {losses} | 보류 {holds} | 승률 {win_rate:.0f}%",
+        "",
+        f"전체 추천: {total}종목",
+        f"승: {wins}종목",
+        f"패: {losses}종목",
+        f"보류: {holds}종목",
+        f"승률: {win_rate:.0f}%",
         f"평균 실제 수익률: {avg_return:+.2f}%",
-        f"+3% 목표 도달(참고): {hit_t1}건 ({hit_t1/total*100:.0f}%)",
-        f"-5% 손절 터치(참고): {hit_stop}건 ({hit_stop/total*100:.0f}%)",
+        f"+3% 목표 도달: {hit_t1}종목 ({hit_t1/total*100:.0f}%)",
+        f"-5% 손절선 도달: {hit_stop}종목 ({hit_stop/total*100:.0f}%)",
     ]
     bucket_lines = _actual_report_bucket_lines(results)
     if bucket_lines:
-        lines.append("버킷별 실매매 성과:")
+        lines.extend(["", "종류별 성과"])
         lines.extend(bucket_lines)
-    lines.extend(["", "<b>종목별 상세:</b>"])
+    lines.extend(["", "<b>종목별 상세</b>"])
 
     for r in sorted(results, key=lambda x: (str(x.get("rec_date") or ""), str(x.get("name") or "")), reverse=True):
         outcome = r.get("outcome") or "보류"
@@ -2583,22 +2627,26 @@ def _build_actual_trade_report(
         buy = _optional_float(r.get("actual_buy_price"))
         sell = _optional_float(r.get("actual_sell_price"))
         ret = _optional_float(r.get("actual_return_pct"))
-        high = _optional_float(r.get("t1_marks"))
         if buy is not None and sell is not None and ret is not None:
-            trade_line = f"매수 {buy:,.0f}→매도 {sell:,.0f} ({ret:+.1f}%)"
+            trade_line = f"매수 {buy:,.0f}원 → 매도 {sell:,.0f}원"
         else:
             parts = []
-            parts.append(f"매수 {buy:,.0f}" if buy is not None else "매수 미확인")
-            parts.append(f"매도 {sell:,.0f}" if sell is not None else "매도 미확인")
+            parts.append(f"매수 {buy:,.0f}원" if buy is not None else "매수 미확인")
+            parts.append(f"매도 {sell:,.0f}원" if sell is not None else "매도 미확인")
             trade_line = " / ".join(parts)
-        high_line = f" | 평가고가 {high:,.0f}" if high is not None else ""
-        stop_line = " | 매도 전 -5% 터치" if r.get("stop_touched_before_sell") else ""
-        lines.append(
-            f"  {icon} {rec_date} {_html(tag)} {market_tag} {name} | "
-            f"{trade_line}{high_line}{stop_line} [{_html(outcome)}]"
+        result_line = f"수익률 {ret:+.1f}% / {outcome}" if ret is not None else f"결과: {outcome}"
+        if r.get("stop_touched_before_sell"):
+            result_line += " / 매도 전 -5% 도달"
+        lines.extend(
+            [
+                "",
+                f"{icon} {rec_date} {_html(tag)} {market_tag} {name}",
+                trade_line,
+                result_line,
+            ]
         )
         if outcome == "보류":
-            lines.append(f"     - 보류 사유: {_html(_actual_report_missing_reason(r))}")
+            lines.append(f"보류 사유: {_html(_actual_report_missing_reason(r))}")
 
     return "\n".join(lines)
 
@@ -2622,7 +2670,11 @@ def get_report_for_period(
         else:
             as_of_utc = as_of.astimezone(timezone.utc)
 
-        rows = _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
+        rows = (
+            _fetch_delivered_rows_in_period(session, since_date, until_date)
+            if actual_trades
+            else _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
+        )
 
         if not rows:
             return (
@@ -2630,7 +2682,7 @@ def get_report_for_period(
                 "평가 완료된 추천 기록이 없습니다. (보통 추천 다음날 12:00에 평가됩니다)"
             )
         if actual_trades:
-            return _build_actual_trade_report(rows, since_date, until_date, as_of_utc, title)
+            return _build_actual_trade_report(rows, since_date, until_date, title)
 
         total = len(rows)
         wins = sum(1 for r in rows if _row_backtest_outcome(r) == "승")
@@ -2679,86 +2731,6 @@ def get_report_for_period(
     except Exception as e:
         logger.error("성적표 생성 실패: %s", e)
         return "성적표 생성 중 오류 발생"
-    finally:
-        session.close()
-
-
-def get_period_outcome_stats(
-    since_date: date,
-    until_date: date,
-    *,
-    as_of: datetime | None = None,
-) -> dict:
-    """지정 기간의 승/패 확률 및 평균 수익률 통계."""
-    _ensure_tables()
-    session = SessionLocal()
-    try:
-        if as_of is None:
-            as_of_utc = datetime.now(timezone.utc)
-        elif as_of.tzinfo is None:
-            as_of_utc = as_of.replace(tzinfo=timezone.utc)
-        else:
-            as_of_utc = as_of.astimezone(timezone.utc)
-        rows = _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
-        total = len(rows)
-        if total == 0:
-            return {
-                "since_date": since_date.isoformat(),
-                "until_date": until_date.isoformat(),
-                "total": 0,
-                "wins": 0,
-                "losses": 0,
-                "holds": 0,
-                "liquidations": 0,
-                "stop_touches": 0,
-                "avg_return": 0.0,
-                "win_rate": 0.0,
-                "loss_rate": 0.0,
-                "liquidation_rate": 0.0,
-                "stop_touch_rate": 0.0,
-                "by_bucket": {},
-            }
-        wins = sum(1 for r in rows if _row_backtest_outcome(r) == "승")
-        losses = sum(1 for r in rows if _row_backtest_outcome(r) == "패")
-        holds = total - wins - losses
-        stop_touches = sum(1 for r in rows if r.t1_hit_stop)
-        valid_returns = _row_backtest_returns(rows)
-        avg_return = sum(valid_returns) / len(valid_returns) if valid_returns else 0.0
-        _, by_bucket = _bucket_outcome_counts_from_rows(rows)
-        return {
-            "since_date": since_date.isoformat(),
-            "until_date": until_date.isoformat(),
-            "total": total,
-            "wins": wins,
-            "losses": losses,
-            "holds": holds,
-            "liquidations": 0,
-            "stop_touches": stop_touches,
-            "avg_return": round(avg_return, 2),
-            "win_rate": round(wins / total * 100, 1),
-            "loss_rate": round(losses / total * 100, 1),
-            "liquidation_rate": 0.0,
-            "stop_touch_rate": round(stop_touches / total * 100, 1),
-            "by_bucket": by_bucket,
-        }
-    except Exception as e:
-        logger.error("get_period_outcome_stats 실패: %s", e)
-        return {
-            "since_date": since_date.isoformat(),
-            "until_date": until_date.isoformat(),
-            "total": 0,
-            "wins": 0,
-            "losses": 0,
-            "holds": 0,
-            "liquidations": 0,
-            "stop_touches": 0,
-            "avg_return": 0.0,
-            "win_rate": 0.0,
-            "loss_rate": 0.0,
-            "liquidation_rate": 0.0,
-            "stop_touch_rate": 0.0,
-            "by_bucket": {},
-        }
     finally:
         session.close()
 
@@ -2843,89 +2815,6 @@ def get_outcome_stats_by_rec_date_range(since_iso: str, until_iso: str) -> dict:
             "stop_touch_rate": 0.0,
             "by_bucket": {},
         }
-    finally:
-        session.close()
-
-
-def generate_monthly_ai_report(
-    since_date: date,
-    until_date: date,
-    *,
-    as_of: datetime | None = None,
-) -> str | None:
-    """월간 성과를 쉬운 말로 설명하는 AI 보고서 생성."""
-    _ensure_tables()
-    session = SessionLocal()
-    try:
-        if as_of is None:
-            as_of_utc = datetime.now(timezone.utc)
-        elif as_of.tzinfo is None:
-            as_of_utc = as_of.replace(tzinfo=timezone.utc)
-        else:
-            as_of_utc = as_of.astimezone(timezone.utc)
-        rows = _fetch_evaluated_rows_in_period(session, since_date, until_date, as_of_utc)
-        if not rows:
-            return None
-        stats = get_period_outcome_stats(since_date, until_date, as_of=as_of_utc)
-        sample_lines = []
-        for r in rows[:25]:
-            ret = float(r.t1_return_pct or 0)
-            outcome = _result_outcome(ret, r.t1_hit_stop)
-            sample_lines.append(
-                f"- {r.rec_date} {r.stock_name} [{r.bucket}] {ret:+.2f}% ({outcome}) "
-                f"| RSI {float(r.rsi or 0):.1f} | 거래량배율 {float(r.volume_ratio or 0):.2f}"
-            )
-
-        from utils.ai_client import (
-            call_ai_with_status,
-            issue_labels,
-            record_ai_replacement,
-        )
-
-        prompt = f"""아래는 SORI 월간 성과 데이터다.
-기간: {since_date.isoformat()} ~ {until_date.isoformat()}
-총 {stats['total']}건, 승 {stats['wins']}건, 패 {stats['losses']}건, -5% 터치 {stats.get('stop_touches', 0)}건
-평균 수익률 {stats['avg_return']:+.2f}%
-승률 {stats['win_rate']:.1f}%, 패 비율 {stats['loss_rate']:.1f}%, -5% 터치 비율 {stats.get('stop_touch_rate', 0.0):.1f}%
-버킷별 집계: {json.dumps(stats.get('by_bucket', {}), ensure_ascii=False)}
-
-샘플 종목 성과:
-{chr(10).join(sample_lines)}
-
-요청:
-1) 비전문가가 읽어도 이해되게 쉬운 단어로 설명.
-2) 아래 형식을 꼭 지켜 작성.
-   - 월간 한줄 요약
-   - 잘된 점 3가지
-   - 아쉬운 점 3가지
-   - 다음 달 개선안 5가지(숫자 기준 포함)
-   - 종목 추천 알고리즘 피드백(아주 자세히)
-   - 리스크 체크리스트 5가지
-3) 어려운 용어를 쓰면 바로 옆에 쉬운 뜻을 붙여라.
-4) 과장하지 말고 데이터 기반으로만 작성."""
-
-        ai_result = call_ai_with_status(
-            "너는 초보 투자자에게 월간 리포트를 쉽게 설명하는 분석가다. 한국어로만 답해.",
-            prompt,
-            max_tokens=2600,
-            context_label="월말 성과 보고 · AI 설명",
-        )
-        if ai_result.text:
-            return ai_result.text
-        record_ai_replacement("월말 성과 보고 · AI 설명", ai_result.issue_codes)
-        from telegram_bot.sender import send_ai_issue_alert
-
-        send_ai_issue_alert(
-            "월말 성과 보고",
-            targets=["AI 설명"],
-            reasons=issue_labels(ai_result.issue_codes),
-            handling="AI 설명은 생략하고 계산된 월간 성과만 전송",
-            impact="월간 수익률·승률 계산에는 영향 없음",
-        )
-        return None
-    except Exception as e:
-        logger.error("generate_monthly_ai_report 실패: %s", e)
-        return None
     finally:
         session.close()
 

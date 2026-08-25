@@ -2,6 +2,53 @@
 
 ---
 
+## 2026-08-26
+
+### 월간·AI 보고를 실제매매 주간 보고 한 통으로 교체
+
+**변경 파일 목록**
+- `scheduler/jobs.py`, `scheduler/state.py` - 월말 보고를 금요일 21시 주간 보고로 바꾸고 놓친 주차를 주말·이후 부팅 때 순서대로 복구한다.
+- `stock/backtest.py` - 실제 발송 추천 수와 실제 매수·매도 기록으로 승·패·보류를 한 번만 계산하고 읽기 쉬운 한 통 양식으로 만든다.
+- `telegram_bot/sender.py`, `AGENTS.md` - 오류 분류와 현재 운영 설명을 주간 보고 기준으로 맞췄다.
+- `tests/test_scheduler_catchup.py`, `tests/test_backtest_rec_date_stats.py` - 금요일 21시, 주말 복구, 미평가 금요일 추천 포함, 실제매매 집계와 실패 재시도를 검사한다.
+
+**변경 이유 (왜)**
+- 시작 안내, 백테스트 성적표, 중복 확률 DM, AI 상세 DM이 따로 발송됐고 AI 응답에 내부 지시문이 노출됐다.
+- 기존 승·패는 모든 추천의 T+1 시뮬레이션 결과여서 사용자가 원하는 실제매매 건수와 달랐다.
+- 새 파일이나 별도 계산기를 늘리지 않고 기존 실제 체결 연결과 누락 검사만 재사용했으며, 전체 변경은 430줄 삭제·269줄 추가로 순감축했다.
+
+**리스크/롤백 포인트**
+- 전체 추천은 15시 DM 발송 성공 후 `daily_recommendations.json`에 저장된 종목만 센다.
+- 승·패는 실제 매수·매도가 모두 확인된 종목, 보류는 그 밖의 추천이다. 금요일 추천은 T+1 평가 전이어도 전체 추천과 보류에 포함된다.
+- 현재 실제 수익률은 매수가·매도가의 가격 차이로 수수료·세금을 제외한다. 0% 초과는 승, 그 이하는 패이며 실제 매도 전 -5% 도달은 패로 우선 처리한다. 이 산식과 ±3%/−5% 표시는 다음 사용자 점검 대상이다.
+- 주간 보고 전송 또는 상태 저장이 실패하면 완료 처리하지 않고 10분 후 다시 시도한다.
+- 월간 상태 파일, 중복 확률 통계 함수, 월간 AI 프롬프트·호출·오류 DM 코드는 삭제했다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q tests/test_scheduler_catchup.py tests/test_backtest_rec_date_stats.py
+# 42 passed
+py -X utf8 -m pytest -q
+# 254 passed
+py main.py --test
+# 핵심 모듈 점검 완료
+py -X utf8 -m py_compile scheduler/jobs.py scheduler/state.py stock/backtest.py telegram_bot/sender.py tests/test_scheduler_catchup.py tests/test_backtest_rec_date_stats.py
+# 통과
+git diff --check
+# 통과
+```
+
+첫 문법 검사에서 문서인 `AGENTS.md`를 실수로 `py_compile` 대상에 넣어 문서 구문 오류가 표시됐다. 코드 문제가 아니었으며 `.py` 파일만 다시 검사해 통과했고, 재발 방지 규칙을 `AGENTS.md`에 추가했다.
+
+운영 봇을 재시작해 월간 잡이 사라지고 금요일 21시 주간 잡만 등록된 것, 지난주 보고가 새 양식 한 통으로 발송된 것, `weekly_report_state.json`이 `2026-08-21`로 기록된 것을 확인했다.
+
+**Handoff**
+- **Done**: 주간 주기·영구 복구, 단일 DM, 실제매매 승·패·보류, 종목별 줄바꿈, AI·중복 DM 완전 삭제를 완료했다.
+- **Not done**: 승률 분모, 수수료·세금 포함 수익률, ±3%/−5% 판단 기준은 사용자와 다음 점검에서 확정한다.
+- **Next top 3**: 주간 보고 산식 확정 / 주간 DM 문구 최종 확정 / `data` 폴더 다음 기록 점검.
+
+---
+
 ## 2026-08-25
 
 ### 놓친 월말 보고 영구 복구

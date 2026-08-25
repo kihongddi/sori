@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import calendar
 import json
 import logging
 from datetime import datetime, time
@@ -15,7 +14,7 @@ _SORI_ROOT = Path(__file__).resolve().parents[1]
 _DATA_DIR = _SORI_ROOT / "data"
 _DAILY_RECOMM_PATH = _DATA_DIR / "daily_recommendations.json"
 _FILTER_AUDIT_PATH = _DATA_DIR / "filter_audit.json"
-_MONTHLY_REPORT_STATE_PATH = _DATA_DIR / "monthly_report_state.json"
+_WEEKLY_REPORT_STATE_PATH = _DATA_DIR / "weekly_report_state.json"
 _JOB_STATE_PATH = _DATA_DIR / "job_state.json"
 _RETIRED_ITEM_FIELDS = {"news_issues", "news_summary", "news_count", "ai_verdict", "ai_hold_reason"}
 _SESSION_JOB_STATE: dict[str, str] = {}
@@ -113,17 +112,12 @@ def save_today_filter_audit(audit: dict, now: datetime | None = None) -> None:
     save_filter_audit(store)
 
 
-def load_monthly_report_state() -> dict:
-    return _load_json(_MONTHLY_REPORT_STATE_PATH, "monthly_report_state")
+def load_weekly_report_state() -> dict:
+    return _load_json(_WEEKLY_REPORT_STATE_PATH, "weekly_report_state")
 
 
-def save_monthly_report_state(state: dict) -> bool:
-    return _save_json(_MONTHLY_REPORT_STATE_PATH, state, "monthly_report_state")
-
-
-def is_month_end_kst(now: datetime) -> bool:
-    last_day = calendar.monthrange(now.year, now.month)[1]
-    return now.day == last_day
+def save_weekly_report_state(state: dict) -> bool:
+    return _save_json(_WEEKLY_REPORT_STATE_PATH, state, "weekly_report_state")
 
 
 def load_job_state() -> dict:

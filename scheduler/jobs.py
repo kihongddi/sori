@@ -5,7 +5,8 @@
 #   12:00 — 어제 추천 피드백 (종목별 상세 + 학습)
 #            ※ 월요일은 금요일 추천 기준 (주말 건너뜀)
 #   15:00 — 오버나이트 추천
-#   20:00 — 추천 상세 점검·월말 보고
+#   20:00 — 추천 상세 점검
+#   금요일 21:00 — 주간 보고
 
 import asyncio
 import html
@@ -17,12 +18,11 @@ from datetime import time, datetime, timedelta
 from functools import lru_cache, partial
 from typing import Callable
 from telegram.ext import ContextTypes
-from scheduler.state import is_month_end_kst as _is_month_end_kst
 from scheduler.state import load_daily_recommendations as _load_daily_recommendations
 from scheduler.state import load_job_state as _load_job_state
-from scheduler.state import load_monthly_report_state as _load_monthly_report_state
+from scheduler.state import load_weekly_report_state as _load_weekly_report_state
 from scheduler.state import record_job_run as _record_job_run
-from scheduler.state import save_monthly_report_state as _save_monthly_report_state
+from scheduler.state import save_weekly_report_state as _save_weekly_report_state
 from scheduler.state import save_today_filter_audit as _save_today_filter_audit
 from scheduler.state import save_today_recommendations as _save_today_recommendations
 from scheduler.state import should_run_job_today as _should_run_job_today
@@ -45,7 +45,7 @@ _KST = pytz.timezone("Asia/Seoul")
 _PYTHON_WEEKDAYS = (0, 1, 2, 3, 4)  # datetime.weekday(): 월=0, 금=4
 _TELEGRAM_WEEKDAYS = (1, 2, 3, 4, 5)  # JobQueue: 일=0, 월=1, 금=5
 _swing_reco_running: bool = False
-_monthly_report_running: bool = False
+_weekly_report_running: bool = False
 _CATCHUP_JOBS = (
     ("job_noon_feedback", time(12, 0), "정오 피드백"),
     ("job_swing_recommendation", time(15, 0), "오버나이트 추천"),
@@ -1986,185 +1986,92 @@ async def job_update_holidays(context: ContextTypes.DEFAULT_TYPE):
         logger.error("공휴일 업데이트 오류: %s", e, exc_info=True)
 
 
-def _next_month_start(value: datetime) -> datetime:
-    if value.month == 12:
-        return value.replace(year=value.year + 1, month=1, day=1)
-    return value.replace(month=value.month + 1, day=1)
-
-
-async def _send_month_end_report(
-    *,
-    now_kst: datetime,
-    force: bool = False,
-    report_month: datetime | None = None,
-) -> bool:
-    from stock.backtest import (
-        generate_monthly_ai_report,
-        get_period_outcome_stats,
-        get_report_for_period,
+def _latest_due_friday(now_kst: datetime) -> datetime:
+    """현재 시각까지 발송했어야 할 가장 최근 금요일 21시."""
+    friday = (now_kst - timedelta(days=(now_kst.weekday() - 4) % 7)).replace(
+        hour=21, minute=0, second=0, microsecond=0
     )
+    return friday - timedelta(days=7) if friday > now_kst else friday
 
-    global _monthly_report_running
-    if _monthly_report_running:
-        logger.info("월말 리포트 생성 중 — 중복 실행 생략")
+
+async def _send_weekly_report(*, now_kst: datetime, report_friday: datetime) -> bool:
+    from stock.backtest import get_report_for_period
+
+    global _weekly_report_running
+    if _weekly_report_running:
+        logger.info("주간 보고 생성 중 — 중복 실행 생략")
         return False
 
-    target = (report_month or now_kst).replace(day=1)
-    month_key = target.strftime("%Y-%m")
-    loop = asyncio.get_event_loop()
-    state = _load_monthly_report_state()
-    if not force and state.get("last_sent_month") == month_key:
-        logger.info("월말 리포트 이미 전송됨 (%s)", month_key)
-        return False
-    if report_month is None and not force and not _is_month_end_kst(now_kst):
+    friday_key = report_friday.date().isoformat()
+    state = _load_weekly_report_state()
+    if state.get("last_sent_week") == friday_key:
         return False
 
-    since_date = target.date()
-    until_date = (
-        _next_month_start(target).date() - timedelta(days=1)
-        if report_month is not None
-        else now_kst.date()
-    )
-    as_of_utc = now_kst.astimezone(pytz.UTC)
-    _monthly_report_running = True
-
+    week_number = (report_friday.day - 1) // 7 + 1
+    title = f"📆 [주간 보고] {report_friday.year}년 {report_friday.month}월 {week_number}째주"
+    _weekly_report_running = True
     try:
-        await _run_sync(
-            send_message,
-            f"📆 <b>[월말 자동 리포트]</b> {month_key} 월간 성과를 정리해 보냅니다...",
-        )
-
+        loop = asyncio.get_event_loop()
         report = await loop.run_in_executor(
             None,
             lambda: get_report_for_period(
-                since_date=since_date,
-                until_date=until_date,
-                as_of=as_of_utc,
-                title=f"백테스트 성적표 ({month_key} 월간)",
+                since_date=(report_friday - timedelta(days=4)).date(),
+                until_date=report_friday.date(),
+                as_of=now_kst.astimezone(pytz.UTC),
+                title=title,
+                actual_trades=True,
             ),
         )
-        report_sent = await _send_with_plain_fallback(report, label="month-end report")
-
-        stats = await loop.run_in_executor(
-            None,
-            lambda: get_period_outcome_stats(
-                since_date=since_date,
-                until_date=until_date,
-                as_of=as_of_utc,
-            ),
-        )
-        by_bucket = stats.get("by_bucket") or {}
-        bucket_lines: list[str] = []
-        label_map = {
-            "main": "메인",
-            "risk": "위험",
-        }
-        for key in ("main", "risk"):
-            b = by_bucket.get(key)
-            if not b:
-                continue
-            bucket_lines.append(
-                f"- {label_map.get(key,key)}: {int(b.get('wins',0))}승/{int(b.get('losses',0))}패 / -5%터치 {int(b.get('stop_touches',0))}건"
-            )
-        bucket_block = ("\n" + "\n".join(bucket_lines)) if bucket_lines else ""
-        stats_sent = bool(
-            await _run_sync(
-                send_message,
-                (
-                    "📈 <b>[월간 확률 분석]</b>\n"
-                    f"- 기간: {stats.get('since_date')} ~ {stats.get('until_date')}\n"
-                    f"- 평균 수익률: {float(stats.get('avg_return', 0.0)):+.2f}%\n"
-                    f"- 승: {int(stats.get('wins', 0))}건 ({float(stats.get('win_rate', 0.0)):.1f}%)\n"
-                    f"- 패: {int(stats.get('losses', 0))}건 ({float(stats.get('loss_rate', 0.0)):.1f}%)\n"
-                    f"- -5% 터치: {int(stats.get('stop_touches', 0))}건 ({float(stats.get('stop_touch_rate', 0.0)):.1f}%)"
-                    + bucket_block
-                ),
-            )
-        )
-
-        ai_report = await loop.run_in_executor(
-            None,
-            lambda: generate_monthly_ai_report(
-                since_date=since_date,
-                until_date=until_date,
-                as_of=as_of_utc,
-            ),
-        )
-        ai_sent = True
-        if ai_report:
-            header = (
-                f"🧠 <b>[월말 AI 상세 보고]</b> {month_key}\n"
-                "요청사항: 쉬운 단어로, 끊기지 않게 분할 전송\n\n"
-            )
-            ai_sent = await _send_with_plain_fallback(
-                header + ai_report,
-                label="month-end AI report",
-            )
-
-        if not report_sent or not stats_sent or not ai_sent:
-            logger.error("월말 리포트 일부 전송 실패 — %s 미완료로 유지", month_key)
+        if not await _send_with_plain_fallback(report, label="weekly report"):
+            logger.error("주간 보고 전송 실패 — %s 다음 점검에서 재시도", friday_key)
             return False
-
-        state["last_sent_month"] = month_key
-        state["last_sent_at"] = now_kst.strftime("%Y-%m-%dT%H:%M:%S")
-        if not _save_monthly_report_state(state):
-            logger.error("월말 리포트 상태 저장 실패 — %s 다음 점검에서 재시도", month_key)
+        state.update(
+            last_sent_week=friday_key,
+            last_sent_at=now_kst.strftime("%Y-%m-%dT%H:%M:%S"),
+        )
+        if not _save_weekly_report_state(state):
+            logger.error("주간 보고 상태 저장 실패 — %s 다음 점검에서 재시도", friday_key)
             return False
         return True
     finally:
-        _monthly_report_running = False
+        _weekly_report_running = False
 
 
-async def _send_missed_month_reports(now_kst: datetime) -> None:
-    """마지막 성공 다음 달부터 이미 끝난 달까지 순서대로 복구한다."""
-    state = _load_monthly_report_state()
+async def _send_missed_weekly_reports(now_kst: datetime) -> None:
+    """꺼져 있던 동안 놓친 주간 보고를 오래된 순서대로 복구한다."""
+    target = _latest_due_friday(now_kst)
+    state = _load_weekly_report_state()
     try:
-        last_month = _KST.localize(
-            datetime.strptime(str(state.get("last_sent_month") or ""), "%Y-%m")
-        )
-        cursor = _next_month_start(last_month)
+        cursor = _KST.localize(
+            datetime.strptime(str(state.get("last_sent_week") or ""), "%Y-%m-%d")
+        ) + timedelta(days=7)
     except ValueError:
-        cursor = (now_kst.replace(day=1) - timedelta(days=1)).replace(day=1)
+        cursor = target
 
-    current_month = now_kst.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    target = current_month if _is_month_end_kst(now_kst) and now_kst.hour >= 20 else (
-        current_month - timedelta(days=1)
-    ).replace(day=1)
     while cursor <= target:
         try:
-            if not await _send_month_end_report(
-                now_kst=now_kst,
-                force=True,
-                report_month=cursor,
-            ):
+            if not await _send_weekly_report(now_kst=now_kst, report_friday=cursor):
                 return
         except Exception as e:
-            logger.error("누락 월말 리포트 복구 실패 (%s): %s", cursor.strftime("%Y-%m"), e, exc_info=True)
+            logger.error("누락 주간 보고 복구 실패 (%s): %s", cursor.date(), e, exc_info=True)
             return
-        cursor = _next_month_start(cursor)
+        cursor += timedelta(days=7)
 
 
-async def job_month_end_report(context: ContextTypes.DEFAULT_TYPE):
-    """매일 20:00 체크. 말일이면 월간 리포트 자동 전송."""
-    try:
-        now = datetime.now(tz=_KST)
-        sent = await _send_month_end_report(now_kst=now, force=False)
-        if sent:
-            _record_job_run("job_month_end_report")
-    except Exception as e:
-        logger.error("월말 리포트 오류: %s", e, exc_info=True)
-
-
-async def send_month_end_report_now(force: bool = True) -> bool:
-    """수동 테스트/재전송용."""
+async def job_weekly_report(context: ContextTypes.DEFAULT_TYPE):
+    """매주 금요일 21:00 주간 보고."""
     now = datetime.now(tz=_KST)
-    return await _send_month_end_report(now_kst=now, force=force)
+    try:
+        if await _send_weekly_report(now_kst=now, report_friday=now):
+            _record_job_run("job_weekly_report")
+    except Exception as e:
+        logger.error("주간 보고 오류: %s", e, exc_info=True)
 
 
 async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
-    """시작·절전 복귀 후 누락 월말 보고와 오늘 작업을 순서대로 실행한다."""
+    """시작·절전 복귀 후 누락 주간 보고와 오늘 작업을 순서대로 실행한다."""
     now = datetime.now(tz=_KST)
-    await _send_missed_month_reports(now)
+    await _send_missed_weekly_reports(now)
     if not is_market_day(now):
         return
     state = _load_job_state()
@@ -2218,7 +2125,7 @@ def setup_jobs(application):
         "야간시그널탐지",
         "장마감재점검",
         "20시추천상세점검",
-        "월말리포트",
+        "주간리포트",
         "공휴일업데이트",
     ]
     # 재초기화/재연결 시 동일 이름 잡이 누적되지 않도록 선제 제거.
@@ -2244,14 +2151,14 @@ def setup_jobs(application):
     job_queue.run_daily(job_noon_feedback,        time=time(12, 0,  tzinfo=_KST), days=_TELEGRAM_WEEKDAYS, name="정오피드백")
     job_queue.run_daily(job_swing_recommendation, time=time(15, 0,  tzinfo=_KST), days=_TELEGRAM_WEEKDAYS, name="오버나이트추천")
     job_queue.run_daily(job_close_issue_check,    time=time(20, 0,  tzinfo=_KST), days=_TELEGRAM_WEEKDAYS, name="20시추천상세점검")
-    job_queue.run_daily(job_month_end_report,     time=time(20, 0,  tzinfo=_KST), days=tuple(range(7)), name="월말리포트")
+    job_queue.run_daily(job_weekly_report,        time=time(21, 0,  tzinfo=_KST), days=(5,), name="주간리포트")
     # 공휴일 관리 (매일 체크, 25일에만 업데이트 실행)
     job_queue.run_daily(job_update_holidays,      time=time(10, 0, tzinfo=_KST), days=tuple(range(7)), name="공휴일업데이트")
     logger.info("자동 스케줄 등록 완료 (로컬 단일봇)")
     logger.info(" - 12:00 정오 피드백")
     logger.info(" - 15:00 오버나이트 스윙 추천 (선정 종목 전체)")
     logger.info(" - 20:00 추천 상세 점검 (실제 매수/종가/내일 기준)")
-    logger.info(" - 20:00 월말 자동 리포트 (말일만 전송)")
+    logger.info(" - 금요일 21:00 실제매매 주간 보고")
     logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")
-    logger.info(" - 시작 5초 후·이후 10분마다 누락 월말 보고·당일 스케줄 복구")
+    logger.info(" - 시작 5초 후·이후 10분마다 누락 주간 보고·당일 스케줄 복구")
     logger.info(" - 매일 10:00 휴장 여부 확인·매월 25일 공휴일 업데이트")

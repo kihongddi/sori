@@ -336,8 +336,8 @@ def _error_alert_group(context: str) -> tuple[str, str, bool]:
         return "job_noon", "정오 추천 복기", True
     if "20:00" in raw or "야간" in raw:
         return "job_night", "야간 추천 점검", True
-    if "월말" in raw:
-        return "job_monthly", "월말 추천 보고", True
+    if "주간" in raw:
+        return "job_weekly", "주간 추천 보고", True
     if any(word in lowered for word in ("openrouter", "groq", "summar", "analy")) or "AI" in raw:
         return "ai_analysis", "AI 종목 분석", False
     if any(word in lowered for word in ("screener", "kiwoom", "toss", "ohlcv", "investor", "data.")) or any(
