@@ -203,7 +203,14 @@ def _groq_request_available() -> bool:
 
 def _classify_ai_error(error: Exception) -> str:
     message = str(error or "").lower()
-    if "prompt_draft_output" in message or "model_artifact_output" in message:
+    if any(
+        code in message
+        for code in (
+            "encoding_corrupted_output",
+            "prompt_draft_output",
+            "model_artifact_output",
+        )
+    ):
         return "format_error"
     if "empty_output" in message:
         return "empty_output"

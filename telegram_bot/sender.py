@@ -13,7 +13,7 @@ import re
 import requests
 import time
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-from utils.ai_output_guard import contains_model_artifacts, has_prompt_draft_artifacts
+from utils.ai_output_guard import ai_output_quality_error
 
 logger = logging.getLogger("sori.sender")
 
@@ -176,38 +176,13 @@ def split_and_balance_html(text: str) -> list[str]:
     return balanced
 
 
-def _looks_encoding_corrupted(text: str) -> bool:
-    """한글이 깨져 물음표 덩어리로 바뀐 메시지는 전송 전에 차단한다."""
-    body = str(text or "")
-    if not body:
-        return False
-    if "\ufffd" in body:
-        return True
-
-    question_count = body.count("?")
-    if question_count < 8:
-        return False
-
-    question_runs = re.findall(r"\?{3,}", body)
-    if not question_runs:
-        return False
-
-    hangul_count = len(re.findall(r"[가-힣]", body))
-    if hangul_count == 0:
-        return True
-
-    run_chars = sum(len(x) for x in question_runs)
-    return run_chars >= 12 and question_count > hangul_count * 2
-
-
 def _message_block_reason(text: str) -> str:
-    if _looks_encoding_corrupted(text):
-        return "인코딩 깨짐 의심"
-    if contains_model_artifacts(text):
-        return "모델 특수토큰/디코딩 찌꺼기 의심"
-    if has_prompt_draft_artifacts(text):
-        return "AI 내부 작성 메모 노출 의심"
-    return ""
+    return {
+        "empty_output": "빈 메시지",
+        "encoding_corrupted_output": "인코딩 깨짐 의심",
+        "model_artifact_output": "모델 특수토큰/디코딩 찌꺼기 의심",
+        "prompt_draft_output": "AI 내부 작성 메모 노출 의심",
+    }.get(ai_output_quality_error(text), "")
 
 
 def _tg_url():

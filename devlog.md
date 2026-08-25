@@ -4,6 +4,44 @@
 
 ## 2026-08-25
 
+### AI 출력 최종 검사 단일화
+
+**변경 파일 목록**
+- `utils/ai_output_guard.py` - 영어 내부 메모·모델 특수문자뿐 아니라 한글 인코딩 깨짐도 공통 판정 함수 한곳에서 확인하도록 정리했다.
+- `telegram_bot/sender.py` - 같은 메시지를 세 가지 검사 함수로 반복 확인하던 코드를 공통 판정 한 번으로 교체했다.
+- `utils/ai_client.py` - 인코딩이 깨진 AI 답변도 잘못된 형식으로 분류해 다음 무료 모델 또는 계산 설명으로 넘기도록 연결했다.
+
+**변경 이유 (왜)**
+- 한글 깨짐 검사는 텔레그램 파일에 따로 있고 나머지 AI 답변 검사는 공통 파일에 있어 이상 답변 판정이 나뉘어 있었다.
+- 발송 직전 같은 메시지를 여러 번 읽던 부분을 한 번의 판정 결과로 바꿔 흐름을 짧고 직관적으로 만들었다.
+
+**리스크/롤백 포인트**
+- `scheduler/jobs.py`의 기존 중복 영어 목록과 추천 단계 검사는 해당 파일의 정식 점검 때 다루기 위해 이번에는 변경하지 않았다.
+- 사용자가 제외한 정상 한국어·영어 종목명 오차 테스트는 추가하지 않았다.
+- 텔레그램 최종 차단 기능과 기존 판정 기준은 유지했다.
+- 검토창 표시용 임시 복사본은 삭제했으며 원본 추천·성과·체결 데이터와 `.env`는 변경하지 않았다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q tests/test_sender.py tests/test_ai_usage_reporting.py tests/test_ai_explanation_boundary.py tests/test_swing_prompt_leak_filter.py
+# 38 passed
+py -X utf8 -m pytest -q
+# 235 passed
+py main.py --test
+# 핵심 모듈 점검 완료
+git diff --check
+# 통과
+```
+
+**Handoff**
+- **Done**: AI 출력 이상 판정 범위 통합, 텔레그램 반복 검사 제거, 인코딩 오류의 무료 모델 대체 연결을 완료했다.
+- **Not done**: `scheduler/jobs.py`의 중복 검사와 문구 목록은 해당 파일 정식 점검까지 유지한다.
+- **Next top 3**: 다음 `utils` 파일 확인 / `scheduler/jobs.py` 정식 점검 시 중복 제거 / 전체 DM 점검 계속.
+
+---
+
+## 2026-08-25
+
 ### 10분 반복 DM 차단과 작업 상태 저장 단순화
 
 **변경 파일 목록**

@@ -35,6 +35,28 @@ _MODEL_SPECIAL_TOKEN_RE = re.compile(
 )
 
 
+def contains_encoding_artifacts(text: str) -> bool:
+    """한글이 물음표 덩어리나 대체 문자로 깨졌는지 판정한다."""
+    body = str(text or "")
+    if not body:
+        return False
+    if "\ufffd" in body:
+        return True
+
+    question_count = body.count("?")
+    if question_count < 8:
+        return False
+    question_runs = re.findall(r"\?{3,}", body)
+    if not question_runs:
+        return False
+
+    hangul_count = len(re.findall(r"[가-힣]", body))
+    if hangul_count == 0:
+        return True
+    run_chars = sum(len(run) for run in question_runs)
+    return run_chars >= 12 and question_count > hangul_count * 2
+
+
 def has_prompt_draft_artifacts(text: str) -> bool:
     """모델의 계획·작성 지침 문구가 사용자 본문에 노출됐는지 판정한다."""
     body = str(text or "")
@@ -59,6 +81,8 @@ def ai_output_quality_error(text: str) -> str:
     body = str(text or "").strip()
     if not body:
         return "empty_output"
+    if contains_encoding_artifacts(body):
+        return "encoding_corrupted_output"
     if contains_model_artifacts(body):
         return "model_artifact_output"
     if has_prompt_draft_artifacts(body):
