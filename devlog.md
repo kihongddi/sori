@@ -2,6 +2,45 @@
 
 ---
 
+## 2026-08-25
+
+### 10분 반복 DM 차단과 작업 상태 저장 단순화
+
+**변경 파일 목록**
+- `scheduler/state.py` - 상태 파일 위치를 SORI의 `data` 폴더로 고정하고, JSON 읽기·저장 중복 코드를 하나로 통합했다.
+- `start_sori.vbs`, `setup_windows_task.ps1` - 자동 시작 시에도 항상 SORI 폴더에서 프로그램을 실행하도록 작업 위치를 지정했다.
+- `tests/test_scheduler_catchup.py`, `tests/test_lifecycle_controls.py` - 자동 시작 위치와 중복 DM 차단을 검사하는 테스트를 추가했다.
+
+**변경 이유 (왜)**
+- 자동 시작된 SORI는 작업 위치가 비어 있어 `data/job_state.json`을 엉뚱한 곳에 저장하려 했고, 접근 거부로 정오 작업 완료 기록이 남지 않았다.
+- 정오 DM 자체는 정상 발송됐지만 스케줄러는 완료 사실을 몰라 10분마다 같은 작업을 다시 실행했다.
+- 같은 종류의 상태 파일마다 복사돼 있던 읽기·저장 코드를 하나로 합쳐 경로와 오류 처리를 직관적으로 만들었다.
+
+**리스크/롤백 포인트**
+- 당일 정오 작업 완료 시각만 정상 상태 파일에 복구해 반복 발송을 즉시 멈췄다.
+- 상태 파일 저장이 잠시 실패해도 같은 실행 중 이미 성공한 작업은 다시 보내지 않는다. 작업 자체가 실패한 경우에는 기존처럼 다음 점검에서 재시도한다.
+- 기존 Windows 자동 시작 작업을 다시 등록하지 않아도 수정된 `start_sori.vbs`가 올바른 작업 위치를 지정한다. 이후 작업을 재등록할 때도 같은 위치가 적용된다.
+- 추천 문구와 계산 기준은 바꾸지 않았고 `.env`, 추천·성과·체결 원본 데이터는 수정하거나 삭제하지 않았다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q tests/test_scheduler_catchup.py tests/test_lifecycle_controls.py tests/test_scheduler_state_cleanup.py
+# 17 passed
+py -X utf8 -m pytest -q
+# 235 passed
+py main.py --test
+# 핵심 모듈 점검 완료
+git diff --check
+# 통과
+```
+
+**Handoff**
+- **Done**: 반복 DM 원인 확인, 당일 완료 기록 복구, 상태 경로 고정, 자동 시작 위치 수정, 같은 실행 중 중복 차단을 완료했다.
+- **Not done**: 추천·성과·V2·V3 계산 기준은 이번 오류와 무관해 변경하지 않았다.
+- **Next top 3**: 재시작 후 단일 프로세스 확인 / 다음 10분 점검에서 정오 DM 미발송 확인 / 다음 파일 점검 계속.
+
+---
+
 ## 2026-08-24
 
 ### AI 연결·출력 검사·사용량 기록 단순화

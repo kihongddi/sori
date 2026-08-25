@@ -1,6 +1,7 @@
 Set WshShell = CreateObject("WScript.Shell")
 Set FileSystem = CreateObject("Scripting.FileSystemObject")
 SoriRoot = FileSystem.GetParentFolderName(WScript.ScriptFullName)
+WshShell.CurrentDirectory = SoriRoot
 ReplaceArg = ""
 If WScript.Arguments.Count > 0 Then
     If LCase(WScript.Arguments(0)) = "--replace" Then

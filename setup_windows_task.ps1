@@ -15,7 +15,10 @@ if (-not $isAdmin) {
     exit 0
 }
 
-$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$StartScript`""
+$action = New-ScheduledTaskAction `
+    -Execute "wscript.exe" `
+    -Argument "`"$StartScript`"" `
+    -WorkingDirectory $SoriRoot
 $triggers = @(
     (New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser),
     (New-ScheduledTaskTrigger -Daily -At "06:50")

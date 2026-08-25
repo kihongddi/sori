@@ -6,6 +6,9 @@ import main as sori_main
 from telegram_bot import bot
 
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
 class _Message:
     def __init__(self):
         self.sent: list[str] = []
@@ -158,3 +161,11 @@ def test_restart_command_is_owner_only_and_uses_absolute_main(monkeypatch):
     assert len(calls) == 1
     assert Path(calls[0][1][1]).is_absolute()
     assert Path(calls[0][1][1]).name == "main.py"
+
+
+def test_windows_launchers_set_project_working_directory():
+    vbs = (_PROJECT_ROOT / "start_sori.vbs").read_text(encoding="utf-8")
+    setup = (_PROJECT_ROOT / "setup_windows_task.ps1").read_text(encoding="utf-8")
+
+    assert "WshShell.CurrentDirectory = SoriRoot" in vbs
+    assert "-WorkingDirectory $SoriRoot" in setup

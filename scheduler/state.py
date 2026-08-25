@@ -11,11 +11,38 @@ import pytz
 logger = logging.getLogger("sori.scheduler.state")
 
 _KST = pytz.timezone("Asia/Seoul")
-_DAILY_RECOMM_PATH = Path("data/daily_recommendations.json")
-_FILTER_AUDIT_PATH = Path("data/filter_audit.json")
-_MONTHLY_REPORT_STATE_PATH = Path("data/monthly_report_state.json")
-_JOB_STATE_PATH = Path("data/job_state.json")
+_SORI_ROOT = Path(__file__).resolve().parents[1]
+_DATA_DIR = _SORI_ROOT / "data"
+_DAILY_RECOMM_PATH = _DATA_DIR / "daily_recommendations.json"
+_FILTER_AUDIT_PATH = _DATA_DIR / "filter_audit.json"
+_MONTHLY_REPORT_STATE_PATH = _DATA_DIR / "monthly_report_state.json"
+_JOB_STATE_PATH = _DATA_DIR / "job_state.json"
 _RETIRED_ITEM_FIELDS = {"news_issues", "news_summary", "news_count", "ai_verdict", "ai_hold_reason"}
+_SESSION_JOB_STATE: dict[str, str] = {}
+
+
+def _load_json(path: Path, label: str) -> dict:
+    try:
+        if not path.exists():
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except Exception as e:
+        logger.warning("%s 로드 실패: %s", label, e)
+        return {}
+
+
+def _save_json(path: Path, payload: dict, label: str) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return True
+    except Exception as e:
+        logger.warning("%s 저장 실패: %s", label, e)
+        return False
 
 
 def _clean_recommendation_store(payload: dict) -> dict:
@@ -43,25 +70,17 @@ def _clean_recommendation_store(payload: dict) -> dict:
 
 
 def load_daily_recommendations() -> dict:
-    try:
-        if _DAILY_RECOMM_PATH.exists():
-            return _clean_recommendation_store(
-                json.loads(_DAILY_RECOMM_PATH.read_text(encoding="utf-8"))
-            )
-    except Exception as e:
-        logger.warning("daily recommendations 로드 실패: %s", e)
-    return {}
+    return _clean_recommendation_store(
+        _load_json(_DAILY_RECOMM_PATH, "daily recommendations")
+    )
 
 
 def save_daily_recommendations(payload: dict) -> None:
-    try:
-        _DAILY_RECOMM_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _DAILY_RECOMM_PATH.write_text(
-            json.dumps(_clean_recommendation_store(payload), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("daily recommendations 저장 실패: %s", e)
+    _save_json(
+        _DAILY_RECOMM_PATH,
+        _clean_recommendation_store(payload),
+        "daily recommendations",
+    )
 
 
 def save_today_recommendations(items: list[dict], now: datetime | None = None) -> None:
@@ -76,23 +95,11 @@ def save_today_recommendations(items: list[dict], now: datetime | None = None) -
 
 
 def load_filter_audit() -> dict:
-    try:
-        if _FILTER_AUDIT_PATH.exists():
-            return json.loads(_FILTER_AUDIT_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("filter_audit 로드 실패: %s", e)
-    return {}
+    return _load_json(_FILTER_AUDIT_PATH, "filter_audit")
 
 
 def save_filter_audit(payload: dict) -> None:
-    try:
-        _FILTER_AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _FILTER_AUDIT_PATH.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("filter_audit 저장 실패: %s", e)
+    _save_json(_FILTER_AUDIT_PATH, payload, "filter_audit")
 
 
 def save_today_filter_audit(audit: dict, now: datetime | None = None) -> None:
@@ -107,23 +114,11 @@ def save_today_filter_audit(audit: dict, now: datetime | None = None) -> None:
 
 
 def load_monthly_report_state() -> dict:
-    try:
-        if _MONTHLY_REPORT_STATE_PATH.exists():
-            return json.loads(_MONTHLY_REPORT_STATE_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("monthly_report_state 로드 실패: %s", e)
-    return {}
+    return _load_json(_MONTHLY_REPORT_STATE_PATH, "monthly_report_state")
 
 
 def save_monthly_report_state(state: dict) -> None:
-    try:
-        _MONTHLY_REPORT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _MONTHLY_REPORT_STATE_PATH.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("monthly_report_state 저장 실패: %s", e)
+    _save_json(_MONTHLY_REPORT_STATE_PATH, state, "monthly_report_state")
 
 
 def is_month_end_kst(now: datetime) -> bool:
@@ -133,14 +128,9 @@ def is_month_end_kst(now: datetime) -> bool:
 
 def load_job_state() -> dict:
     """정기 작업의 마지막 완료 시각을 읽는다."""
-    if not _JOB_STATE_PATH.exists():
-        return {}
-    try:
-        payload = json.loads(_JOB_STATE_PATH.read_text(encoding="utf-8"))
-        return payload if isinstance(payload, dict) else {}
-    except Exception as e:
-        logger.warning("job_state.json 로드 실패: %s", e)
-        return {}
+    state = _load_json(_JOB_STATE_PATH, "job_state.json")
+    state.update(_SESSION_JOB_STATE)
+    return state
 
 
 def _parse_job_run_time(value: str) -> datetime | None:
@@ -177,16 +167,11 @@ def should_run_job_today(
     return last_run is None or last_run < scheduled_today
 
 
-def record_job_run(job_name: str, now: datetime | None = None) -> None:
+def record_job_run(job_name: str, now: datetime | None = None) -> bool:
     """정상 스케줄 실행 후 기록해 누락 복구의 중복 실행을 막는다."""
     now = now or datetime.now(tz=_KST)
     state = load_job_state()
-    state[job_name] = now.strftime("%Y-%m-%dT%H:%M:%S")
-    try:
-        _JOB_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _JOB_STATE_PATH.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning("job_state.json 기록 실패 (%s): %s", job_name, e)
+    completed_at = now.strftime("%Y-%m-%dT%H:%M:%S")
+    state[job_name] = completed_at
+    _SESSION_JOB_STATE[job_name] = completed_at
+    return _save_json(_JOB_STATE_PATH, state, f"job_state.json 기록 ({job_name})")

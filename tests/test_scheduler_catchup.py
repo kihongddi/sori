@@ -32,6 +32,40 @@ def test_should_run_job_today_respects_time_and_current_day_state():
     )
 
 
+def test_scheduler_state_paths_are_absolute_and_inside_project_data():
+    paths = (
+        scheduler_state._DAILY_RECOMM_PATH,
+        scheduler_state._FILTER_AUDIT_PATH,
+        scheduler_state._MONTHLY_REPORT_STATE_PATH,
+        scheduler_state._JOB_STATE_PATH,
+    )
+
+    assert all(path.is_absolute() for path in paths)
+    assert all(path.parent == scheduler_state._DATA_DIR for path in paths)
+
+
+def test_failed_job_state_write_does_not_repeat_in_same_process(monkeypatch, tmp_path):
+    blocker = tmp_path / "blocked"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(scheduler_state, "_JOB_STATE_PATH", blocker / "job_state.json")
+    scheduler_state._SESSION_JOB_STATE.clear()
+    completed_at = _KST.localize(datetime(2026, 8, 25, 12, 30))
+
+    try:
+        saved = scheduler_state.record_job_run("job_noon_feedback", now=completed_at)
+        state = scheduler_state.load_job_state()
+
+        assert saved is False
+        assert not scheduler_state.should_run_job_today(
+            "job_noon_feedback",
+            time(12, 0),
+            state,
+            now=_KST.localize(datetime(2026, 8, 25, 12, 40)),
+        )
+    finally:
+        scheduler_state._SESSION_JOB_STATE.clear()
+
+
 def test_catchup_runs_due_jobs_in_order_and_retries_unrecorded_failure(monkeypatch):
     completed = {}
     calls = []
