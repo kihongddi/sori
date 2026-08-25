@@ -95,6 +95,10 @@ def test_catchup_runs_due_jobs_in_order_and_retries_unrecorded_failure(monkeypat
         ),
     )
     monkeypatch.setattr(jobs, "is_market_day", lambda now: True)
+    async def skip_monthly(now):
+        return None
+
+    monkeypatch.setattr(jobs, "_send_missed_month_reports", skip_monthly)
     monkeypatch.setattr(jobs, "_load_job_state", lambda: dict(completed))
     monkeypatch.setattr(
         jobs,
@@ -111,6 +115,140 @@ def test_catchup_runs_due_jobs_in_order_and_retries_unrecorded_failure(monkeypat
     asyncio.run(jobs.job_missed_schedule_catchup(None))
 
     assert calls == ["failed"]
+
+
+def test_missed_month_reports_run_every_unsent_completed_month_in_order(monkeypatch):
+    calls = []
+    now = _KST.localize(datetime(2026, 8, 25, 9, 0))
+
+    async def fake_send(*, now_kst, force, report_month):
+        calls.append(report_month.strftime("%Y-%m"))
+        return True
+
+    monkeypatch.setattr(jobs, "_load_monthly_report_state", lambda: {"last_sent_month": "2026-05"})
+    monkeypatch.setattr(jobs, "_send_month_end_report", fake_send)
+
+    asyncio.run(jobs._send_missed_month_reports(now))
+
+    assert calls == ["2026-06", "2026-07"]
+
+
+def test_monthly_catchup_runs_even_when_market_is_closed(monkeypatch):
+    fixed_now = _KST.localize(datetime(2026, 8, 29, 9, 0))  # 토요일
+    calls = []
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+    async def monthly(now):
+        calls.append("monthly")
+
+    monkeypatch.setattr(jobs, "datetime", FixedDateTime)
+    monkeypatch.setattr(jobs, "_send_missed_month_reports", monthly)
+    monkeypatch.setattr(jobs, "is_market_day", lambda now: False)
+
+    asyncio.run(jobs.job_missed_schedule_catchup(None))
+
+    assert calls == ["monthly"]
+
+
+def test_month_end_after_eight_pm_is_recovered_the_same_day(monkeypatch):
+    calls = []
+    now = _KST.localize(datetime(2026, 8, 31, 21, 0))
+
+    async def fake_send(*, now_kst, force, report_month):
+        calls.append(report_month.strftime("%Y-%m"))
+        return True
+
+    monkeypatch.setattr(jobs, "_load_monthly_report_state", lambda: {"last_sent_month": "2026-07"})
+    monkeypatch.setattr(jobs, "_send_month_end_report", fake_send)
+
+    asyncio.run(jobs._send_missed_month_reports(now))
+
+    assert calls == ["2026-08"]
+
+
+def test_month_report_uses_full_target_month_and_records_only_after_sends(monkeypatch):
+    import stock.backtest as backtest
+
+    now = _KST.localize(datetime(2026, 8, 25, 9, 0))
+    july = _KST.localize(datetime(2026, 7, 1, 0, 0))
+    periods = []
+    saved = []
+
+    def period_report(**kwargs):
+        periods.append((kwargs["since_date"], kwargs["until_date"]))
+        return "월간 성적표"
+
+    def period_stats(**kwargs):
+        return {
+            "since_date": str(kwargs["since_date"]),
+            "until_date": str(kwargs["until_date"]),
+        }
+
+    async def run_sync(func, *args):
+        return func(*args)
+
+    async def send_report(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(backtest, "get_report_for_period", period_report)
+    monkeypatch.setattr(backtest, "get_period_outcome_stats", period_stats)
+    monkeypatch.setattr(backtest, "generate_monthly_ai_report", lambda **kwargs: "")
+    monkeypatch.setattr(jobs, "_run_sync", run_sync)
+    monkeypatch.setattr(jobs, "send_message", lambda text: True)
+    monkeypatch.setattr(jobs, "_send_with_plain_fallback", send_report)
+    monkeypatch.setattr(jobs, "_load_monthly_report_state", lambda: {})
+    monkeypatch.setattr(jobs, "_save_monthly_report_state", lambda state: saved.append(dict(state)) or True)
+    monkeypatch.setattr(jobs, "_monthly_report_running", False)
+
+    sent = asyncio.run(
+        jobs._send_month_end_report(
+            now_kst=now,
+            force=True,
+            report_month=july,
+        )
+    )
+
+    assert sent is True
+    assert periods == [(datetime(2026, 7, 1).date(), datetime(2026, 7, 31).date())]
+    assert saved[0]["last_sent_month"] == "2026-07"
+
+
+def test_failed_month_report_is_not_recorded_as_complete(monkeypatch):
+    import stock.backtest as backtest
+
+    now = _KST.localize(datetime(2026, 8, 25, 9, 0))
+    saved = []
+
+    async def run_sync(func, *args):
+        return func(*args)
+
+    async def fail_report(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(backtest, "get_report_for_period", lambda **kwargs: "월간 성적표")
+    monkeypatch.setattr(backtest, "get_period_outcome_stats", lambda **kwargs: {})
+    monkeypatch.setattr(backtest, "generate_monthly_ai_report", lambda **kwargs: "")
+    monkeypatch.setattr(jobs, "_run_sync", run_sync)
+    monkeypatch.setattr(jobs, "send_message", lambda text: True)
+    monkeypatch.setattr(jobs, "_send_with_plain_fallback", fail_report)
+    monkeypatch.setattr(jobs, "_load_monthly_report_state", lambda: {})
+    monkeypatch.setattr(jobs, "_save_monthly_report_state", lambda state: saved.append(state) or True)
+    monkeypatch.setattr(jobs, "_monthly_report_running", False)
+
+    sent = asyncio.run(
+        jobs._send_month_end_report(
+            now_kst=now,
+            force=True,
+            report_month=_KST.localize(datetime(2026, 7, 1)),
+        )
+    )
+
+    assert sent is False
+    assert saved == []
 
 
 def test_setup_jobs_checks_catchup_after_five_seconds_then_every_ten_minutes():

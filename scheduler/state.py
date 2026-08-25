@@ -117,8 +117,8 @@ def load_monthly_report_state() -> dict:
     return _load_json(_MONTHLY_REPORT_STATE_PATH, "monthly_report_state")
 
 
-def save_monthly_report_state(state: dict) -> None:
-    _save_json(_MONTHLY_REPORT_STATE_PATH, state, "monthly_report_state")
+def save_monthly_report_state(state: dict) -> bool:
+    return _save_json(_MONTHLY_REPORT_STATE_PATH, state, "monthly_report_state")
 
 
 def is_month_end_kst(now: datetime) -> bool:
