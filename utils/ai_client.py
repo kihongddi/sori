@@ -8,6 +8,7 @@ import logging
 import time
 import hashlib
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import requests
@@ -52,6 +53,9 @@ _GROQ_MAX_OUTPUT_TOKENS = int(os.getenv("GROQ_MAX_OUTPUT_TOKENS", "900"))
 _openrouter_key_status_cache: dict[str, float | int | bool] = {}
 _OPENROUTER_KEY_STATUS_TTL_SEC = 600
 _PERM_ERROR_HINTS = ("401", "403", "invalid_api_key", "authentication", "unauthorized", "forbidden")
+_usage_state_lock = threading.Lock()
+_usage_tracking_available = True
+_usage_tracking_alerted = False
 
 
 def _groq_model() -> str:
@@ -94,16 +98,47 @@ def issue_labels(issue_codes: tuple[str, ...] | list[str]) -> list[str]:
 
 
 def _safe_usage_call(func, *args, **kwargs):
-    """사용량 기록 장애가 실제 추천·설명을 막지 않게 한다."""
-    try:
-        return func(*args, **kwargs)
-    except Exception as exc:
-        logger.warning("AI 사용량 기록 실패: %s", exc)
-        return None
+    """장부 작업을 한 번 재시도하되, 실패해도 추천·설명은 계속한다."""
+    global _usage_tracking_available, _usage_tracking_alerted
+
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            result = func(*args, **kwargs)
+            with _usage_state_lock:
+                recovered = not _usage_tracking_available
+                _usage_tracking_available = True
+                _usage_tracking_alerted = False
+            if recovered:
+                logger.info("AI 사용량 장부 연결 복구")
+            return result
+        except Exception as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(0.1)
+
+    with _usage_state_lock:
+        _usage_tracking_available = False
+        should_alert = not _usage_tracking_alerted
+        _usage_tracking_alerted = True
+    logger.warning("AI 사용량 장부 작업 2회 실패: %s", last_error)
+    if should_alert:
+        try:
+            from telegram_bot.sender import send_message
+
+            send_message(
+                "⚠️ <b>[AI 사용량 기록 오류]</b>\n"
+                "사용량 장부 연결을 두 번 시도했지만 실패했습니다.\n"
+                "추천과 AI 설명은 계속 진행하며, /token 숫자는 일부 빠질 수 있습니다.\n"
+                "다음 AI 작업에서 자동으로 다시 연결합니다."
+            )
+        except Exception as alert_error:
+            logger.warning("AI 사용량 기록 오류 DM 전송 실패: %s", alert_error)
+    return None
 
 
-def _refresh_openrouter_provider_limit(openrouter_attempts: int) -> None:
-    """현재 키의 무료 등급을 확인하고 공식 UTC 일일 창을 기록한다.
+def _openrouter_free_request_limit() -> int:
+    """현재 키의 무료 등급을 확인하고 공식 일일 요청 한도를 반환한다.
 
     OpenRouter 공식 FAQ 기준 무료 모델은 기본 50회/일, 일정 크레딧 구매
     계정은 1,000회/일이다. 키 조회가 실패하면 보수적으로 50회를 사용한다.
@@ -132,13 +167,7 @@ def _refresh_openrouter_provider_limit(openrouter_attempts: int) -> None:
                 checked_at=now_mono,
                 request_limit=request_limit,
             )
-    _safe_usage_call(
-        ai_usage_store.update_provider_limits,
-        "openrouter",
-        request_limit=request_limit,
-        request_remaining=max(0, request_limit - int(openrouter_attempts)),
-        reset_requests_at=ai_usage_store.next_openrouter_reset_at(),
-    )
+    return request_limit
 
 
 _DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|d|h|m|s)")
@@ -164,41 +193,52 @@ def _header_int(headers, name: str) -> int | None:
         return None
 
 
-def _record_groq_rate_headers(headers) -> None:
-    """Groq가 매 응답에 제공하는 실제 남은 양과 움직이는 초기화 시각을 저장한다."""
+def _groq_rate_limits(headers) -> dict[str, object]:
+    """Groq 응답 헤더에서 제공된 한도 값만 추출한다."""
     if not headers:
-        return
+        return {}
     now = datetime.now(timezone.utc)
     request_reset_seconds = _duration_seconds(headers.get("x-ratelimit-reset-requests", ""))
     token_reset_seconds = _duration_seconds(headers.get("x-ratelimit-reset-tokens", ""))
-    _safe_usage_call(
-        ai_usage_store.update_provider_limits,
-        "groq",
-        request_limit=_header_int(headers, "x-ratelimit-limit-requests"),
-        request_remaining=_header_int(headers, "x-ratelimit-remaining-requests"),
-        token_limit=_header_int(headers, "x-ratelimit-limit-tokens"),
-        token_remaining=_header_int(headers, "x-ratelimit-remaining-tokens"),
-        reset_requests_at=(now + timedelta(seconds=request_reset_seconds)).isoformat(timespec="seconds")
-        if request_reset_seconds is not None
-        else "",
-        reset_tokens_at=(now + timedelta(seconds=token_reset_seconds)).isoformat(timespec="seconds")
-        if token_reset_seconds is not None
-        else "",
-    )
+    values = {
+        "request_limit": _header_int(headers, "x-ratelimit-limit-requests"),
+        "request_remaining": _header_int(headers, "x-ratelimit-remaining-requests"),
+        "token_limit": _header_int(headers, "x-ratelimit-limit-tokens"),
+        "token_remaining": _header_int(headers, "x-ratelimit-remaining-tokens"),
+        "reset_requests_at": (
+            (now + timedelta(seconds=request_reset_seconds)).isoformat(timespec="seconds")
+            if request_reset_seconds is not None
+            else None
+        ),
+        "reset_tokens_at": (
+            (now + timedelta(seconds=token_reset_seconds)).isoformat(timespec="seconds")
+            if token_reset_seconds is not None
+            else None
+        ),
+    }
+    return {key: value for key, value in values.items() if value is not None}
 
 
-def _groq_request_available() -> bool:
-    stored = _safe_usage_call(ai_usage_store.get_today_usage) or {}
-    row = next(
+def _provider_row(stored: dict, provider: str) -> dict:
+    return next(
         (
             item
             for item in (stored.get("provider_limits") or [])
-            if item.get("provider") == "groq"
+            if item.get("provider") == provider
         ),
         {},
     )
-    remaining = row.get("request_remaining")
-    return remaining is None or int(remaining) > 0
+
+
+def _groq_limit_reason(stored: dict) -> str:
+    row = _provider_row(stored, "groq")
+    request_remaining = row.get("request_remaining")
+    token_remaining = row.get("token_remaining")
+    if request_remaining is not None and int(request_remaining) <= 0:
+        return "request_limit"
+    if token_remaining is not None and int(token_remaining) <= 0:
+        return "token_limit"
+    return ""
 
 
 def _classify_ai_error(error: Exception) -> str:
@@ -225,18 +265,6 @@ def _classify_ai_error(error: Exception) -> str:
     return "provider_error"
 
 
-def _model_status(issue_code: str) -> str:
-    if issue_code in {"format_error", "empty_output"}:
-        return "quality_error"
-    if issue_code == "model_unavailable":
-        return "unavailable"
-    if issue_code == "rate_limit":
-        return "rate_limited"
-    if issue_code == "auth_error":
-        return "auth_error"
-    return "error"
-
-
 def record_ai_replacement(context: str, issue_codes: tuple[str, ...] | list[str]) -> None:
     """호출부가 계산 설명으로 대체했음을 영구 통계에 남긴다."""
     code = str(next(iter(issue_codes), "provider_error"))
@@ -257,10 +285,8 @@ def _check_cache_reset() -> None:
         _ai_cache.clear()
 
 
-def _has_budget(max_tokens: int) -> bool:
-    """모든 SORI 프로세스가 함께 쓰는 내부 무료 사용 한도를 확인한다."""
-    _check_cache_reset()
-    stored = _safe_usage_call(ai_usage_store.get_today_usage) or {}
+def _has_budget(stored: dict, max_tokens: int) -> bool:
+    """현재 저장값으로 SORI 내부 무료 토큰 보호 한도를 확인한다."""
     used = int(stored.get("openrouter_tokens", 0) or 0)
     return used + max_tokens <= OPENROUTER_DAILY_LIMIT
 
@@ -316,17 +342,11 @@ def _is_permanent_error(e: Exception) -> bool:
 def get_token_usage() -> dict:
     """재시작·별도 실행을 합친 현재 제공처별 사용 창 현황."""
     _check_cache_reset()
-    stored = _safe_usage_call(ai_usage_store.get_today_usage) or {}
-    initial_provider_limits = {
-        str(row.get("provider") or ""): row
-        for row in (stored.get("provider_limits") or [])
-        if isinstance(row, dict)
-    }
-    openrouter_window_attempts = int(
-        (initial_provider_limits.get("openrouter") or {}).get("attempts", 0) or 0
-    )
-    _refresh_openrouter_provider_limit(openrouter_window_attempts)
-    stored = _safe_usage_call(ai_usage_store.get_today_usage) or stored
+    request_limit = _openrouter_free_request_limit()
+    stored = _safe_usage_call(
+        ai_usage_store.get_today_usage,
+        openrouter_request_limit=request_limit,
+    ) or {}
     provider_limits = {
         str(row.get("provider") or ""): row
         for row in (stored.get("provider_limits") or [])
@@ -336,14 +356,17 @@ def get_token_usage() -> dict:
     groq_provider = provider_limits.get("groq") or {}
     models = _model_chain()
     primary_model = models[0] if models else "무료 모델 없음"
-    fallback_models = [{"model": model} for model in models[1:]]
     return {
+        "tracking_available": _usage_tracking_available,
         "primary_provider": "openrouter",
         "primary_model": primary_model,
+        "last_success_model": stored.get("last_success_model", ""),
         "groq_call_limit": int(groq_provider.get("request_limit") or 0),
         "groq_request_remaining": groq_provider.get("request_remaining"),
         "groq_reset_requests_at": groq_provider.get("reset_requests_at", ""),
-        "fallback_models": fallback_models,
+        "groq_token_limit": groq_provider.get("token_limit"),
+        "groq_token_remaining": groq_provider.get("token_remaining"),
+        "groq_reset_tokens_at": groq_provider.get("reset_tokens_at", ""),
         "last_success_provider": stored.get("last_success_provider", ""),
         "last_success_at": stored.get("last_success_at", ""),
         "last_issue_context": stored.get("last_issue_context", ""),
@@ -356,10 +379,12 @@ def get_token_usage() -> dict:
         "final_failures": int(stored.get("final_failures", 0) or 0),
         "replacements": int(stored.get("replacements", 0) or 0),
         "quality_blocked": int(stored.get("quality_blocked", 0) or 0),
+        "openrouter_tokens": int(stored.get("openrouter_tokens", 0) or 0),
+        "openrouter_token_limit": OPENROUTER_DAILY_LIMIT,
         "openrouter_attempts": int(openrouter_provider.get("attempts", 0) or 0),
+        "openrouter_successes": int(openrouter_provider.get("successes", 0) or 0),
         "groq_attempts": int(groq_provider.get("attempts", 0) or 0),
         "groq_successes": int(groq_provider.get("successes", 0) or 0),
-        "models": list(stored.get("models") or []),
     }
 
 
@@ -389,7 +414,7 @@ def _call_openrouter_model(
     return (msg.content.strip() if msg.content else "", used_tokens)
 
 
-def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
+def _call_groq(system: str, user: str, max_tokens: int = 400) -> tuple[str, dict[str, object]]:
     create_args = {
         "model": _groq_model(),
         "messages": [
@@ -403,14 +428,15 @@ def _call_groq(system: str, user: str, max_tokens: int = 400) -> str:
     raw_create = getattr(raw_client, "create", None)
     if callable(raw_create):
         raw_response = raw_create(**create_args)
-        _record_groq_rate_headers(getattr(raw_response, "headers", None))
+        limits = _groq_rate_limits(getattr(raw_response, "headers", None))
         resp = raw_response.parse()
     else:
+        limits = {}
         resp = _groq_client.chat.completions.create(**create_args)
     msg = resp.choices[0].message
     if msg.content:
-        return msg.content.strip()
-    return ""
+        return msg.content.strip(), limits
+    return "", limits
 
 
 def _ordered_issue_codes(codes: list[str]) -> tuple[str, ...]:
@@ -441,6 +467,7 @@ def _call_ai_result(
     2. OPENROUTER_FALLBACK_1~
     3. 모두 실패 시 None
     """
+    _check_cache_reset()
     issue_codes: list[str] = []
     cache_key = _cache_key(system, user, max_tokens)
     cached = _cache_get(cache_key)
@@ -449,36 +476,45 @@ def _call_ai_result(
         if not quality_error:
             _safe_usage_call(
                 ai_usage_store.record_request,
-                cache_hit=True,
                 cached_success=True,
             )
             return AIResult(cached)
         _ai_cache.pop(cache_key, None)
         code = "empty_output" if quality_error == "empty_output" else "format_error"
         issue_codes.append(code)
-        _safe_usage_call(ai_usage_store.record_request, cache_hit=True)
-        _safe_usage_call(ai_usage_store.increment_counters, quality_blocked=1)
         logger.warning("AI 캐시 출력 품질 미달로 폐기: %s", quality_error)
-    else:
-        _safe_usage_call(ai_usage_store.record_request, cache_hit=False)
+    request_limit = _openrouter_free_request_limit()
+    stored = _safe_usage_call(
+        ai_usage_store.record_request,
+        quality_blocked=bool(cached),
+        openrouter_request_limit=request_limit,
+    ) or {}
+    openrouter_row = _provider_row(stored, "openrouter")
+    openrouter_remaining = int(
+        openrouter_row.get("request_remaining")
+        if openrouter_row.get("request_remaining") is not None
+        else request_limit
+    )
 
-    if _openrouter_client and _has_budget(max_tokens):
+    if _openrouter_client and _has_budget(stored, max_tokens) and openrouter_remaining > 0:
+        openrouter_exhausted = False
         for model in _model_chain():
             for attempt in range(3):
+                if openrouter_remaining <= 0:
+                    issue_codes.append("rate_limit")
+                    openrouter_exhausted = True
+                    break
                 used_tokens = 0
+                openrouter_remaining -= 1
                 try:
-                    _safe_usage_call(
-                        ai_usage_store.increment_provider_counters,
-                        "openrouter",
-                        attempts=1,
-                    )
                     out, used_tokens = _call_openrouter_model(model, system, user, max_tokens)
                     quality_error = ai_output_quality_error(out)
                     if not quality_error:
                         token_total = _safe_usage_call(
-                            ai_usage_store.record_provider_success,
+                            ai_usage_store.record_provider_result,
                             "openrouter",
                             model,
+                            success=True,
                             tokens=used_tokens,
                         )
                         _cache_set(cache_key, out)
@@ -496,11 +532,10 @@ def _call_ai_result(
                     code = _classify_ai_error(e)
                     issue_codes.append(code)
                     _safe_usage_call(
-                        ai_usage_store.record_provider_failure,
+                        ai_usage_store.record_provider_result,
                         "openrouter",
                         model,
-                        _model_status(code),
-                        code,
+                        success=False,
                         quality_blocked=code in {"format_error", "empty_output"},
                         tokens=used_tokens,
                     )
@@ -513,65 +548,81 @@ def _call_ai_result(
                         continue
                     logger.warning("OpenRouter 모델 실패 (%s) → 다음 fallback: %s", model, e)
                     break
+            if openrouter_exhausted:
+                break
     elif _openrouter_client:
-        issue_codes.append("budget_limit")
-        logger.warning("OpenRouter 내부 무료 한도 도달 → Groq fallback 시도")
+        if openrouter_remaining <= 0:
+            issue_codes.append("rate_limit")
+            logger.warning("OpenRouter 무료 요청 한도 도달 → Groq fallback 시도")
+        else:
+            issue_codes.append("budget_limit")
+            logger.warning("OpenRouter 내부 무료 토큰 한도 도달 → Groq fallback 시도")
     else:
         issue_codes.append("not_configured")
         logger.warning("OPENROUTER_API_KEY 미설정 → Groq fallback 시도")
 
-    for attempt in range(3):
-        try:
-            if not _groq_request_available():
-                raise RuntimeError("Groq 제공처 호출 한도 도달")
-            if not _groq_client:
-                raise RuntimeError("GROQ_API_KEY 미설정")
-            if len(system) + len(user) > _GROQ_MAX_INPUT_CHARS:
-                raise RuntimeError("Groq 입력 크기 제한 초과")
-            if max_tokens > _GROQ_MAX_OUTPUT_TOKENS:
-                raise RuntimeError("Groq 출력 크기 제한 초과")
-            model = _groq_model()
-            _safe_usage_call(
-                ai_usage_store.increment_provider_counters,
-                "groq",
-                attempts=1,
-            )
-            out = _call_groq(system, user, max_tokens)
-            quality_error = ai_output_quality_error(out)
-            if not quality_error:
+    groq_limit_reason = _groq_limit_reason(stored)
+    if groq_limit_reason:
+        issue_codes.append("rate_limit")
+        logger.warning("Groq %s 소진 → 계산 설명 사용", groq_limit_reason)
+    elif not _groq_client:
+        issue_codes.append("not_configured")
+        logger.warning("GROQ_API_KEY 미설정 → 계산 설명 사용")
+    elif len(system) + len(user) > _GROQ_MAX_INPUT_CHARS:
+        issue_codes.append("provider_error")
+        logger.warning("Groq 입력 크기 제한 초과 → 계산 설명 사용")
+    elif max_tokens > _GROQ_MAX_OUTPUT_TOKENS:
+        issue_codes.append("provider_error")
+        logger.warning("Groq 출력 크기 제한 초과 → 계산 설명 사용")
+    else:
+        model = _groq_model()
+        for attempt in range(3):
+            limits: dict[str, object] = {}
+            try:
+                out, limits = _call_groq(system, user, max_tokens)
+                quality_error = ai_output_quality_error(out)
+                if quality_error:
+                    raise ValueError(f"AI 출력 품질 미달: {quality_error}")
                 _safe_usage_call(
-                    ai_usage_store.record_provider_success,
+                    ai_usage_store.record_provider_result,
                     "groq",
                     model,
+                    success=True,
+                    limits=limits,
                 )
                 _cache_set(cache_key, out)
                 logger.info("Groq fallback 성공")
                 return AIResult(out)
-            raise ValueError(f"AI 출력 품질 미달: {quality_error}")
-        except Exception as e:
-            response_headers = getattr(getattr(e, "response", None), "headers", None)
-            _record_groq_rate_headers(response_headers)
-            code = _classify_ai_error(e)
-            issue_codes.append(code)
-            # 로컬에서 남은 요청 0을 확인한 경우는 외부 실패 횟수로 세지 않는다.
-            if "제공처 호출 한도" not in str(e):
+            except Exception as e:
+                response_headers = getattr(getattr(e, "response", None), "headers", None)
+                limits.update(_groq_rate_limits(response_headers))
+                code = _classify_ai_error(e)
+                issue_codes.append(code)
                 _safe_usage_call(
-                    ai_usage_store.record_provider_failure,
+                    ai_usage_store.record_provider_result,
                     "groq",
-                    _groq_model(),
-                    _model_status(code),
-                    code,
+                    model,
+                    success=False,
                     quality_blocked=code in {"format_error", "empty_output"},
+                    limits=limits,
                 )
-            if _is_permanent_error(e):
-                logger.warning("Groq 영구 오류 감지: %s", e)
+                if _is_permanent_error(e):
+                    logger.warning("Groq 영구 오류 감지: %s", e)
+                    break
+                limit_exhausted = any(
+                    limits.get(key) is not None and int(limits[key]) <= 0
+                    for key in ("request_remaining", "token_remaining")
+                )
+                err = str(e).lower()
+                if (
+                    not limit_exhausted
+                    and ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e))
+                    and attempt < 2
+                ):
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                logger.warning("Groq fallback 실패: %s", e)
                 break
-            err = str(e).lower()
-            if ("429" in str(e) or "rate" in err or "quota" in err or "503" in str(e)) and attempt < 2:
-                time.sleep(0.8 * (attempt + 1))
-                continue
-            logger.warning("Groq fallback 실패: %s", e)
-            break
 
     final_codes = _ordered_issue_codes(issue_codes or ["provider_error"])
     _safe_usage_call(

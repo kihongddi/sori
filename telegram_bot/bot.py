@@ -142,8 +142,8 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         ai_out = ai_result.text
         usage = get_token_usage()
-        provider = usage.get("primary_provider", "-")
-        model = usage.get("primary_model", "-")
+        provider = usage.get("last_success_provider") or usage.get("primary_provider", "-")
+        model = usage.get("last_success_model") or usage.get("primary_model", "-")
         if ai_out:
             await msg.edit_text(
                 f"✅ /test 성공\n"
@@ -330,8 +330,11 @@ def _format_ai_usage_message(usage: dict) -> str:
     failures = int(usage.get("final_failures", 0) or 0)
     replacements = int(usage.get("replacements", 0) or 0)
     blocked = int(usage.get("quality_blocked", 0) or 0)
+    tracking_available = usage.get("tracking_available", True) is not False
 
-    if requests_count == 0:
+    if not tracking_available:
+        status = "🟠 AI 사용량 기록 확인 필요"
+    elif requests_count == 0:
         status = "⚪ 오늘 AI 설명 요청 없음"
     elif successes == 0 and failures:
         status = "🔴 AI 설명 실패 · 계산 설명으로 대체 중"
@@ -346,32 +349,22 @@ def _format_ai_usage_message(usage: dict) -> str:
     filled = min(10, int(pct // 10))
     bar = "█" * filled + "░" * (10 - filled)
 
-    configured = {str(usage.get("primary_model") or "")}
-    configured.update(
-        str(row.get("model") or "")
-        for row in (usage.get("fallback_models") or [])
-        if isinstance(row, dict)
-    )
-    configured.discard("")
-    health_rows = {
-        str(row.get("model") or ""): row
-        for row in (usage.get("models") or [])
-        if isinstance(row, dict) and row.get("provider") == "openrouter"
-    }
-    normal_models = sum(1 for model in configured if (health_rows.get(model) or {}).get("status") == "ok")
-    problem_models = sum(
-        1
-        for model in configured
-        if (health_rows.get(model) or {}).get("status")
-        in {"quality_error", "unavailable", "rate_limited", "auth_error", "error"}
-    )
-    unchecked_models = max(0, len(configured) - normal_models - problem_models)
+    openrouter_tokens = int(usage.get("openrouter_tokens", 0) or 0)
+    openrouter_token_limit = max(1, int(usage.get("openrouter_token_limit", 1) or 1))
 
     lines = [
         "🤖 <b>[현재 AI 사용 현황]</b>",
         "",
         f"현재 상태: {status}",
         "비용 정책: OpenRouter 무료 모델만 사용 · Groq 제공 한도 준수",
+    ]
+    if not tracking_available:
+        lines.extend(
+            [
+                "※ 추천·AI 설명은 계속 작동하지만 아래 숫자가 일부 빠질 수 있음",
+            ]
+        )
+    lines.extend([
         "",
         f"요청 {requests_count}건",
         f"├ AI 설명 성공: {successes}건",
@@ -380,24 +373,27 @@ def _format_ai_usage_message(usage: dict) -> str:
         f"└ 형식 차단: {blocked}건",
         "",
         "<b>OpenRouter 무료 모델</b>",
-        f"├ 정상 {normal_models}개 / 문제 {problem_models}개 / 미확인 {unchecked_models}개",
-        f"├ 무료 요청: {openrouter_attempts} / {openrouter_request_limit}회",
-        f"├ 남음: {int(usage.get('openrouter_request_remaining', 0) or 0)}회 {bar}",
+        f"├ 요청 사용: {openrouter_attempts} / {openrouter_request_limit}회 {bar}",
+        f"├ 요청 남음: {int(usage.get('openrouter_request_remaining', 0) or 0)}회",
+        f"├ SORI 보호 토큰: {openrouter_tokens:,} / {openrouter_token_limit:,}",
         f"└ 초기화: {html.escape(str(usage.get('next_reset_at') or '매일 09:00 KST'), quote=False)}",
         "",
         "<b>Groq 예비 경로</b>",
         f"├ 성공 {int(usage.get('groq_successes', 0) or 0)} / 시도 {int(usage.get('groq_attempts', 0) or 0)}회",
         _groq_limit_line(usage),
-        _groq_reset_line(usage),
-    ]
+        _groq_reset_line(usage, "groq_reset_requests_at", "├ 요청 초기화"),
+        _groq_token_line(usage),
+        _groq_reset_line(usage, "groq_reset_tokens_at", "└ 토큰 초기화"),
+    ])
 
     last_success_at = str(usage.get("last_success_at") or "")
     if last_success_at:
+        provider = html.escape(str(usage.get("last_success_provider") or ""), quote=False)
+        model = html.escape(str(usage.get("last_success_model") or ""), quote=False)
         lines.extend(
             [
                 "",
-                f"최근 성공: {html.escape(last_success_at, quote=False)} · "
-                f"{html.escape(str(usage.get('last_success_provider') or ''), quote=False)}",
+                f"최근 성공: {_format_kst_timestamp(last_success_at)} · {provider} / {model}",
             ]
         )
     last_issue = str(usage.get("last_issue_code") or "")
@@ -416,15 +412,28 @@ def _groq_limit_line(usage: dict) -> str:
     return f"├ 제공처 남은 요청: {int(remaining):,} / {int(limit):,}회"
 
 
-def _groq_reset_line(usage: dict) -> str:
-    raw = str(usage.get("groq_reset_requests_at") or "")
+def _groq_token_line(usage: dict) -> str:
+    limit = usage.get("groq_token_limit")
+    remaining = usage.get("groq_token_remaining")
+    if not limit or remaining is None:
+        return "├ 제공처 남은 토큰: 첫 정상 호출 후 확인"
+    return f"├ 제공처 남은 토큰: {int(remaining):,} / {int(limit):,}"
+
+
+def _format_kst_timestamp(raw: str) -> str:
     if not raw:
-        return "└ 초기화: Groq 응답 헤더 확인 전"
+        return "확인 전"
     try:
         reset_dt = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(_KST)
-        return f"└ 초기화: {reset_dt.strftime('%m-%d %H:%M:%S KST')}"
+        return reset_dt.strftime("%m-%d %H:%M:%S KST")
     except ValueError:
-        return "└ 초기화: Groq 응답 헤더 확인 전"
+        return "확인 전"
+
+
+def _groq_reset_line(usage: dict, key: str, label: str) -> str:
+    rendered = _format_kst_timestamp(str(usage.get(key) or ""))
+    suffix = rendered if rendered != "확인 전" else "Groq 응답 헤더 확인 전"
+    return f"{label}: {suffix}"
 
 
 async def theme_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

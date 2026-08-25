@@ -4,6 +4,50 @@
 
 ## 2026-08-25
 
+### AI 사용량 장부 다이어트와 실제 무료 한도 연결
+
+**변경 파일 목록**
+- `utils/ai_usage_store.py` - AI 장부를 현재 사용 창에 필요한 두 표만 남기고, 준비·청소·초기화와 제공처 결과 기록을 통합했다.
+- `utils/ai_client.py` - OpenRouter·Groq의 남은 요청과 토큰을 실제 호출 전에 확인하고, 장부 장애 재시도·경고·자동 복구를 추가했다.
+- `telegram_bot/bot.py` - `/token`을 사용량·잔량·초기화 시각 중심으로 줄이고 `/test`가 실제 성공 제공처와 모델을 표시하도록 바꿨다.
+- `tests/test_ai_usage_reporting.py` - 새 DB 구조, 독립 초기화, 동시 기록, 호출 차단, 장부 장애 복구, `/token`·`/test` 표시를 직접 검사한다.
+
+**변경 이유 (왜)**
+- AI 호출마다 장부 준비와 여러 기록을 반복하고, 저장한 무료 한도를 실제 호출 여부에는 쓰지 않아 코드와 DB 작업이 불필요하게 컸다.
+- 사용량 장부가 잠시 잠겨도 추천을 멈추지 않되, 사용자에게 숫자가 빠질 수 있음을 알리고 다음 작업에서 자동 복구할 필요가 있었다.
+- 모델 상태 개수보다 오늘 성공 여부, 무료 요청·토큰 잔량, 실제 초기화 시각을 바로 이해할 수 있게 보여주는 편이 유용하다.
+
+**리스크/롤백 포인트**
+- 사용자 승인에 따라 `data/ai_usage.db`만 새로 만들었으므로 이전 AI 사용 숫자는 초기화됐다. 추천·성과·체결 데이터와 `.env`는 변경하지 않았다.
+- OpenRouter는 UTC 자정, Groq는 응답 헤더의 요청·토큰 초기화 시각을 각각 따른다.
+- 장부 연결이 두 번 실패하면 추천과 AI 설명은 계속하고 같은 장애 경고는 한 통만 보낸다. `/token`은 이때 숫자가 일부 빠질 수 있음을 표시한다.
+- 무료 한도가 소진되면 해당 제공처를 건너뛰고 다음 무료 경로 또는 계산 설명을 사용한다. 추천 알고리즘과 프롬프트는 바꾸지 않았다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q tests/test_ai_usage_reporting.py
+# 25 passed
+py -X utf8 -m pytest -q
+# 248 passed
+py main.py --test
+# 핵심 모듈 점검 완료
+py -X utf8 -m py_compile utils/ai_usage_store.py utils/ai_client.py telegram_bot/bot.py tests/test_ai_usage_reporting.py
+# 통과
+git diff --check
+# 통과
+```
+
+운영 봇을 한 번 재시작해 새 장부에 `ai_daily_usage`, `ai_provider_limits` 두 표만 존재하는 것과 시작 DM, 전체 스케줄 등록, 시작 5초 후 누락 검사가 오류 없이 끝난 것을 확인했다.
+
+**Handoff**
+- **Done**: AI 장부 두 표로 축소, 무료 한도 실제 호출 연결, 직관적인 `/token`, 실제 제공처 `/test`, 장부 장애 재시도·경고·자동 복구를 완료했다.
+- **Not done**: 추천 알고리즘, AI 프롬프트, 추천 DM 문구, V2·V3 기준은 이번 범위에서 변경하지 않았다.
+- **Next top 3**: 다음 `utils` 파일 점검 / `scheduler/jobs.py` 정식 점검 시 남은 중복 제거 / 전체 DM 점검 계속.
+
+---
+
+## 2026-08-25
+
 ### AI 출력 최종 검사 단일화
 
 **변경 파일 목록**
