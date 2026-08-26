@@ -44,6 +44,23 @@ def test_watchlist_uses_exactly_the_recommendations_saved_after_dm(monkeypatch):
     assert set(out) == {"088910", "136480"}
 
 
+def test_watchlist_reads_nxt_market_from_saved_recommendation(monkeypatch):
+    monkeypatch.setattr(
+        "scheduler.state.load_daily_recommendations",
+        lambda: {
+            "2026-06-11": {
+                "items": [
+                    {"stock_code": "005930_AL", "name": "삼성전자", "trading_hours": {"nxt": True}},
+                ]
+            }
+        },
+    )
+
+    out = tracker.build_recommended_sell_watchlist("2026-06-11")
+
+    assert out["005930"]["market_tag"] == "[NXT]"
+
+
 def test_sync_reads_closed_orders_once_and_records_matching_buy_and_sell(monkeypatch):
     monkeypatch.setattr(
         tracker,
@@ -71,7 +88,7 @@ def test_sync_reads_closed_orders_once_and_records_matching_buy_and_sell(monkeyp
     assert calls[0]["to_date"] == date(2026, 6, 12)
     assert out == {"recommendation_days": 1, "orders": 3, "matched": 2, "changed": 2}
     assert {(row["order_id"], row["side"]) for row in recorded} == {("buy-1", "BUY"), ("sell-1", "SELL")}
-    assert all(row["source"] == "toss_order_history" for row in recorded)
+    assert all(row["source"] == "toss" for row in recorded)
 
 
 def test_zero_costs_try_detail_then_use_official_fallback(monkeypatch):
@@ -104,7 +121,7 @@ def test_already_synced_order_skips_detail_and_database_write(monkeypatch):
     monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **_kwargs: [order])
     monkeypatch.setattr("stock.toss_api.get_commissions", lambda: [])
     monkeypatch.setattr("stock.toss_api.get_order", lambda _oid: pytest.fail("이미 반영한 주문은 상세 재조회하지 않음"))
-    monkeypatch.setattr(tracker, "get_execution_by_order_id", lambda *_args: {"rec_date": "2026-06-11", "source": "toss_order_history"})
+    monkeypatch.setattr(tracker, "get_execution_by_order_id", lambda *_args: {"rec_date": "2026-06-11", "source": "toss"})
     monkeypatch.setattr(tracker, "upsert_execution", lambda _row: pytest.fail("이미 반영한 주문은 다시 쓰지 않음"))
 
     out = tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))
@@ -123,6 +140,33 @@ def test_consecutive_recommendations_do_not_steal_previous_sell():
     matched = tracker._candidate_for_order(order, rec_days=[date(2026, 6, 19), date(2026, 6, 22)], watchlists=watchlists)
 
     assert matched[0] == "2026-06-19"
+
+
+def test_recommended_symbol_is_ignored_outside_the_strategy_window():
+    watchlists = {"2026-06-11": {"005930": {"code": "005930"}}}
+    before_recommendation = _closed_order(
+        order_id="early-buy",
+        symbol="005930",
+        side="BUY",
+        filled_at="2026-06-11T14:59:59+09:00",
+    )
+    same_day_sell = _closed_order(
+        order_id="same-day-sell",
+        symbol="005930",
+        side="SELL",
+        filled_at="2026-06-11T19:00:00+09:00",
+    )
+
+    assert tracker._candidate_for_order(
+        before_recommendation,
+        rec_days=[date(2026, 6, 11)],
+        watchlists=watchlists,
+    ) is None
+    assert tracker._candidate_for_order(
+        same_day_sell,
+        rec_days=[date(2026, 6, 11)],
+        watchlists=watchlists,
+    ) is None
 
 
 def test_sync_failure_stays_a_retryable_failure(monkeypatch):

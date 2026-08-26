@@ -1,5 +1,5 @@
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from stock import trade_review
@@ -9,6 +9,7 @@ from stock.trade_review import (
     get_buy_execution_for_recommendation,
     get_sell_execution_for_recommendation,
     normalize_execution,
+    record_manual_sell_for_recommendation,
     record_execution,
     review_sell_execution,
 )
@@ -60,12 +61,11 @@ def test_normalize_execution_accepts_korean_sell_side():
     assert row["price"] == 70100.0
 
 
-def test_normalize_execution_preserves_toss_trace_fields():
+def test_normalize_execution_keeps_only_toss_order_identity():
     row = normalize_execution(
         {
             "rec_date": "2026-06-11",
             "orderId": "ord_123",
-            "trace_status": "FILLED",
             "source": "toss_order_detail",
             "code": "005930",
             "side": "SELL",
@@ -77,8 +77,7 @@ def test_normalize_execution_preserves_toss_trace_fields():
 
     assert row["rec_date"] == "2026-06-11"
     assert row["order_id"] == "ord_123"
-    assert row["trace_status"] == "FILLED"
-    assert row["source"] == "toss_order_detail"
+    assert row["source"] == "toss"
 
 
 def test_review_sell_execution_adds_plan_discipline_summary():
@@ -110,8 +109,7 @@ def test_official_sell_execution_aggregates_multiple_orders(monkeypatch, tmp_pat
         {
             "rec_date": "2026-06-11",
             "order_id": "ord-a",
-            "source": "toss_order_detail",
-            "trace_status": "PARTIAL_FILLED",
+            "source": "toss",
             "code": "030530",
             "name": "원익홀딩스",
             "side": "SELL",
@@ -126,8 +124,7 @@ def test_official_sell_execution_aggregates_multiple_orders(monkeypatch, tmp_pat
         {
             "rec_date": "2026-06-11",
             "order_id": "ord-b",
-            "source": "toss_order_detail",
-            "trace_status": "FILLED",
+            "source": "toss",
             "code": "030530",
             "name": "원익홀딩스",
             "side": "SELL",
@@ -141,8 +138,7 @@ def test_official_sell_execution_aggregates_multiple_orders(monkeypatch, tmp_pat
 
     out = get_sell_execution_for_recommendation("2026-06-11", "030530")
 
-    assert out["source"] == "toss_order_detail"
-    assert out["trace_status"] == "AGGREGATED"
+    assert out["source"] == "toss"
     assert out["qty"] == 20
     assert out["price"] == 29795.0
     assert out["fee"] == 12.0
@@ -160,8 +156,7 @@ def test_official_buy_execution_aggregates_multiple_orders(monkeypatch, tmp_path
         {
             "rec_date": "2026-06-12",
             "order_id": "buy-a",
-            "source": "toss_order_detail",
-            "trace_status": "FILLED",
+            "source": "toss",
             "code": "005290",
             "name": "동진쎄미켐",
             "side": "BUY",
@@ -174,8 +169,7 @@ def test_official_buy_execution_aggregates_multiple_orders(monkeypatch, tmp_path
         {
             "rec_date": "2026-06-12",
             "order_id": "buy-b",
-            "source": "toss_order_detail",
-            "trace_status": "FILLED",
+            "source": "toss",
             "code": "005290",
             "name": "동진쎄미켐",
             "side": "BUY",
@@ -187,8 +181,29 @@ def test_official_buy_execution_aggregates_multiple_orders(monkeypatch, tmp_path
 
     out = get_buy_execution_for_recommendation("2026-06-12", "005290")
 
-    assert out["source"] == "toss_order_detail"
-    assert out["trace_status"] == "AGGREGATED"
+    assert out["source"] == "toss"
     assert out["qty"] == 35
     assert out["price"] == pytest.approx(59914.2857)
     assert out["side"] == "BUY"
+
+
+def test_same_manual_sell_is_stored_only_once(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'trade_review.db'}")
+    monkeypatch.setattr(trade_review, "_get_engine", lambda: engine)
+    monkeypatch.setattr(trade_review, "SessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setattr(trade_review, "_TABLES_READY", False)
+
+    kwargs = {
+        "rec_date": "2026-06-11",
+        "stock_code": "005930",
+        "executed_at": "2026-06-12T09:10:00+09:00",
+        "price": 70000,
+        "qty": 2,
+        "stock_name": "삼성전자",
+    }
+    first = record_manual_sell_for_recommendation(**kwargs)
+    second = record_manual_sell_for_recommendation(**kwargs)
+
+    assert first == second
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM trade_executions")).scalar_one() == 1

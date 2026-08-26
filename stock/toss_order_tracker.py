@@ -67,12 +67,16 @@ def _recommendations_for_rec_date(rec_date: str) -> list[dict]:
     for row in source_rows or []:
         code = _norm_stk_cd(str(row.get("code") or row.get("stock_code") or ""))
         if code:
+            trading_hours = row.get("trading_hours") if isinstance(row.get("trading_hours"), dict) else {}
+            market_tag = str(row.get("market_tag") or row.get("mixed_v2_market") or "")
+            if not market_tag:
+                market_tag = "[NXT]" if trading_hours.get("nxt") else "[KRX]"
             out.append(
                 {
                     **row,
                     "code": code,
                     "name": str(row.get("name") or row.get("stock_name") or code),
-                    "market_tag": str(row.get("market_tag") or "[KRX]"),
+                    "market_tag": market_tag,
                 }
             )
     return out
@@ -222,7 +226,7 @@ def sync_toss_executions_for_rec_dates(
         if (
             previous
             and previous.get("rec_date") == rec_date
-            and previous.get("source") == "toss_order_history"
+            and previous.get("source") == "toss"
         ):
             matched += 1
             continue
@@ -240,9 +244,7 @@ def sync_toss_executions_for_rec_dates(
             {
                 "rec_date": rec_date,
                 "order_id": str(detail.get("orderId") or order.get("orderId") or ""),
-                "trace_status": str(detail.get("status") or order.get("status") or "FILLED"),
-                "source": "toss_order_history",
-                "account": "",
+                "source": "toss",
                 "code": _norm_stk_cd(str(detail.get("symbol") or order.get("symbol") or "")),
                 "name": str(rec.get("name") or ""),
                 "side": str(detail.get("side") or order.get("side") or "").upper(),
@@ -256,7 +258,6 @@ def sync_toss_executions_for_rec_dates(
                     or order.get("orderedAt")
                     or datetime.now(tz=_KST).isoformat(timespec="seconds")
                 ),
-                "memo": "Toss official closed-order execution",
             }
         )
         matched += 1

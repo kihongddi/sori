@@ -45,10 +45,7 @@ class TradeExecution(Base):
     id = Column(Integer, primary_key=True)
     rec_date = Column(Text, default="")
     order_id = Column(Text, default="")
-    trace_status = Column(Text, default="")
     source = Column(Text, default="manual")
-    account = Column(Text, default="")
-    trade_date = Column(Text, nullable=False)
     executed_at = Column(Text, nullable=False)
     stock_code = Column(Text, nullable=False)
     stock_name = Column(Text, default="")
@@ -57,9 +54,6 @@ class TradeExecution(Base):
     price = Column(Float, nullable=False)
     fee = Column(Float, default=0.0)
     tax = Column(Float, default=0.0)
-    memo = Column(Text, default="")
-    raw_json = Column(Text, default="{}")
-    created_at = Column(Text, nullable=False)
 
 
 def _execution_dict(row: TradeExecution) -> dict:
@@ -67,10 +61,7 @@ def _execution_dict(row: TradeExecution) -> dict:
         "id": row.id,
         "rec_date": row.rec_date,
         "order_id": row.order_id or "",
-        "trace_status": row.trace_status or "",
         "source": row.source or "",
-        "account": row.account or "",
-        "trade_date": row.trade_date,
         "executed_at": row.executed_at,
         "stock_code": row.stock_code,
         "stock_name": row.stock_name or "",
@@ -79,8 +70,6 @@ def _execution_dict(row: TradeExecution) -> dict:
         "price": float(row.price or 0),
         "fee": float(row.fee or 0),
         "tax": float(row.tax or 0),
-        "memo": row.memo or "",
-        "raw_json": row.raw_json or "{}",
     }
 
 
@@ -94,15 +83,16 @@ def _ensure_tables() -> None:
         engine = _get_engine()
         Base.metadata.create_all(engine)
         with engine.begin() as conn:
-            cols = conn.execute(text("PRAGMA table_info(trade_executions)")).fetchall()
-            names = {str(c[1]) for c in cols}
-            for col in ("rec_date", "order_id", "trace_status"):
-                if col not in names:
-                    conn.execute(text(f"ALTER TABLE trade_executions ADD COLUMN {col} TEXT DEFAULT ''"))
             conn.execute(
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS ux_trade_execution_order "
                     "ON trade_executions(order_id, stock_code, side) WHERE order_id <> ''"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_trade_execution_recommendation "
+                    "ON trade_executions(rec_date, stock_code, executed_at)"
                 )
             )
         _TABLES_READY = True
@@ -201,13 +191,16 @@ def normalize_execution(payload: dict) -> dict:
     if qty <= 0:
         raise ValueError("체결수량이 없습니다.")
 
+    source = str(payload.get("source") or "manual")
+    if source.startswith("toss_order_"):
+        source = "toss"
+    elif source == "manual_user_confirmed":
+        source = "manual"
+
     return {
         "rec_date": str(payload.get("rec_date") or "")[:10],
         "order_id": str(payload.get("order_id") or payload.get("orderId") or ""),
-        "trace_status": str(payload.get("trace_status") or ""),
-        "source": str(payload.get("source") or "manual"),
-        "account": str(payload.get("account") or ""),
-        "trade_date": str(payload.get("trade_date") or executed_at.date().isoformat()),
+        "source": source,
         "executed_at": executed_at.isoformat(timespec="seconds"),
         "stock_code": code,
         "stock_name": str(payload.get("stock_name") or payload.get("name") or ""),
@@ -216,8 +209,6 @@ def normalize_execution(payload: dict) -> dict:
         "price": price,
         "fee": float(payload.get("fee") or 0),
         "tax": float(payload.get("tax") or 0),
-        "memo": str(payload.get("memo") or ""),
-        "raw_json": "{}",
     }
 
 
@@ -246,10 +237,7 @@ def upsert_execution(payload: dict) -> tuple[int, bool]:
                         setattr(existing, key, value)
                     session.commit()
                     return int(existing.id), True
-            rec = TradeExecution(
-                **row,
-                created_at=datetime.now().isoformat(timespec="seconds"),
-            )
+            rec = TradeExecution(**row)
             session.add(rec)
             session.commit()
             return int(rec.id), True
@@ -286,11 +274,11 @@ def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str)
         )
         if not rows:
             return None
-        priority = {"toss_order_history": 0, "toss_order_detail": 0, "manual_user_confirmed": 1}
+        priority = {"toss": 0, "manual": 1}
         rows.sort(key=lambda r: (priority.get(str(r.source or ""), 9), r.id or 0))
         best_source = str(rows[0].source or "")
         selected = [r for r in rows if str(r.source or "") == best_source]
-        if best_source.startswith("toss_order_") and selected:
+        if best_source == "toss" and selected:
             total_qty = sum(int(r.qty or 0) for r in selected)
             total_amount = sum(float(r.price or 0) * int(r.qty or 0) for r in selected)
             avg_price = (total_amount / total_qty) if total_qty > 0 else float(selected[0].price or 0)
@@ -299,10 +287,7 @@ def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str)
                 "id": latest.id,
                 "rec_date": latest.rec_date,
                 "order_id": ",".join(str(r.order_id or "") for r in selected if r.order_id),
-                "trace_status": "AGGREGATED" if len(selected) > 1 else (latest.trace_status or ""),
                 "source": best_source,
-                "account": latest.account or "",
-                "trade_date": latest.trade_date,
                 "executed_at": latest.executed_at,
                 "stock_code": latest.stock_code,
                 "stock_name": latest.stock_name or "",
@@ -311,8 +296,6 @@ def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str)
                 "price": float(avg_price or 0),
                 "fee": sum(float(r.fee or 0) for r in selected),
                 "tax": sum(float(r.tax or 0) for r in selected),
-                "memo": f"Toss official aggregated {side_s.lower()}s ({len(selected)} orders)",
-                "raw_json": "{}",
             }
 
         return _execution_dict(selected[0])
@@ -338,7 +321,7 @@ def get_execution_rows_for_recommendation(rec_date: str, stock_code: str) -> lis
             .all()
         )
         out = [_execution_dict(row) for row in rows]
-        priority = {"toss_order_history": 0, "toss_order_detail": 0, "manual_user_confirmed": 1}
+        priority = {"toss": 0, "manual": 1}
         out.sort(
             key=lambda x: (
                 priority.get(str(x.get("source") or ""), 9),
@@ -402,7 +385,7 @@ def has_official_sell_execution(rec_date: str, stock_code: str) -> bool:
                 TradeExecution.rec_date == rdate,
                 TradeExecution.stock_code == code,
                 TradeExecution.side == "SELL",
-                TradeExecution.source.like("toss_order_%"),
+                TradeExecution.source == "toss",
             )
             .first()
         )
@@ -420,18 +403,19 @@ def record_manual_sell_for_recommendation(
     stock_name: str = "",
 ) -> int:
     """토스 공식 체결이 조회되지 않을 때 쓰는 사용자 확인 매도 기록."""
+    code = _norm_stk_cd(str(stock_code or ""))
+    manual_order_id = f"manual:{str(rec_date)[:10]}:{code}:{str(executed_at)}:{int(qty)}:{float(price):g}"
     return record_execution(
         {
             "rec_date": rec_date,
-            "source": "manual_user_confirmed",
-            "trace_status": "MANUAL_USER_CONFIRMED",
-            "code": stock_code,
+            "order_id": manual_order_id,
+            "source": "manual",
+            "code": code,
             "name": stock_name,
             "side": "SELL",
             "qty": qty,
             "price": price,
             "executed_at": executed_at,
-            "memo": "토스 공식 체결 미조회: 사용자가 직접 입력함",
         }
     )
 
@@ -500,7 +484,7 @@ def review_sell_execution(
         window_low=morning_window.get("low") or morning_window.get("window_low"),
         entry_price=entry_price,
         market_tag=morning_window.get("market_tag") or "[KRX]",
-        trade_date=row.get("trade_date"),
+        trade_date=row.get("executed_at"),
     )
     discipline = review_trade_discipline(
         row,

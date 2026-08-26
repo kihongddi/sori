@@ -697,10 +697,7 @@ def _aggregate_execution_parts(parts: list[dict], side: str) -> dict | None:
         "id": latest.get("id"),
         "rec_date": latest.get("rec_date") or "",
         "order_id": ",".join(str(p.get("order_id") or "") for p in clean if p.get("order_id")),
-        "trace_status": "MATCHED_OVERNIGHT" if len(clean) == 1 else "MATCHED_OVERNIGHT_AGGREGATED",
         "source": latest.get("source") or "",
-        "account": latest.get("account") or "",
-        "trade_date": latest.get("trade_date"),
         "executed_at": latest.get("executed_at") or "",
         "stock_code": latest.get("stock_code") or "",
         "stock_name": latest.get("stock_name") or "",
@@ -709,8 +706,6 @@ def _aggregate_execution_parts(parts: list[dict], side: str) -> dict | None:
         "price": float(avg_price or 0),
         "fee": sum(_optional_float(p.get("fee")) or 0.0 for p in clean),
         "tax": sum(_optional_float(p.get("tax")) or 0.0 for p in clean),
-        "memo": "Matched overnight execution",
-        "raw_json": "{}",
         "fills": clean,
         "price_is_average": len({(_optional_float(p.get("price")) or 0.0) for p in clean}) > 1,
     }
@@ -933,7 +928,7 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         buy_price = _optional_float(buy_execution.get("price")) or 0.0
         buy_source = str(buy_execution.get("source") or "")
         out["buy_execution"] = buy_execution
-        out["buy_source_label"] = "토스 공식 체결" if buy_source.startswith("toss_order_") else "사용자 직접 입력"
+        out["buy_source_label"] = "토스 공식 체결" if buy_source == "toss" else "사용자 직접 입력"
         out["actual_buy_price"] = buy_price
         out["actual_buy_qty"] = int(buy_execution.get("qty") or 0)
         out["actual_buy_at"] = str(buy_execution.get("executed_at") or "")
@@ -965,7 +960,7 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         out["high_miss_amount"] = round(float(mark_price) - sell_price, 2)
 
     source = str(execution.get("source") or "")
-    source_label = "토스 공식 체결" if source.startswith("toss_order_") else "사용자 직접 입력"
+    source_label = "토스 공식 체결" if source == "toss" else "사용자 직접 입력"
     out["sell_execution"] = execution
     out["sell_source_label"] = source_label
     out["actual_sell_price"] = sell_price

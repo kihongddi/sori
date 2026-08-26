@@ -2,6 +2,49 @@
 
 ---
 
+## 2026-08-27
+
+### 실제 추천 체결 DB 간소화와 과거 연결 오류 정리
+
+**변경 파일 목록**
+- `stock/trade_review.py` - 체결 DB에서 사용하지 않는 상태·계좌·중복 날짜·메모·API 원문·생성시각 열을 없애고, 추천별 조회 색인과 공식·수동 체결 구분만 남겼다. 같은 수동 매도를 다시 입력해도 한 건만 저장한다.
+- `stock/toss_order_tracker.py` - 실제 발송 추천 종목과 전략 시간 안의 주문만 연결하고, 저장된 추천의 NXT 여부를 수수료 계산에 사용한다.
+- `stock/backtest.py` - 간소화된 체결 형식으로 분할 매수·매도를 합산하고 공식 토스 체결을 표시한다.
+- `tests/test_trade_review.py`, `tests/test_toss_order_tracker.py` - 주문 중복 차단, NXT 판정, 추천시간 밖 체결 제외를 직접 검사한다.
+- `AGENTS.md` - 추천 체결 반영 범위를 현재 코드와 맞췄다.
+
+**변경 이유 (왜)**
+- 과거 토스 API 원문 480건이 약 454KB를 차지했지만 현재 계산에는 전혀 쓰이지 않았다.
+- 예전 추적기는 추천 종목의 다음날 추가매수와 추천 당일 매도까지 같은 추천 성과에 붙여 실제 오버나이트 매매와 섞었다.
+- `account`는 전체 482건이 비어 있었고, 체결 상태·거래일·메모·생성시각도 계산과 DM에서 사용하지 않았다.
+- 과거 수수료와 세금이 대부분 0이라 보고서를 읽을 때마다 같은 공식 비용을 다시 계산했다.
+
+**리스크/롤백 포인트**
+- 수정 전 DB는 프로그램 밖 `C:\Users\k1203\AppData\Local\Temp\sori-trade-review-before-opt-20260827.db`에 복구용으로 보관했다.
+- 482건 중 추천시간 밖 체결 154건과 발송 추천이 아닌 동우팜투테이블 매도 1건을 제외했다. 남은 327건은 모두 실제 발송 추천 종목과 허용 시간에 일치한다.
+- 서로 다른 주문번호를 가진 정상 분할체결은 중복으로 보지 않고 전부 보존했다. 주문번호 중복은 0건이며 분할체결이 있는 추천 32건도 유지했다.
+- 과거 325건의 빈 비용은 해당 추천의 KRX·NXT 구분과 공식 수수료·매도세율로 채웠다. 소액 2건은 원 단위 수수료가 1원 미만이라 0원이고, 모든 매도세금은 기록돼 있다.
+- DB는 708KB에서 128KB로 줄었고 무결성 검사는 정상이다. `.env`, 추천 원본, `backtest.db`는 수정하지 않았다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q tests/test_trade_review.py tests/test_toss_order_tracker.py tests/test_backtest_rec_date_stats.py
+# 48 passed
+py -X utf8 -m pytest -q
+# 266 passed
+py -X utf8 main.py --test
+# 핵심 점검 완료
+py -m py_compile stock/trade_review.py stock/toss_order_tracker.py stock/backtest.py tests/test_trade_review.py tests/test_toss_order_tracker.py
+# 통과
+git diff --check
+# 통과
+```
+
+**Handoff**
+- **Done**: 추천 전용 체결 필터, 잘못 연결된 과거 체결 정리, 분할체결 보존, 주문 중복 차단, 비용 채움, API 원문과 미사용 열 제거를 완료했다.
+- **Not done**: 같은 종목을 추천시간 안에 사용자가 별도 판단으로 거래한 경우에는 시스템이 매매 의도까지 구별할 수 없다.
+- **Next top 3**: 간소화된 `trade_review.db` 내용을 사용자와 확인 / `data` 폴더 다음 파일 점검 / `stock/backtest.py` 성과 산식 사용자 확정.
+
 ## 2026-08-26
 
 ### 토스 체결 조회·정오 복기·전체 순수익률 계산 최적화
