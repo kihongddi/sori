@@ -298,7 +298,8 @@ def test_get_outcome_stats_by_rec_date_range_substr_datetime_rec_date(monkeypatc
 
     out = bt.get_outcome_stats_by_rec_date_range("2026-03-01", "2026-03-31")
     assert out["total"] == 1
-    assert out["wins"] == 1
+    assert out["wins"] == 0
+    assert out["losses"] == 1  # 가격 +0.1%라도 비용을 빼면 손실
 
 
 def test_report_uses_mark_price_when_stored_return_is_missing(monkeypatch):
@@ -334,7 +335,7 @@ def test_report_uses_mark_price_when_stored_return_is_missing(monkeypatch):
     )
 
     assert "승 1 | 패 0" in report
-    assert "동진쎄미켐 | 진입가 58,700→64,000 (+9.0%) [승]" in report
+    assert "동진쎄미켐 | 진입가 58,700→64,000 (+8.8%) [승]" in report
     assert "(+0.0%) [패]" not in report
 
 
@@ -403,7 +404,7 @@ def test_actual_trade_report_uses_buy_sell_prices(monkeypatch):
     assert "패: 1종목" in report
     assert "보류: 0종목" in report
     assert "매수 11,000원 → 매도 10,500원" in report
-    assert "수익률 -4.5% / 패" in report
+    assert "수익률 -4.8% / 패" in report
     assert "평가고가" not in report
     assert "(+20.0%) [승]" not in report
 
@@ -886,7 +887,8 @@ def test_feedback_actual_return_uses_official_buy_price(monkeypatch):
 
     assert out["actual_buy_price"] == 11000
     assert out["actual_sell_price"] == 10500
-    assert out["actual_return_pct"] == -4.55
+    assert out["actual_return_pct"] == -4.76
+    assert out["actual_return_pct"] == out["actual_net_return_pct"]
     assert out["outcome"] == "패"
     assert out["buy_vs_recommend_pct"] == 10.0
 
@@ -932,10 +934,10 @@ def test_feedback_estimates_domestic_sell_tax_when_toss_returns_zero(monkeypatch
     assert out["actual_gross_return_pct"] == 0.12
     assert out["actual_sell_tax"] == 68144.0
     assert out["actual_sell_tax_estimated"] is True
-    assert out["actual_return_pct"] == 0.12
-    assert out["actual_net_return_pct"] == -0.08
-    assert out["actual_net_profit_amount"] == -27824.0
-    assert out["outcome"] == "승"
+    assert out["actual_return_pct"] == -0.11
+    assert out["actual_net_return_pct"] == -0.11
+    assert out["actual_net_profit_amount"] == -38038.0
+    assert out["outcome"] == "패"
 
 
 def test_feedback_actual_return_uses_net_proceeds_after_fee_and_tax(monkeypatch):
@@ -977,11 +979,11 @@ def test_feedback_actual_return_uses_net_proceeds_after_fee_and_tax(monkeypatch)
     )
 
     assert out["actual_gross_return_pct"] == 0.12
-    assert out["actual_return_pct"] == 0.12
-    assert out["actual_net_return_pct"] == -0.03
-    assert out["actual_net_profit_amount"] == -10789.0
-    assert out["actual_sell_proceeds_amount"] == 34021307.0
-    assert out["outcome"] == "승"
+    assert out["actual_return_pct"] == -0.06
+    assert out["actual_net_return_pct"] == -0.06
+    assert out["actual_net_profit_amount"] == -21003.0
+    assert out["actual_sell_proceeds_amount"] == 34016197.0
+    assert out["outcome"] == "패"
 
 
 def test_feedback_matches_overnight_lot_instead_of_averaging_all_toss_orders(monkeypatch, tmp_path):
@@ -1035,8 +1037,25 @@ def test_feedback_matches_overnight_lot_instead_of_averaging_all_toss_orders(mon
     assert out["actual_sell_price"] == 50400
     assert out["actual_sell_qty"] == 124
     assert out["actual_sell_at"] == "2026-07-02T09:00:26+09:00"
-    assert out["actual_return_pct"] == -2.33
+    assert out["actual_return_pct"] == -2.55
     assert out["outcome"] == "패"
+
+
+def test_overnight_pair_combines_every_partial_sell_until_original_buy_is_closed():
+    rows = [
+        {"id": 1, "side": "BUY", "qty": 10, "price": 10000, "fee": 0, "tax": 0, "executed_at": "2026-07-01T15:10:00+09:00"},
+        {"id": 2, "side": "SELL", "qty": 4, "price": 10100, "fee": 0, "tax": 0, "executed_at": "2026-07-02T09:00:00+09:00"},
+        {"id": 3, "side": "SELL", "qty": 6, "price": 10200, "fee": 0, "tax": 0, "executed_at": "2026-07-02T09:01:00+09:00"},
+        {"id": 4, "side": "BUY", "qty": 5, "price": 9900, "fee": 0, "tax": 0, "executed_at": "2026-07-02T09:02:00+09:00"},
+        {"id": 5, "side": "SELL", "qty": 5, "price": 10300, "fee": 0, "tax": 0, "executed_at": "2026-07-02T09:03:00+09:00"},
+    ]
+
+    buy, sell = bt._match_overnight_execution_pair(rows, "2026-07-01", "2026-07-02")
+
+    assert buy["qty"] == 10
+    assert sell["qty"] == 10
+    assert sell["price"] == 10160.0
+    assert len(sell["fills"]) == 2
 
 
 def test_feedback_marks_loss_when_stop_touched_before_actual_sell(monkeypatch):
@@ -1077,7 +1096,7 @@ def test_feedback_marks_loss_when_stop_touched_before_actual_sell(monkeypatch):
         }
     )
 
-    assert out["actual_return_pct"] == 2.0
+    assert out["actual_return_pct"] == 1.77
     assert out["stop_touched_before_sell"] is True
     assert out["outcome"] == "패"
 
@@ -1120,7 +1139,7 @@ def test_feedback_keeps_win_when_actual_sell_precedes_stop_touch(monkeypatch):
         }
     )
 
-    assert out["actual_return_pct"] == 2.0
+    assert out["actual_return_pct"] == 1.77
     assert out["stop_touched_before_sell"] is False
     assert out["outcome"] == "승"
 

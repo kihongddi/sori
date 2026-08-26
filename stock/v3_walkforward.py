@@ -21,6 +21,8 @@ from typing import Any, Callable
 
 import pandas as pd
 
+from stock.trade_review import estimated_domestic_net_return_pct
+
 
 AXES = ("trend", "liquidity", "entry", "stability", "source")
 SOURCE_PRIORITY = ("leader", "pullback", "cooldown", "large_value", "momentum")
@@ -40,7 +42,7 @@ class V3WalkforwardConfig:
     max_regular_picks: int = 3
     regular_pick_options: tuple[int, ...] = (1, 2, 3)
     minimum_daily_picks: int = 1
-    friction_pct: float = 0.30
+    friction_pct: float | None = None
     anomaly_abs_return_pct: float = 30.0
     weight_step: int = 20
     regular_thresholds: tuple[float, ...] = (60.0, 65.0, 70.0, 75.0, 80.0, 85.0)
@@ -608,7 +610,16 @@ def evaluate_v3_policy(
     per_day_returns: dict[str, list[float]] = defaultdict(list)
     row_returns: list[float] = []
     for item in evaluated:
-        net = _safe_float(item.get("next_open_return_pct")) - config.friction_pct
+        gross = _safe_float(item.get("next_open_return_pct"))
+        net = (
+            gross - float(config.friction_pct)
+            if config.friction_pct is not None
+            else estimated_domestic_net_return_pct(
+                gross,
+                market_tag=item.get("market_tag") or "[KRX]",
+                trade_date=item.get("eval_date"),
+            )
+        )
         row_returns.append(net)
         per_day_returns[str(item["rec_date"])].append(net)
     daily_returns = [sum(per_day_returns[day]) / len(per_day_returns[day]) for day in sorted(per_day_returns)]
@@ -873,7 +884,11 @@ def render_v3_walkforward_markdown(payload: dict, dataset_summary: dict) -> str:
         f"- 사용 종목: {dataset_summary.get('usable_codes', 0):,} / {dataset_summary.get('input_codes', 0):,}",
         f"- +2% 미만 후보: {dataset_summary.get('under_2pct_share_pct', 0):.2f}% · 보합/하락 후보: {dataset_summary.get('non_positive_share_pct', 0):.2f}%",
         f"- 첫 가격 단절 의심: {dataset_summary.get('price_gap_anomaly_count', 0):,}건",
-        f"- 비용 가정: {payload['config']['friction_pct']:.2f}%",
+        (
+            f"- 추가 비교 비용: {float(payload['config']['friction_pct']):.2f}%"
+            if payload["config"].get("friction_pct") is not None
+            else "- 비용: 토스 국내주식 수수료와 매도세금 차감"
+        ),
         "- 최종시험 구간은 점수 선택에 사용하지 않음",
         "",
         "## 선택된 V3 연구 정책",

@@ -20,6 +20,7 @@ import pandas as pd
 from stock.backtest import _eval_t1_prices_for_rec, _next_weekday, _result_outcome
 from stock.data import _norm_stk_cd, get_ohlcv_as_of
 from stock.screener import screen_stocks
+from stock.trade_review import estimated_domestic_net_return_pct
 from scheduler.state import load_daily_recommendations
 from utils.market_calendar import is_market_day
 
@@ -486,7 +487,13 @@ def simulate_trading_day(
                 }
             )
             continue
-        oc = ev.get("outcome") or _result_outcome(ev.get("t1_return"), ev.get("hit_stop"))
+        gross_return = float(ev.get("t1_return") or 0)
+        net_return = estimated_domestic_net_return_pct(
+            gross_return,
+            market_tag=ev.get("market_tag") or "[KRX]",
+            trade_date=eval_d,
+        )
+        oc = _result_outcome(net_return, ev.get("hit_stop"))
         detail = {
             "eval_date": eval_d.isoformat(),
             "pick_snapshot": raw_pick,
@@ -508,7 +515,8 @@ def simulate_trading_day(
                 "bucket": str(item.get("bucket") or ""),
                 "source": src,
                 "outcome": oc,
-                "return_pct": float(ev.get("t1_return") or 0),
+                "gross_return_pct": gross_return,
+                "return_pct": net_return,
                 "hit_stop": int(ev.get("hit_stop") or 0),
                 "detail": detail,
             }
@@ -682,12 +690,18 @@ def _close_trade_metrics_for_row(row: dict) -> dict | None:
     morning_high = float(t1_eval.get("t1_high") or eval_bar["high"])
     morning_low = float(t1_eval.get("t1_low") or eval_bar["low"])
 
-    open_return = _pct(next_open, entry_close)
+    gross_open_return = _pct(next_open, entry_close)
+    open_return = estimated_domestic_net_return_pct(
+        gross_open_return,
+        market_tag="[KRX]",
+        trade_date=eval_d,
+    )
     high_potential = _pct(morning_high, entry_close)
     low_risk = _pct(morning_low, entry_close)
     return {
         "entry_close": round(entry_close, 4),
         "next_open": round(next_open, 4),
+        "next_open_gross_return_pct": round(gross_open_return, 4),
         "next_open_return_pct": round(open_return, 4),
         "morning_high": round(morning_high, 4),
         "morning_low": round(morning_low, 4),

@@ -41,9 +41,9 @@ def test_primary_metric_uses_first_price_not_optimistic_window_mark():
 
     audit = audit_v3_dataset(payload)
 
-    assert audit["return_distortion"]["primary_clean"]["avg_pct"] == 0.0
-    assert audit["return_distortion"]["optimistic_window_clean"]["avg_pct"] == 5.0
-    assert audit["return_distortion"]["avg_optimistic_minus_primary_pct"] == 5.0
+    assert audit["return_distortion"]["primary_clean"]["avg_pct"] == -0.23
+    assert audit["return_distortion"]["optimistic_window_clean"]["avg_pct"] == 4.7585
+    assert audit["return_distortion"]["avg_optimistic_minus_primary_pct"] == 4.9885
 
 
 def test_friction_is_applied_before_daily_equal_weight_metrics():
@@ -58,8 +58,8 @@ def test_friction_is_applied_before_daily_equal_weight_metrics():
     audit = audit_v3_dataset(payload)
     scenario = audit["friction_scenarios"]["friction_0.30pct"]
 
-    assert scenario["row_level"]["avg_pct"] == 0.0333
-    assert scenario["daily_equal_weight"]["avg_pct"] == 0.2
+    assert scenario["row_level"]["avg_pct"] == -0.1974
+    assert scenario["daily_equal_weight"]["avg_pct"] == -0.0311
     assert scenario["daily_equal_weight"]["win_rate_pct"] == 50.0
 
 

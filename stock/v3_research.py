@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from stock.trade_review import estimated_domestic_net_return_pct
+
 
 @dataclass(frozen=True)
 class V3AuditConfig:
@@ -40,6 +42,17 @@ def _number(value: Any) -> float | None:
 
 def _round(value: float, digits: int = 4) -> float:
     return round(float(value), digits)
+
+
+def _row_net_return(row: dict, return_field: str, *, extra_cost_pct: float = 0.0) -> float | None:
+    gross = _number(row.get(return_field))
+    if gross is None:
+        return None
+    return estimated_domestic_net_return_pct(
+        gross,
+        market_tag=row.get("market_tag") or "[KRX]",
+        trade_date=row.get("eval_date") or row.get("rec_date"),
+    ) - float(extra_cost_pct)
 
 
 def _percentile(values: list[float], percentile: float) -> float:
@@ -107,12 +120,11 @@ def _strategy_summary(rows: list[dict], *, return_field: str, friction_pct: floa
     adjusted: list[float] = []
     per_day: dict[str, list[float]] = defaultdict(list)
     for row in rows:
-        value = _number(row.get(return_field))
+        value = _row_net_return(row, return_field, extra_cost_pct=friction_pct)
         if value is None:
             continue
-        net = value - friction_pct
-        adjusted.append(net)
-        per_day[str(row["rec_date"])].append(net)
+        adjusted.append(value)
+        per_day[str(row["rec_date"])].append(value)
 
     daily_values = [sum(per_day[d]) / len(per_day[d]) for d in sorted(per_day)]
     row_summary = _return_summary(adjusted)
@@ -158,11 +170,12 @@ def _bin_summary(
     result: list[dict] = []
     for label, low, high in bins:
         values = [
-            float(row[return_field])
+            float(value)
             for row in rows
+            for value in [_row_net_return(row, return_field)]
             if _number(row.get(field)) is not None
             and low <= float(row[field]) < high
-            and _number(row.get(return_field)) is not None
+            and value is not None
         ]
         result.append({"label": label, **_return_summary(values)})
     return result
@@ -227,10 +240,10 @@ def audit_v3_dataset(payload: dict, config: V3AuditConfig | None = None) -> dict
         split_stats[name] = {
             "date_range": [split_dates[0], split_dates[-1]] if split_dates else [],
             "day_count": len(split_dates),
-            "metrics_at_0_30pct_friction": _strategy_summary(
+            "metrics_after_official_costs": _strategy_summary(
                 split_rows,
                 return_field=config.primary_return_field,
-                friction_pct=0.30,
+                friction_pct=0.0,
             ),
         }
 
@@ -242,12 +255,12 @@ def audit_v3_dataset(payload: dict, config: V3AuditConfig | None = None) -> dict
         )
         for friction in config.friction_scenarios_pct
     }
-    primary_clean = [float(row[config.primary_return_field]) for row in clean_rows]
-    primary_valid = [float(row[config.primary_return_field]) for row in valid_rows]
+    primary_clean = [value for row in clean_rows if (value := _row_net_return(row, config.primary_return_field)) is not None]
+    primary_valid = [value for row in valid_rows if (value := _row_net_return(row, config.primary_return_field)) is not None]
     comparison_clean = [
-        float(row[config.comparison_return_field])
+        value
         for row in clean_rows
-        if _number(row.get(config.comparison_return_field)) is not None
+        if (value := _row_net_return(row, config.comparison_return_field)) is not None
     ]
     dataset_summary = payload.get("dataset_summary") or {}
     expected_days = int(dataset_summary.get("trading_days") or len(dates))
@@ -332,7 +345,7 @@ def audit_v3_dataset(payload: dict, config: V3AuditConfig | None = None) -> dict
         },
         "v3_metric_contract": {
             "primary": "추천일 종가 대비 다음 거래일 첫 실제 매도 가능 가격 수익률",
-            "cost_rule": "0.00/0.15/0.30/0.50% 비용 가정을 별도 표기하고 원수익과 섞지 않음",
+            "cost_rule": "토스 국내주식 수수료·매도세금을 먼저 차감하고 0.00/0.15/0.30/0.50% 추가 비용을 별도 비교",
             "portfolio_rule": "같은 날 추천은 동일 비중으로 묶어 일별 수익률을 계산",
             "robustness": ["중앙값", "5% 절사평균", "수익 거래 비율", "최악 5% 평균", "최대 낙폭"],
             "anti_leakage": "시간순 train/validation/test 분리; test는 최종 1회 확인용",
@@ -391,11 +404,11 @@ def render_v3_audit_markdown(audit: dict) -> str:
             f"| 기존 09~10시 평가값 | {optimistic['count']:,} | {optimistic['avg_pct']:+.3f}% | {optimistic['median_pct']:+.3f}% | {optimistic['trimmed_mean_5pct']:+.3f}% | {optimistic['win_rate_pct']:.2f}% |",
             f"| 기존 평가값 - 첫 가격 평균 차이 |  | {distortion['avg_optimistic_minus_primary_pct']:+.3f}%p |  |  |  |",
             "",
-            "## 매매비용 가정별 전체 후보군 건강검사",
+            "## 공식 비용 차감 후 추가 비용별 전체 후보군 건강검사",
             "",
             "> 아래 값은 매일 저장된 모든 후보를 같은 비중으로 샀다는 가정이다. V2 또는 V3 추천 전략의 수익률이 아니다.",
             "",
-            "| 왕복 비용 가정 | 거래일 | 일평균 | 일중앙값 | 양수 일수 비율 | 누적 복리 | 최대 낙폭 |",
+            "| 추가 비용 | 거래일 | 일평균 | 일중앙값 | 양수 일수 비율 | 누적 복리 | 최대 낙폭 |",
             "|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )

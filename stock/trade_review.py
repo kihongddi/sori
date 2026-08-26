@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import json
 import logging
-from datetime import datetime
+import threading
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +16,21 @@ logger = logging.getLogger("sori.stock.trade_review")
 
 Base = declarative_base()
 
+_DB_PATH = Path(__file__).parent.parent / "data" / "trade_review.db"
+_ENGINE = create_engine(f"sqlite:///{_DB_PATH}")
+_TABLE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
+_TABLES_READY = False
+_KRX_COMMISSION_RATE = 0.00015
+_NXT_COMMISSION_RATE = 0.00014
+_SELL_TAX_2026_RATE = 0.002
+_SELL_TAX_2025_RATE = 0.0015
+_SELL_TAX_2026_START = date(2026, 1, 1)
+
 
 def _get_engine():
-    db_path = Path(__file__).parent.parent / "data" / "trade_review.db"
-    db_path.parent.mkdir(exist_ok=True)
-    return create_engine(f"sqlite:///{db_path}")
+    _DB_PATH.parent.mkdir(exist_ok=True)
+    return _ENGINE
 
 
 SessionLocal = sessionmaker(bind=_get_engine())
@@ -52,15 +62,98 @@ class TradeExecution(Base):
     created_at = Column(Text, nullable=False)
 
 
+def _execution_dict(row: TradeExecution) -> dict:
+    return {
+        "id": row.id,
+        "rec_date": row.rec_date,
+        "order_id": row.order_id or "",
+        "trace_status": row.trace_status or "",
+        "source": row.source or "",
+        "account": row.account or "",
+        "trade_date": row.trade_date,
+        "executed_at": row.executed_at,
+        "stock_code": row.stock_code,
+        "stock_name": row.stock_name or "",
+        "side": row.side,
+        "qty": int(row.qty or 0),
+        "price": float(row.price or 0),
+        "fee": float(row.fee or 0),
+        "tax": float(row.tax or 0),
+        "memo": row.memo or "",
+        "raw_json": row.raw_json or "{}",
+    }
+
+
 def _ensure_tables() -> None:
-    engine = _get_engine()
-    Base.metadata.create_all(engine)
-    with engine.begin() as conn:
-        cols = conn.execute(text("PRAGMA table_info(trade_executions)")).fetchall()
-        names = {str(c[1]) for c in cols}
-        for col in ("rec_date", "order_id", "trace_status"):
-            if col not in names:
-                conn.execute(text(f"ALTER TABLE trade_executions ADD COLUMN {col} TEXT DEFAULT ''"))
+    global _TABLES_READY
+    if _TABLES_READY:
+        return
+    with _TABLE_LOCK:
+        if _TABLES_READY:
+            return
+        engine = _get_engine()
+        Base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            cols = conn.execute(text("PRAGMA table_info(trade_executions)")).fetchall()
+            names = {str(c[1]) for c in cols}
+            for col in ("rec_date", "order_id", "trace_status"):
+                if col not in names:
+                    conn.execute(text(f"ALTER TABLE trade_executions ADD COLUMN {col} TEXT DEFAULT ''"))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_trade_execution_order "
+                    "ON trade_executions(order_id, stock_code, side) WHERE order_id <> ''"
+                )
+            )
+        _TABLES_READY = True
+
+
+def domestic_commission_rate(market_tag: object = "[KRX]") -> float:
+    return _NXT_COMMISSION_RATE if "NXT" in str(market_tag or "").upper() else _KRX_COMMISSION_RATE
+
+
+def domestic_sell_tax_rate(trade_date: date | datetime | str | None = None) -> float:
+    if isinstance(trade_date, datetime):
+        day = trade_date.date()
+    elif isinstance(trade_date, date):
+        day = trade_date
+    else:
+        try:
+            day = date.fromisoformat(str(trade_date or "")[:10])
+        except ValueError:
+            day = datetime.now().date()
+    return _SELL_TAX_2026_RATE if day >= _SELL_TAX_2026_START else _SELL_TAX_2025_RATE
+
+
+def estimated_domestic_costs(
+    *,
+    gross_amount: float,
+    side: str,
+    market_tag: object = "[KRX]",
+    trade_date: date | datetime | str | None = None,
+    commission_rate: float | None = None,
+) -> tuple[float, float]:
+    """토스 실비가 0/누락일 때 공식 국내 수수료·매도세금을 원 단위로 계산한다."""
+    gross = max(0.0, float(gross_amount or 0.0))
+    rate = domestic_commission_rate(market_tag) if commission_rate is None else max(0.0, float(commission_rate))
+    fee = float(int(gross * rate))
+    tax = float(int(gross * domestic_sell_tax_rate(trade_date))) if str(side).upper() == "SELL" else 0.0
+    return fee, tax
+
+
+def estimated_domestic_net_return_pct(
+    gross_return_pct: float,
+    *,
+    market_tag: object = "[KRX]",
+    trade_date: date | datetime | str | None = None,
+) -> float:
+    """가격 수익률을 공식 국내 왕복 수수료·매도세금 차감 수익률로 바꾼다."""
+    entry = 100.0
+    exit_amount = entry * (1.0 + float(gross_return_pct or 0.0) / 100.0)
+    rate = domestic_commission_rate(market_tag)
+    buy_cost = entry * (1.0 + rate)
+    sell_proceeds = exit_amount * (1.0 - rate - domestic_sell_tax_rate(trade_date))
+    return round((sell_proceeds - buy_cost) / buy_cost * 100.0, 4)
 
 
 def normalize_side(side: str) -> str:
@@ -124,44 +217,52 @@ def normalize_execution(payload: dict) -> dict:
         "fee": float(payload.get("fee") or 0),
         "tax": float(payload.get("tax") or 0),
         "memo": str(payload.get("memo") or ""),
-        "raw_json": json.dumps(payload, ensure_ascii=False, default=str),
+        "raw_json": "{}",
     }
 
 
-def record_execution(payload: dict) -> int:
-    """실제 체결 기록 1건을 저장하고 row id를 반환한다."""
+def upsert_execution(payload: dict) -> tuple[int, bool]:
+    """실제 체결 한 건을 저장하고 (행 번호, 실제 변경 여부)를 반환한다."""
     _ensure_tables()
     row = normalize_execution(payload)
-    session = SessionLocal()
-    try:
-        if row.get("order_id"):
-            existing = (
-                session.query(TradeExecution)
-                .filter(
-                    TradeExecution.order_id == row["order_id"],
-                    TradeExecution.stock_code == row["stock_code"],
-                    TradeExecution.side == row["side"],
+    with _WRITE_LOCK:
+        session = SessionLocal()
+        try:
+            if row.get("order_id"):
+                existing = (
+                    session.query(TradeExecution)
+                    .filter(
+                        TradeExecution.order_id == row["order_id"],
+                        TradeExecution.stock_code == row["stock_code"],
+                        TradeExecution.side == row["side"],
+                    )
+                    .first()
                 )
-                .first()
+                if existing:
+                    changed = any(getattr(existing, key) != value for key, value in row.items())
+                    if not changed:
+                        return int(existing.id), False
+                    for key, value in row.items():
+                        setattr(existing, key, value)
+                    session.commit()
+                    return int(existing.id), True
+            rec = TradeExecution(
+                **row,
+                created_at=datetime.now().isoformat(timespec="seconds"),
             )
-            if existing:
-                for key, value in row.items():
-                    setattr(existing, key, value)
-                existing.created_at = datetime.now().isoformat(timespec="seconds")
-                session.commit()
-                return int(existing.id)
-        rec = TradeExecution(
-            **row,
-            created_at=datetime.now().isoformat(timespec="seconds"),
-        )
-        session.add(rec)
-        session.commit()
-        return int(rec.id)
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
+            session.add(rec)
+            session.commit()
+            return int(rec.id), True
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+
+def record_execution(payload: dict) -> int:
+    """호환용 공개 함수. 실제 체결 기록 행 번호를 반환한다."""
+    return upsert_execution(payload)[0]
 
 
 def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str) -> dict | None:
@@ -185,14 +286,11 @@ def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str)
         )
         if not rows:
             return None
-        priority = {
-            "toss_order_detail": 0,
-            "manual_user_confirmed": 1,
-        }
+        priority = {"toss_order_history": 0, "toss_order_detail": 0, "manual_user_confirmed": 1}
         rows.sort(key=lambda r: (priority.get(str(r.source or ""), 9), r.id or 0))
         best_source = str(rows[0].source or "")
         selected = [r for r in rows if str(r.source or "") == best_source]
-        if best_source == "toss_order_detail" and selected:
+        if best_source.startswith("toss_order_") and selected:
             total_qty = sum(int(r.qty or 0) for r in selected)
             total_amount = sum(float(r.price or 0) * int(r.qty or 0) for r in selected)
             avg_price = (total_amount / total_qty) if total_qty > 0 else float(selected[0].price or 0)
@@ -217,26 +315,7 @@ def _get_execution_for_recommendation(rec_date: str, stock_code: str, side: str)
                 "raw_json": "{}",
             }
 
-        r = selected[0]
-        return {
-            "id": r.id,
-            "rec_date": r.rec_date,
-            "order_id": r.order_id or "",
-            "trace_status": r.trace_status or "",
-            "source": r.source or "",
-            "account": r.account or "",
-            "trade_date": r.trade_date,
-            "executed_at": r.executed_at,
-            "stock_code": r.stock_code,
-            "stock_name": r.stock_name or "",
-            "side": r.side,
-            "qty": int(r.qty or 0),
-            "price": float(r.price or 0),
-            "fee": float(r.fee or 0),
-            "tax": float(r.tax or 0),
-            "memo": r.memo or "",
-            "raw_json": r.raw_json or "{}",
-        }
+        return _execution_dict(selected[0])
     finally:
         session.close()
 
@@ -258,30 +337,8 @@ def get_execution_rows_for_recommendation(rec_date: str, stock_code: str) -> lis
             )
             .all()
         )
-        out: list[dict] = []
-        for r in rows:
-            out.append(
-                {
-                    "id": r.id,
-                    "rec_date": r.rec_date,
-                    "order_id": r.order_id or "",
-                    "trace_status": r.trace_status or "",
-                    "source": r.source or "",
-                    "account": r.account or "",
-                    "trade_date": r.trade_date,
-                    "executed_at": r.executed_at,
-                    "stock_code": r.stock_code,
-                    "stock_name": r.stock_name or "",
-                    "side": r.side,
-                    "qty": int(r.qty or 0),
-                    "price": float(r.price or 0),
-                    "fee": float(r.fee or 0),
-                    "tax": float(r.tax or 0),
-                    "memo": r.memo or "",
-                    "raw_json": r.raw_json or "{}",
-                }
-            )
-        priority = {"toss_order_detail": 0, "manual_user_confirmed": 1}
+        out = [_execution_dict(row) for row in rows]
+        priority = {"toss_order_history": 0, "toss_order_detail": 0, "manual_user_confirmed": 1}
         out.sort(
             key=lambda x: (
                 priority.get(str(x.get("source") or ""), 9),
@@ -293,6 +350,30 @@ def get_execution_rows_for_recommendation(rec_date: str, stock_code: str) -> lis
         selected = [x for x in out if str(x.get("source") or "") == best_source]
         selected.sort(key=lambda x: (str(x.get("executed_at") or ""), int(x.get("id") or 0)))
         return selected
+    finally:
+        session.close()
+
+
+def get_execution_by_order_id(order_id: str, stock_code: str, side: str) -> dict | None:
+    """이미 반영한 토스 주문인지 한 번 확인해 반복 상세 조회를 막는다."""
+    oid = str(order_id or "").strip()
+    code = _norm_stk_cd(str(stock_code or ""))
+    side_s = normalize_side(side)
+    if not oid or not code:
+        return None
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        row = (
+            session.query(TradeExecution)
+            .filter(
+                TradeExecution.order_id == oid,
+                TradeExecution.stock_code == code,
+                TradeExecution.side == side_s,
+            )
+            .first()
+        )
+        return _execution_dict(row) if row else None
     finally:
         session.close()
 
@@ -321,7 +402,7 @@ def has_official_sell_execution(rec_date: str, stock_code: str) -> bool:
                 TradeExecution.rec_date == rdate,
                 TradeExecution.stock_code == code,
                 TradeExecution.side == "SELL",
-                TradeExecution.source == "toss_order_detail",
+                TradeExecution.source.like("toss_order_%"),
             )
             .first()
         )
@@ -338,19 +419,19 @@ def record_manual_sell_for_recommendation(
     qty: int,
     stock_name: str = "",
 ) -> int:
-    """자동 추적 실패 시에만 쓰는 사용자 확인 매도 기록."""
+    """토스 공식 체결이 조회되지 않을 때 쓰는 사용자 확인 매도 기록."""
     return record_execution(
         {
             "rec_date": rec_date,
             "source": "manual_user_confirmed",
-            "trace_status": "MANUAL_AFTER_AUTO_TRACE_FAILED",
+            "trace_status": "MANUAL_USER_CONFIRMED",
             "code": stock_code,
             "name": stock_name,
             "side": "SELL",
             "qty": qty,
             "price": price,
             "executed_at": executed_at,
-            "memo": "자동 매도 추적 실패: 사용자가 직접 입력함",
+            "memo": "토스 공식 체결 미조회: 사용자가 직접 입력함",
         }
     )
 
@@ -361,6 +442,8 @@ def calculate_sell_quality(
     window_high: float,
     window_low: float,
     entry_price: float | None = None,
+    market_tag: object = "[KRX]",
+    trade_date: date | datetime | str | None = None,
 ) -> dict:
     """
     09~10시 매도 품질 계산.
@@ -389,7 +472,16 @@ def calculate_sell_quality(
     if entry_price:
         entry = float(entry_price)
         if entry > 0:
-            out["return_pct"] = round((sell - entry) / entry * 100, 2)
+            gross_return = (sell - entry) / entry * 100
+            out["gross_return_pct"] = round(gross_return, 2)
+            out["return_pct"] = round(
+                estimated_domestic_net_return_pct(
+                    gross_return,
+                    market_tag=market_tag,
+                    trade_date=trade_date,
+                ),
+                2,
+            )
     return out
 
 
@@ -407,6 +499,8 @@ def review_sell_execution(
         window_high=morning_window.get("high") or morning_window.get("window_high"),
         window_low=morning_window.get("low") or morning_window.get("window_low"),
         entry_price=entry_price,
+        market_tag=morning_window.get("market_tag") or "[KRX]",
+        trade_date=row.get("trade_date"),
     )
     discipline = review_trade_discipline(
         row,

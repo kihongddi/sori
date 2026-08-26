@@ -276,7 +276,7 @@ def test_run_backtest_comparison_adds_close_trade_metrics(monkeypatch):
 
     assert out["existing_t1"]["trade_count"] == 1
     assert out["close_to_next_open"]["trade_count"] == 1
-    assert out["close_to_next_open"]["avg_return_pct"] == 4.0
+    assert out["close_to_next_open"]["avg_return_pct"] == 3.7608
     assert out["close_to_next_open"]["hit_3pct_rate_pct"] == 100.0
 
 

@@ -17,7 +17,8 @@ _FILTER_AUDIT_PATH = _DATA_DIR / "filter_audit.json"
 _WEEKLY_REPORT_STATE_PATH = _DATA_DIR / "weekly_report_state.json"
 _JOB_STATE_PATH = _DATA_DIR / "job_state.json"
 _RETIRED_ITEM_FIELDS = {"news_issues", "news_summary", "news_count", "ai_verdict", "ai_hold_reason"}
-_SESSION_JOB_STATE: dict[str, str] = {}
+_SESSION_JOB_STATE: dict[str, object] = {}
+_PENDING_NOON_KEY = "pending_noon_feedback"
 
 
 def _load_json(path: Path, label: str) -> dict:
@@ -169,3 +170,61 @@ def record_job_run(job_name: str, now: datetime | None = None) -> bool:
     state[job_name] = completed_at
     _SESSION_JOB_STATE[job_name] = completed_at
     return _save_json(_JOB_STATE_PATH, state, f"job_state.json 기록 ({job_name})")
+
+
+def load_pending_noon_feedback() -> list[dict]:
+    rows = load_job_state().get(_PENDING_NOON_KEY) or []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for row in rows:
+        if isinstance(row, str):
+            row = {"rec_date": row, "alerted": False}
+        if isinstance(row, dict) and str(row.get("rec_date") or ""):
+            out.append(dict(row))
+    return sorted(out, key=lambda row: str(row.get("rec_date") or ""))
+
+
+def save_pending_noon_feedback(rows: list[dict]) -> bool:
+    state = load_job_state()
+    cleaned = sorted(
+        [dict(row) for row in rows if isinstance(row, dict) and str(row.get("rec_date") or "")],
+        key=lambda row: str(row.get("rec_date") or ""),
+    )
+    state[_PENDING_NOON_KEY] = cleaned
+    _SESSION_JOB_STATE[_PENDING_NOON_KEY] = cleaned
+    return _save_json(_JOB_STATE_PATH, state, "job_state.json 정오 피드백 대기 기록")
+
+
+def add_pending_noon_feedback(rec_date: str) -> dict:
+    key = str(rec_date or "")[:10]
+    rows = load_pending_noon_feedback()
+    for row in rows:
+        if row.get("rec_date") == key:
+            return row
+    row = {"rec_date": key, "alerted": False}
+    rows.append(row)
+    if not save_pending_noon_feedback(rows):
+        raise OSError("정오 피드백 대기 상태를 저장하지 못했습니다.")
+    return row
+
+
+def update_pending_noon_feedback(rec_date: str, **changes) -> bool:
+    rows = load_pending_noon_feedback()
+    key = str(rec_date or "")[:10]
+    for row in rows:
+        if row.get("rec_date") == key:
+            row.update(changes)
+            return save_pending_noon_feedback(rows)
+    return False
+
+
+def complete_pending_noon_feedback(rec_date: str) -> bool:
+    key = str(rec_date or "")[:10]
+    rows = [row for row in load_pending_noon_feedback() if row.get("rec_date") != key]
+    state = load_job_state()
+    state[_PENDING_NOON_KEY] = rows
+    if not _save_json(_JOB_STATE_PATH, state, "job_state.json 정오 피드백 완료 기록"):
+        return False
+    _SESSION_JOB_STATE[_PENDING_NOON_KEY] = rows
+    return True

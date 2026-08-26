@@ -15,6 +15,7 @@ from stock.backtest import _get_t1_intraday_window
 from stock.data import _norm_stk_cd, get_price_at_kst_hhmm, is_nxt_eligible
 from stock.screener import screen_stocks
 from stock.strict_intraday import StrictIntradayUnavailable, get_strict_t1_intraday_window
+from stock.trade_review import estimated_domestic_net_return_pct
 from stock.theme_diversify import theme_diversify_penalty, theme_key
 from stock.walkforward_daily_swing import (
     build_momentum_candidates_for_date,
@@ -869,8 +870,22 @@ def _performance_for_pick(code: str, rec_date: date, market_tag: str, entry: flo
         _PICK_PERFORMANCE_CACHE[cache_key] = out
         return dict(out)
 
-    return_pct = round((sell_price - entry) / entry * 100.0, 4)
-    open_return_pct = round((start_price - entry) / entry * 100.0, 4) if start_price > 0 else None
+    gross_return_pct = round((sell_price - entry) / entry * 100.0, 4)
+    gross_open_return_pct = round((start_price - entry) / entry * 100.0, 4) if start_price > 0 else None
+    return_pct = estimated_domestic_net_return_pct(
+        gross_return_pct,
+        market_tag=market_tag,
+        trade_date=eval_date,
+    )
+    open_return_pct = (
+        estimated_domestic_net_return_pct(
+            gross_open_return_pct,
+            market_tag=market_tag,
+            trade_date=eval_date,
+        )
+        if gross_open_return_pct is not None
+        else None
+    )
     max_pct = round((window_high - entry) / entry * 100.0, 4)
     min_pct = round((window_low - entry) / entry * 100.0, 4)
     out = {
@@ -884,7 +899,9 @@ def _performance_for_pick(code: str, rec_date: date, market_tag: str, entry: flo
         "window_volume": float(window.get("window_volume") or 0.0),
         "sell_window_volume": float(window.get("sell_window_volume") or 0.0),
         "return_pct": return_pct,
+        "gross_return_pct": gross_return_pct,
         "open_return_pct": open_return_pct,
+        "gross_open_return_pct": gross_open_return_pct,
         "open_outcome": "승" if open_return_pct is not None and open_return_pct > 0 else "패" if open_return_pct is not None else "보류",
         "max_pct": max_pct,
         "min_pct": min_pct,

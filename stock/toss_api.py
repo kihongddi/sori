@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -192,14 +193,22 @@ def _request(
                 raise TossApiError("Toss accountSeq is required for account/order API.")
             headers["X-Tossinvest-Account"] = str(seq)
 
-        resp = requests.request(
-            method.upper(),
-            url,
-            params=params or None,
-            json=json_body,
-            headers=headers,
-            timeout=timeout,
-        )
+        try:
+            resp = requests.request(
+                method.upper(),
+                url,
+                params=params or None,
+                json=json_body,
+                headers=headers,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            if attempt < max_attempts - 1:
+                wait_s = min(10.0, 2**attempt) + random.uniform(0.05, 0.25)
+                logger.warning("Toss 통신 실패; %.2f초 후 재시도 (%s %s)", wait_s, method, _mask_path(path))
+                time.sleep(wait_s)
+                continue
+            raise TossApiError(f"Toss API network error: {type(exc).__name__}") from exc
         try:
             body = resp.json()
         except Exception:
@@ -219,7 +228,13 @@ def _request(
                 wait_s = max(0.25, min(10.0, float(wait)))
             except (TypeError, ValueError):
                 wait_s = min(10.0, 1.0 * (2 ** attempt))
+            wait_s += random.uniform(0.05, 0.25)
             logger.warning("Toss rate limit; retrying in %.2fs (%s %s)", wait_s, method, _mask_path(path))
+            time.sleep(wait_s)
+            continue
+        if resp.status_code >= 500 and attempt < max_attempts - 1:
+            wait_s = min(10.0, 2**attempt) + random.uniform(0.05, 0.25)
+            logger.warning("Toss 서버 오류 %s; %.2f초 후 재시도", resp.status_code, wait_s)
             time.sleep(wait_s)
             continue
         break
@@ -545,6 +560,7 @@ def iter_orders(
     """Return all order rows, following CLOSED pagination when supported."""
     rows: list[dict] = []
     cursor: str | None = None
+    seen_cursors: set[str] = set()
     status_s = str(status or "OPEN").upper()
     while True:
         result = get_orders(
@@ -559,9 +575,11 @@ def iter_orders(
         rows.extend(x for x in (chunk or []) if isinstance(x, dict))
         if status_s == "OPEN":
             break
-        cursor = str(result.get("nextCursor") or "") if isinstance(result, dict) else ""
-        if not cursor or not bool(result.get("hasNext")):
+        next_cursor = str(result.get("nextCursor") or "") if isinstance(result, dict) else ""
+        if not next_cursor or next_cursor in seen_cursors or not bool(result.get("hasNext")):
             break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
     return rows
 
 

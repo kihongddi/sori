@@ -27,6 +27,7 @@ from sqlalchemy.orm import declarative_base
 from pathlib import Path
 
 from stock.data import _norm_stk_cd
+from stock.trade_review import estimated_domestic_costs, estimated_domestic_net_return_pct
 from utils.market_calendar import is_market_day
 
 Base = declarative_base()
@@ -43,7 +44,6 @@ logger = logging.getLogger("sori.stock.backtest")
 _KST = pytz.timezone("Asia/Seoul")
 _DAILY_RECOMM_PATH = Path(__file__).parent.parent / "data" / "daily_recommendations.json"
 _FILTER_AUDIT_PATH = Path(__file__).parent.parent / "data" / "filter_audit.json"
-_DOMESTIC_SELL_TAX_2026_EFFECTIVE_DATE = date(2025, 12, 29)
 
 SessionLocal = sessionmaker(bind=_get_engine())
 
@@ -535,6 +535,13 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         eval_date_s = _next_weekday(date.fromisoformat(str(rec.rec_date)[:10])).isoformat()
     except Exception:
         eval_date_s = ""
+    market_tag = _market_tag_from_trading_hours_json(rec.trading_hours_json, rec.stock_code)
+    gross_return = _optional_float(rec.t1_return_pct)
+    net_return = (
+        estimated_domestic_net_return_pct(gross_return, market_tag=market_tag, trade_date=eval_date_s)
+        if gross_return is not None
+        else None
+    )
     result = {
         "code": code_disp,
         "name": rec.stock_name,
@@ -545,11 +552,12 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         "t1_marks": rec.t1_marks_price,
         "t1_marks_hhmm": (rec.t1_marks_hhmm or "").strip(),
         "t1_marks_note": t1m,
-        "outcome": _result_outcome(rec.t1_return_pct, rec.t1_hit_stop),
+        "outcome": _result_outcome(net_return, rec.t1_hit_stop),
         "t1_high": rec.t1_high,
         "t1_low": rec.t1_low,
         "t1_close": rec.t1_close,
-        "return_pct": rec.t1_return_pct,
+        "gross_return_pct": gross_return,
+        "return_pct": net_return,
         "max_pct": rec.t1_max_pct,
         "min_pct": min_pct,
         "hit_target1": rec.t1_hit_target1,
@@ -568,9 +576,7 @@ def _recommendation_to_feedback_result_dict(rec: Recommendation) -> dict:
         "stock_diff": rec.stock_diff,
         "rec_date": rec.rec_date,
         "eval_date": eval_date_s,
-        "market_tag": _market_tag_from_trading_hours_json(
-            rec.trading_hours_json, rec.stock_code
-        ),
+        "market_tag": market_tag,
         "eval_window": rec.t1_eval_window,
         "window_volume": rec.t1_window_volume,
         "sell_window_volume": rec.t1_sell_window_volume,
@@ -761,33 +767,22 @@ def _match_overnight_execution_pair(rows: list[dict], rec_date_value: object, ev
             remaining_sell -= matched_qty
             if int(lot["remaining"]) <= 0:
                 lots.pop(0)
-        if sell_parts:
+        overnight_lot_left = any(
+            int(lot.get("remaining") or 0) > 0 and lot.get("buy_dt") < eval_start
+            for lot in lots
+        )
+        if sell_parts and not overnight_lot_left:
             break
 
     return _aggregate_execution_parts(buy_parts, "BUY"), _aggregate_execution_parts(sell_parts, "SELL")
 
 
-def _domestic_sell_tax_rate(executed_at: object) -> float:
-    dt = _parse_kst_datetime(executed_at)
-    sell_date = dt.date() if dt else _kst_today()
-    if sell_date >= _DOMESTIC_SELL_TAX_2026_EFFECTIVE_DATE:
-        return 0.002
-    return 0.0015
-
-
-def _estimated_missing_sell_tax(sell_execution: dict | None, sell_gross: float, current_tax: float) -> tuple[float, bool]:
-    if current_tax > 0 or sell_gross <= 0:
-        return current_tax, False
-    execution = sell_execution or {}
-    if str(execution.get("source") or "") != "toss_order_detail":
-        return current_tax, False
-    if str(execution.get("side") or "SELL").upper() != "SELL":
-        return current_tax, False
-    estimated = int(sell_gross * _domestic_sell_tax_rate(execution.get("executed_at")))
-    return float(estimated), estimated > 0
-
-
-def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dict | None) -> dict:
+def _actual_execution_net_result(
+    buy_execution: dict | None,
+    sell_execution: dict | None,
+    *,
+    market_tag: object = "[KRX]",
+) -> dict:
     buy_price = _optional_float((buy_execution or {}).get("price")) or 0.0
     sell_price = _optional_float((sell_execution or {}).get("price")) or 0.0
     buy_qty = _execution_qty(buy_execution)
@@ -820,7 +815,27 @@ def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dic
     buy_tax = _execution_cost_piece(buy_execution, "tax", buy_qty, matched_qty)
     sell_fee = _execution_cost_piece(sell_execution, "fee", sell_qty, matched_qty)
     sell_tax = _execution_cost_piece(sell_execution, "tax", sell_qty, matched_qty)
-    sell_tax, sell_tax_estimated = _estimated_missing_sell_tax(sell_execution, sell_gross, sell_tax)
+    costs_estimated = False
+    if buy_fee <= 0:
+        buy_fee, _ = estimated_domestic_costs(
+            gross_amount=buy_gross,
+            side="BUY",
+            market_tag=market_tag,
+            trade_date=(buy_execution or {}).get("executed_at"),
+        )
+        costs_estimated = True
+    if sell_fee <= 0 or sell_tax <= 0:
+        estimated_fee, estimated_tax = estimated_domestic_costs(
+            gross_amount=sell_gross,
+            side="SELL",
+            market_tag=market_tag,
+            trade_date=(sell_execution or {}).get("executed_at"),
+        )
+        if sell_fee <= 0:
+            sell_fee = estimated_fee
+        if sell_tax <= 0:
+            sell_tax = estimated_tax
+        costs_estimated = True
     buy_cost = buy_gross + buy_fee + buy_tax
     sell_proceeds = sell_gross - sell_fee - sell_tax
     net_profit = sell_proceeds - buy_cost
@@ -839,8 +854,8 @@ def _actual_execution_net_result(buy_execution: dict | None, sell_execution: dic
         "actual_sell_fee": round(sell_fee, 2),
         "actual_sell_tax": round(sell_tax, 2),
         "actual_sell_proceeds_amount": round(sell_proceeds, 2),
-        "actual_sell_tax_estimated": sell_tax_estimated,
-        "actual_trade_cost_estimated": sell_tax_estimated,
+        "actual_sell_tax_estimated": costs_estimated,
+        "actual_trade_cost_estimated": costs_estimated,
     }
 
 
@@ -918,7 +933,7 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         buy_price = _optional_float(buy_execution.get("price")) or 0.0
         buy_source = str(buy_execution.get("source") or "")
         out["buy_execution"] = buy_execution
-        out["buy_source_label"] = "토스 공식 체결" if buy_source == "toss_order_detail" else "사용자 직접 입력"
+        out["buy_source_label"] = "토스 공식 체결" if buy_source.startswith("toss_order_") else "사용자 직접 입력"
         out["actual_buy_price"] = buy_price
         out["actual_buy_qty"] = int(buy_execution.get("qty") or 0)
         out["actual_buy_at"] = str(buy_execution.get("executed_at") or "")
@@ -939,14 +954,18 @@ def _attach_sell_execution_to_feedback(result: dict) -> dict:
         return out
 
     sell_price = _optional_float(execution.get("price")) or 0.0
-    net_result = _actual_execution_net_result(buy_execution, execution)
-    actual_return = net_result.get("actual_gross_return_pct")
+    net_result = _actual_execution_net_result(
+        buy_execution,
+        execution,
+        market_tag=out.get("market_tag") or "[KRX]",
+    )
+    actual_return = net_result.get("actual_net_return_pct")
     if mark_price and sell_price > 0:
         out["high_miss_pct"] = round((float(mark_price) - sell_price) / float(mark_price) * 100, 2)
         out["high_miss_amount"] = round(float(mark_price) - sell_price, 2)
 
     source = str(execution.get("source") or "")
-    source_label = "토스 공식 체결" if source == "toss_order_detail" else "사용자 직접 입력"
+    source_label = "토스 공식 체결" if source.startswith("toss_order_") else "사용자 직접 입력"
     out["sell_execution"] = execution
     out["sell_source_label"] = source_label
     out["actual_sell_price"] = sell_price
@@ -1006,6 +1025,23 @@ def get_evaluated_feedback_results_for_rec_date(rec_date_iso: str) -> list[dict]
     except Exception as e:
         logger.error("get_evaluated_feedback_results_for_rec_date 실패: %s", e)
         return []
+    finally:
+        session.close()
+
+
+def get_feedback_data_status(rec_date_iso: str) -> str:
+    """정오 보고 대상이 없음·가격 대기·완료 중 어느 상태인지 구분한다."""
+    target = str(rec_date_iso or "")[:10]
+    sync_recommendations_from_json_for_date(target)
+    _ensure_tables()
+    session = SessionLocal()
+    try:
+        rows = session.query(Recommendation).filter(Recommendation.rec_date == target).all()
+        json_codes = _json_code_set_for_rec_date(target)
+        rows = [row for row in rows if _feedback_row_allowed(row, json_codes)]
+        if not rows:
+            return "no_recommendations"
+        return "ready" if all(int(row.evaluated or 0) == 1 for row in rows) else "pending_prices"
     finally:
         session.close()
 
@@ -1437,15 +1473,26 @@ def _result_outcome(return_pct: float | None, hit_stop: int | None) -> str:
 
 
 def _row_backtest_return_pct(row) -> float | None:
-    """추천 백테스트용 수익률. 저장값이 비었으면 표시 고가로 보정 계산한다."""
+    """DB의 가격 수익률을 공식 비용 차감 수익률로 바꿔 반환한다."""
     ret = _optional_float(getattr(row, "t1_return_pct", None))
-    if ret is not None:
-        return ret
-    entry = _optional_float(getattr(row, "entry_price", None))
-    mark = _optional_float(getattr(row, "t1_marks_price", None))
-    if entry is None or mark is None or entry <= 0 or mark <= 0:
-        return None
-    return round((mark - entry) / entry * 100, 2)
+    if ret is None:
+        entry = _optional_float(getattr(row, "entry_price", None))
+        mark = _optional_float(getattr(row, "t1_marks_price", None))
+        if entry is None or mark is None or entry <= 0 or mark <= 0:
+            return None
+        ret = (mark - entry) / entry * 100
+    market_tag = _market_tag_from_trading_hours_json(
+        getattr(row, "trading_hours_json", None),
+        getattr(row, "stock_code", ""),
+    )
+    try:
+        eval_date = next_market_day(date.fromisoformat(str(getattr(row, "rec_date", ""))[:10]))
+    except Exception:
+        eval_date = None
+    return round(
+        estimated_domestic_net_return_pct(ret, market_tag=market_tag, trade_date=eval_date),
+        2,
+    )
 
 
 def _row_backtest_outcome(row) -> str:
@@ -1592,6 +1639,16 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                 rec.evaluated = 1
                 rec.evaluated_at = datetime.now(timezone.utc).isoformat()
 
+                gross_t1_return = _optional_float(out.get("t1_return"))
+                net_t1_return = (
+                    estimated_domestic_net_return_pct(
+                        gross_t1_return,
+                        market_tag=out.get("market_tag") or "[KRX]",
+                        trade_date=out.get("eval_date"),
+                    )
+                    if gross_t1_return is not None
+                    else None
+                )
                 result = {
                     "code": rec.stock_code,
                     "name": rec.stock_name,
@@ -1602,11 +1659,12 @@ def evaluate_pending_for_rec_date(rec_date_iso: str) -> list[dict]:
                     "t1_marks": out["mark_price"],
                     "t1_marks_hhmm": f"{out['mh']:02d}:{out['mmc']:02d}",
                     "t1_marks_note": out["mnote"],
-                    "outcome": out.get("outcome", _result_outcome(out.get("t1_return"), out.get("hit_stop"))),
+                    "outcome": _result_outcome(net_t1_return, out.get("hit_stop")),
                     "t1_high": out["t1_high"],
                     "t1_low": out["t1_low"],
                     "t1_close": out["t1_close"],
-                    "return_pct": out["t1_return"],
+                    "gross_return_pct": gross_t1_return,
+                    "return_pct": net_t1_return,
                     "max_pct": out["t1_max"],
                     "min_pct": out["t1_min"],
                     "hit_target1": out["hit_t1"],
@@ -1805,10 +1863,10 @@ def generate_learning_report(results: list[dict]) -> str | None:
 
     win_rate_s = f"{wins/scored*100:.0f}%" if scored else "0%"
     prompt = f"""아래는 어제 SORI 오버나이트 스윙 추천의 실제 매매 복기 결과이다.
-승패와 수익률은 실제 매수·매도 체결가 기준이다. 실제 매도 전 -5% 터치가 있으면 패로 본다. +3%/-5% 터치는 09:00~10:00 구간 참고 지표다.
+승패와 실제 순수익률은 실제 매수·매도 체결가에서 수수료·세금을 뺀 기준이다. 실제 매도 전 -5% 터치가 있으면 패로 본다. +3%/-5% 터치는 09:00~10:00 구간 참고 지표다.
 
 ## 성적 요약
-전체 {total}건 | 승 {wins} | 패 {losses} | 보류 {holds} | 승률 {win_rate_s} | 평균 실제수익률 {avg_ret:+.2f}% | -5% 터치 {stop_touches}건
+전체 {total}건 | 승 {wins} | 패 {losses} | 보류 {holds} | 승률 {win_rate_s} | 평균 실제 순수익률 {avg_ret:+.2f}% | -5% 터치 {stop_touches}건
 
 ## 종목별 상세 (스크리너 데이터 포함)
 {chr(10).join(stock_details)}
@@ -2239,21 +2297,6 @@ def _chart_review_lines(r: dict) -> list[str]:
     return lines[:6]
 
 
-def _trace_failure_label(reason: str) -> str:
-    text = str(reason or "")
-    if "not configured" in text:
-        return "토스 API 키 미설정으로 주문 조회 불가"
-    if "closed-not-supported" in text or "unsupported" in text:
-        return "토스 닫힌 주문 조회 미지원/실패로 확인 불가"
-    if "query had errors" in text or "query failed" in text:
-        return "토스 주문 조회 오류로 확인 불가"
-    if "OPEN or CLOSED" in text:
-        return "토스 OPEN/CLOSED 주문에서 orderId 미포착"
-    if text:
-        return text[:80]
-    return "자동 매도 추적 실패"
-
-
 def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
     """12:00 피드백: 종목 1개당 메시지 1개."""
     reports: list[str] = []
@@ -2290,16 +2333,8 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
         manual_hint = ""
         trace_line = ""
         if not r.get("actual_sell_price"):
-            try:
-                from stock.toss_order_tracker import get_trace_state_for_symbol
-
-                trace_state = get_trace_state_for_symbol(str(r.get("rec_date") or "")[:10], str(r.get("code") or ""))
-                if trace_state.get("status") == "AUTO_TRACE_FAILED":
-                    trace_line = f"- 매도 조회 상태: {_html(_trace_failure_label(trace_state.get('reason', '')))}"
-                    manual_hint = f"- 보정 입력: /sell {idx} HHMM 가격 수량"
-            except Exception:
-                manual_hint = ""
-                trace_line = ""
+            trace_line = "- 매도 조회 상태: 토스 조회 완료 / 매도 체결 없음"
+            manual_hint = f"- 직접 입력: /sell {idx} HHMM 가격 수량"
         diff_line = (
             f"- 고가 대비 차이: {float(r.get('high_miss_amount') or 0):+,.0f}원 / {-float(r.get('high_miss_pct') or 0):+.2f}%"
             if r.get("high_miss_pct") is not None
@@ -2325,7 +2360,7 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             sell_line,
             trace_line,
             manual_hint,
-            f"- 실제 수익률(가격 기준): {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
+            f"- 실제 순수익률(수수료·세금 차감): {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
             net_profit_line,
             stop_order_line,
             diff_line,
@@ -2606,7 +2641,7 @@ def _build_actual_trade_report(
         f"패: {losses}종목",
         f"보류: {holds}종목",
         f"승률: {win_rate:.0f}%",
-        f"평균 실제 수익률: {avg_return:+.2f}%",
+        f"평균 실제 순수익률: {avg_return:+.2f}%",
         f"+3% 목표 도달: {hit_t1}종목 ({hit_t1/total*100:.0f}%)",
         f"-5% 손절선 도달: {hit_stop}종목 ({hit_stop/total*100:.0f}%)",
     ]
@@ -2696,11 +2731,11 @@ def get_report_for_period(
 
         lines = [
             f"📊 <b>{_html(title)}</b>\n",
-            "기준: 수익률/승패는 T+1 평가구간 고가(NXT 08:00~08:10, KRX 09:00~09:10), -5% 터치는 10시까지 리스크 참고\n",
+            "기준: 수익률/승패는 T+1 평가구간 고가에서 수수료·세금을 뺀 값, -5% 터치는 10시까지 리스크 참고\n",
             f"대상 기간: {since_date.isoformat()} ~ {until_date.isoformat()}",
             f"조회 기준시각: {as_of_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}",
             f"전체 {total}건 | 승 {wins} | 패 {losses}" + (f" | 보류 {holds}" if holds else "") + f" | 승률 {win_rate:.0f}%",
-            f"평균 수익률: {avg_return:+.2f}%",
+            f"평균 순수익률: {avg_return:+.2f}%",
             f"+3% 목표 도달: {hit_t1}건 ({hit_t1/total*100:.0f}%)",
             f"-5% 손절 터치: {hit_stop}건 ({hit_stop/total*100:.0f}%)",
         ]
@@ -2898,11 +2933,11 @@ def _calc_adaptive_from_rows(rows: list) -> dict:
     if len(rows) < 4:
         return {"flow": 1.0, "quant": 1.0, "theme": 1.0, "sample": len(rows)}
 
-    wins = [r for r in rows if (r.t1_return_pct or 0) > 0]
-    losses = [r for r in rows if (r.t1_return_pct or 0) <= 0]
+    wins = [r for r in rows if (_row_backtest_return_pct(r) or 0) > 0]
+    losses = [r for r in rows if (_row_backtest_return_pct(r) or 0) <= 0]
     if not wins or not losses:
         # 한쪽 결과만 있는 구간도 학습 가능하도록, 수익률 순위 상/하위 반반으로 의사 라벨링.
-        ranked = sorted(rows, key=lambda x: float(x.t1_return_pct or 0), reverse=True)
+        ranked = sorted(rows, key=lambda x: float(_row_backtest_return_pct(x) or 0), reverse=True)
         mid = max(1, len(ranked) // 2)
         wins = ranked[:mid]
         losses = ranked[mid:]

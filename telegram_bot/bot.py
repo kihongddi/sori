@@ -596,18 +596,23 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /sell 1 0907 72100 3
     /sell 005930 2026-06-12 08:07 72100 3
-    자동 orderId 추적 실패 때만 쓰는 수동 매도 보정 입력.
+    토스 종료 주문 조회 후에도 매도가 없을 때만 쓰는 수동 보정 입력.
     """
     if not await _check_command_cooldown(update, "/sell", _DEFAULT_COMMAND_COOLDOWN_SEC):
         return
     args = list(context.args or [])
     if len(args) not in (4, 5):
         try:
-            from stock.toss_order_tracker import get_manual_sell_candidates
+            from stock.backtest import previous_market_day
+            from stock.toss_order_tracker import get_manual_sell_candidates, sync_toss_executions_for_rec_date
 
-            candidates = get_manual_sell_candidates(_sell_trade_day_from_update(update).date())
-        except Exception:
-            candidates = []
+            trade_day = _sell_trade_day_from_update(update).date()
+            rec_date = previous_market_day(trade_day).isoformat()
+            await asyncio.to_thread(sync_toss_executions_for_rec_date, rec_date, trade_date=trade_day)
+            candidates = await asyncio.to_thread(get_manual_sell_candidates, trade_day)
+        except Exception as exc:
+            await update.message.reply_text(f"토스 실제 체결 조회에 실패했습니다. 잠시 후 다시 시도해 주세요. ({type(exc).__name__})")
+            return
         await update.message.reply_text(_sell_usage_text(candidates))
         return
 
@@ -630,8 +635,8 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        from stock.backtest import get_recommendations_by_date, previous_market_day
-        from stock.toss_order_tracker import get_manual_sell_candidates, get_trace_state_for_symbol
+        from stock.backtest import previous_market_day
+        from stock.toss_order_tracker import get_manual_sell_candidates, sync_toss_executions_for_rec_date
         from stock.trade_review import (
             get_sell_execution_for_recommendation,
             has_official_sell_execution,
@@ -639,12 +644,12 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         rec_date = previous_market_day(sell_dt.date()).isoformat()
-        recs = get_recommendations_by_date(datetime.fromisoformat(rec_date).date())
+        await asyncio.to_thread(sync_toss_executions_for_rec_date, rec_date, trade_date=sell_dt.date())
+        candidates = get_manual_sell_candidates(sell_dt.date())
         rec_map = {
             _base_stock_code(str(r.get("code") or r.get("stock_code") or "")): r
-            for r in recs
+            for r in candidates
         }
-        candidates = get_manual_sell_candidates(sell_dt.date())
         if _is_korean_stock_code(code_token):
             code = _base_stock_code(code_token)
         else:
@@ -662,14 +667,6 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if code not in rec_map:
             await update.message.reply_text(
                 f"거부: {code}는 직전 추천 거래일 {rec_date} 추천 종목이 아닙니다."
-            )
-            return
-        trace_state = get_trace_state_for_symbol(rec_date, code)
-        if trace_state.get("status") != "AUTO_TRACE_FAILED":
-            await update.message.reply_text(
-                f"거부: {code}는 아직 AUTO_TRACE_FAILED 상태가 아닙니다. "
-                "수동 입력은 자동 추적 실패 종목에만 허용합니다.\n"
-                + _sell_usage_text(candidates)
             )
             return
         if has_official_sell_execution(rec_date, code):
@@ -693,15 +690,15 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             qty=qty,
         )
         warning = (
-            "⚠️ <b>자동 매도 추적 실패: 사용자가 직접 입력함</b>\n"
+            "⚠️ <b>공식 매도 체결 미조회: 사용자가 직접 입력함</b>\n"
             f"- 추천일: {rec_date}\n"
             f"- 종목: {html.escape(str(rec_map[code].get('name') or code), quote=False)} ({code})\n"
             f"- 입력 매도: {sell_dt.strftime('%Y-%m-%d %H:%M')} / {price:,.0f}원 / {qty}주\n"
-            "- 점검 후보: 추적 주기, 토스 OPEN 주문 응답, 시장가 즉시체결 여부"
+            "- 토스 종료 주문을 다시 확인한 뒤에도 체결이 없어 수동 기록했습니다."
         )
         send_message(warning)
         await update.message.reply_text(
-            f"저장 완료(row {row_id}). 이 입력은 정상 흐름이 아니라 자동 추적 실패 보정으로 기록됐습니다."
+            f"저장 완료(row {row_id}). 토스 공식 체결이 없는 종목의 사용자 확인 기록으로 저장했습니다."
         )
     except Exception as e:
         await update.message.reply_text(f"❌ /sell 저장 실패: {e}")

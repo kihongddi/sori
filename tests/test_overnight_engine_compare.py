@@ -127,7 +127,7 @@ def test_evaluate_pick_reuses_performance_cache(monkeypatch):
 
     assert calls["strict"] == 1
     assert first["status"] == "evaluated"
-    assert second["return_pct"] == 5.0
+    assert second["return_pct"] == 4.7585
 
 
 def test_mixed_grid_param_sets_have_weight_and_threshold_variants():

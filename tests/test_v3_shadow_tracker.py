@@ -119,7 +119,7 @@ def test_shadow_day_uses_first_price_and_cost_for_every_group(tmp_path, monkeypa
     )
 
     assert result["status"] == "complete"
-    assert result["groups"]["v2_selected"]["avg_net_return_pct"] == 0.7
+    assert result["groups"]["v2_selected"]["avg_net_return_pct"] == 0.7677
     assert result["groups"]["v3_score_only"]["picks"][0]["first_price"] == 101.0
     assert len(calls) == 1
 

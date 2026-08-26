@@ -4,6 +4,52 @@
 
 ## 2026-08-26
 
+### 토스 체결 조회·정오 복기·전체 순수익률 계산 최적화
+
+**변경 파일 목록**
+- `stock/toss_order_tracker.py`, `stock/toss_api.py`, `stock/trade_review.py` - 20초 반복 조회와 JSON 이중 장부를 없애고, 토스 종료 주문 전체를 한 번 조회해 실제 변경 체결만 저장한다. 통신 오류 재시도, 페이지 중복 방지, 공식 수수료·세금 보정과 연속 추천일 체결 연결도 정리했다.
+- `scheduler/jobs.py`, `scheduler/state.py` - 12시 토스 조회가 실패하면 보고를 완료하지 않고 10분마다 재시도한다. 가격 자료나 DM 전송이 늦어도 남은 단계부터 이어 보내며, 주간 보고 전 누락 체결을 보충한다.
+- `stock/backtest.py`, `stock/v3_shadow_tracker.py`, `stock/v3_walkforward.py`, `stock/v3_research.py`, `stock/walkforward_daily_swing.py`, `stock/overnight_engine_compare.py` - V2·V3·실제매매·워크포워드의 승패, 평균, 중앙값, 누적 수익률과 낙폭을 모두 수수료·매도세금 차감 기준으로 통일했다.
+- `telegram_bot/bot.py` - `/sell` 실행 전에 토스 체결을 한 번 새로 확인하고, 실제 발송 추천 중 공식 매도가 없는 종목만 사용자 입력을 허용한다.
+- `AGENTS.md`, 관련 테스트 - 현재 운영 방식과 검증 기준을 맞췄다.
+- `data/toss_order_traces.json`, `data/toss_order_traces_review.md` - 사용 경로를 제거한 뒤 삭제했다.
+
+**변경 이유 (왜)**
+- 같은 완료 주문을 20초마다 다시 읽고 DB와 JSON 양쪽에 반복 저장해 API·디스크·로그를 낭비했다.
+- 토스 조회 실패를 매도 없음처럼 처리하면 실제 거래를 빼고 12시 보고를 만들 수 있었다.
+- 실제 보고는 가격 차이인 총수익률을 사용하면서 별도 칸에만 비용 차감값을 두어 승패와 주간 숫자가 실제 손익보다 높았다.
+- 같은 종목이 연속 거래일 추천되면 다음 거래일 오전 매도가 그날 오후 추천에 붙을 수 있었고, 분할 매도 첫 건만 잡는 경로도 있었다.
+
+**리스크/롤백 포인트**
+- 정상일 토스 종료 주문 조회는 12시 직전 한 번이다. 실패하면 한 번만 알리고, 성공할 때까지 기존 10분 누락 복구가 이어진다.
+- 비용은 토스 응답값을 우선하고, 0 또는 누락이면 주문 상세를 한 번 확인한 뒤 공식 국내주식 비용으로 계산한다. KRX 수수료 0.015%, NXT 0.014%, 2026년 매도세 0.20%를 적용한다.
+- 장중 +3%·-5% 도달 여부는 가격 위험 참고값으로 유지하고, 성과 수익률만 비용 차감값으로 바꿨다. 세부 추천·평가 기준은 사용자와 별도 점검한다.
+- 잘못 연결된 2026-06-22 오전 SK하이닉스 매도 한 행을 2026-06-19 추천으로 교정하고, 양쪽 추천일에 각각 올바른 매도가 연결되는지 확인했다.
+- `.env`, 추천 원본, 나머지 체결·성과 원장은 수정하거나 삭제하지 않았고 주문 실행 코드는 연결하지 않았다.
+
+**검증 커맨드 + 결과**
+```powershell
+py -X utf8 -m pytest -q
+# 263 passed
+py -X utf8 main.py --test
+# 핵심 점검 완료
+py -X utf8 -m py_compile scheduler/jobs.py scheduler/state.py stock/backtest.py stock/toss_api.py stock/toss_order_tracker.py stock/trade_review.py stock/v3_research.py stock/v3_shadow_tracker.py stock/v3_walkforward.py stock/overnight_engine_compare.py telegram_bot/bot.py
+# 통과
+git diff --check
+# 통과
+```
+
+운영 봇을 새 코드로 재시작해 실행기 1개와 실제 Python 1개인 단일 SORI를 확인했다. 등록 잡은 10분 누락 복구, 12시 피드백, 15시 추천, 20시 점검, 금요일 21시 주간 보고, 10시 휴장 확인뿐이며 20초 추천매도추적 잡과 옛 JSON 재생성은 사라졌다.
+
+**Handoff**
+- **Done**: 토스 단일 조회, 영구 실패 복구, DM 이어보내기, JSON 이중 장부 제거, 연속 추천 체결 수정, 전 성과 순수익률 통일, `/sell` 사전 조회와 전체 검증을 완료했다.
+- **Not done**: 승률 분모, T+1 평가구간, +3%·-5% 기준과 V2·V3 추천 기준 자체는 사용자와 정식 성과 파일 점검 때 확정한다.
+- **Next top 3**: 현재 `data` 점검 계속 / `stock/backtest.py` 성과 산식 사용자 확정 / `scheduler/jobs.py` 정식 파일 다이어트 점검.
+
+---
+
+## 2026-08-26
+
 ### 월간·AI 보고를 실제매매 주간 보고 한 통으로 교체
 
 **변경 파일 목록**

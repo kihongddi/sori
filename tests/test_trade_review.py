@@ -25,7 +25,8 @@ def test_calculate_sell_quality_places_sell_inside_morning_range():
     assert out["high_miss_pct"] == 5.0
     assert out["low_lift_pct"] == 5.56
     assert out["range_position_pct"] == 50.0
-    assert out["return_pct"] == 18.75
+    assert out["gross_return_pct"] == 18.75
+    assert out["return_pct"] == 18.48
 
 
 def test_review_sell_execution_rejects_buy_side():

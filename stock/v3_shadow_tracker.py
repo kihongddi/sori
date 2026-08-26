@@ -15,6 +15,7 @@ from typing import Any, Callable
 import pytz
 
 from stock.data import _norm_stk_cd
+from stock.trade_review import estimated_domestic_net_return_pct
 
 
 logger = logging.getLogger("sori.stock.v3_shadow_tracker")
@@ -23,7 +24,6 @@ _KST = pytz.timezone("Asia/Seoul")
 _DEFAULT_PATH = Path(__file__).parent.parent / "data" / "v3_shadow_history.json"
 _FORMAT_VERSION = "sori_v3_shadow_history_v1"
 _WRITE_LOCK = threading.Lock()
-_DEFAULT_FRICTION_PCT = 0.30
 
 
 def _path(path: str | Path | None = None) -> Path:
@@ -244,7 +244,7 @@ def _evaluate_pick(
     pick: dict,
     eval_date: date,
     *,
-    friction_pct: float,
+    friction_pct: float | None,
     price_loader: Callable[[str, date, str], dict | None],
 ) -> dict:
     result = dict(pick)
@@ -267,6 +267,15 @@ def _evaluate_pick(
         return result
     gross = (first_price - entry) / entry * 100.0
     anomaly = abs(gross) > 30.0
+    net_return = (
+        gross - float(friction_pct)
+        if friction_pct is not None
+        else estimated_domestic_net_return_pct(
+            gross,
+            market_tag=pick.get("market_tag") or "[KRX]",
+            trade_date=eval_date,
+        )
+    )
     result.update(
         {
             "evaluation_status": "price_anomaly" if anomaly else "evaluated",
@@ -275,7 +284,7 @@ def _evaluate_pick(
             "price_source": str((loaded or {}).get("source") or ""),
             "eval_window": str((loaded or {}).get("window") or ""),
             "gross_return_pct": round(gross, 4),
-            "net_return_pct": None if anomaly else round(gross - friction_pct, 4),
+            "net_return_pct": None if anomaly else round(net_return, 4),
         }
     )
     return result
@@ -304,7 +313,7 @@ def evaluate_v3_shadow_day(
     *,
     path: str | Path | None = None,
     as_of: date | None = None,
-    friction_pct: float = _DEFAULT_FRICTION_PCT,
+    friction_pct: float | None = None,
     price_loader: Callable[[str, date, str], dict | None] | None = None,
 ) -> dict | None:
     """Evaluate V2/V3 picks at the next trading day's first one-minute price."""
@@ -352,7 +361,11 @@ def evaluate_v3_shadow_day(
         "status": status,
         "evaluated_at": _now_iso(),
         "eval_date": eval_date.isoformat(),
-        "friction_pct": float(friction_pct),
+        "cost_rule": (
+            f"고정 비용 {float(friction_pct):.4f}% 비교 시나리오"
+            if friction_pct is not None
+            else "토스 국내주식 수수료와 매도세금"
+        ),
         "groups": group_results,
     }
     day["evaluation"] = evaluation
@@ -365,7 +378,7 @@ def evaluate_pending_v3_shadow_days(
     *,
     path: str | Path | None = None,
     as_of: date | None = None,
-    friction_pct: float = _DEFAULT_FRICTION_PCT,
+    friction_pct: float | None = None,
     price_loader: Callable[[str, date, str], dict | None] | None = None,
 ) -> int:
     """Retry every due shadow day; missing minute data remains partial."""

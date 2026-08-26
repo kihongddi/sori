@@ -175,7 +175,7 @@ def test_optimizer_keeps_test_period_out_of_policy_selection():
     assert payload["search"]["test_used_for_policy_selection"] is False
     assert payload["chosen_policy"]["regular_threshold"] == 90.0
     assert payload["split_day_counts"] == {"train": 6, "validation": 2, "test": 2}
-    assert payload["test"]["daily_stats"]["avg_pct"] == -1.3
+    assert payload["test"]["daily_stats"]["avg_pct"] == -1.2277
 
 
 def test_candidate_dataset_round_trip(tmp_path):

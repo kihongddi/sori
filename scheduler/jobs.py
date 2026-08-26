@@ -20,12 +20,16 @@ from typing import Callable
 from telegram.ext import ContextTypes
 from scheduler.state import load_daily_recommendations as _load_daily_recommendations
 from scheduler.state import load_job_state as _load_job_state
+from scheduler.state import load_pending_noon_feedback as _load_pending_noon_feedback
 from scheduler.state import load_weekly_report_state as _load_weekly_report_state
 from scheduler.state import record_job_run as _record_job_run
+from scheduler.state import add_pending_noon_feedback as _add_pending_noon_feedback
+from scheduler.state import complete_pending_noon_feedback as _complete_pending_noon_feedback
 from scheduler.state import save_weekly_report_state as _save_weekly_report_state
 from scheduler.state import save_today_filter_audit as _save_today_filter_audit
 from scheduler.state import save_today_recommendations as _save_today_recommendations
 from scheduler.state import should_run_job_today as _should_run_job_today
+from scheduler.state import update_pending_noon_feedback as _update_pending_noon_feedback
 from telegram_bot.sender import (
     format_ai_issue_message,
     send_message,
@@ -726,38 +730,72 @@ def _compact_swing_report(raw_report: str) -> str:
     return f"{verdict}\n{body}"
 
 
-async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
-    """
-    매일 12:00 — 어제 추천 피드백
-    어제 15:00에 추천한 종목이 오늘 장에서 어떻게 됐는지 분석.
-    ※ 월요일은 금요일 추천 기준 (주말 이틀 건너뜀)
-    """
-    if not is_market_day(datetime.now(tz=_KST)):
-        logger.info("휴장일 — job_noon_feedback skip")
+async def _alert_noon_sync_failure_once(rec_date: str, error: Exception) -> None:
+    pending = next(
+        (row for row in _load_pending_noon_feedback() if row.get("rec_date") == rec_date),
+        {},
+    )
+    if pending.get("alerted"):
         return
-    logger.info("[로컬] job_noon_feedback 시작")
+    text = (
+        "⚠️ <b>[12:00 실제 체결 조회 실패]</b>\n"
+        "토스 주문내역을 불러오지 못했습니다.\n"
+        "성과 보고는 보류하고 10분 뒤 다시 확인합니다.\n"
+        "추천·체결 기록은 변경하지 않았습니다."
+    )
+    if await _run_sync(send_message_ok, text):
+        _update_pending_noon_feedback(
+            rec_date,
+            alerted=True,
+            first_failed_at=datetime.now(tz=_KST).strftime("%Y-%m-%dT%H:%M:%S"),
+        )
+    logger.error("12:00 토스 체결 조회 실패 (%s): %s", rec_date, error, exc_info=True)
+
+
+def _pending_noon_row(rec_date: str) -> dict:
+    return next(
+        (row for row in _load_pending_noon_feedback() if row.get("rec_date") == rec_date),
+        {},
+    )
+
+
+def _record_noon_success(rec_date: str, now: datetime) -> bool:
+    if not _complete_pending_noon_feedback(rec_date):
+        logger.error("12:00 대기 상태 완료 기록 실패: %s", rec_date)
+        return False
+    try:
+        from stock.backtest import previous_recommendation_market_day
+
+        if is_market_day(now) and previous_recommendation_market_day(now.date()).isoformat() == rec_date:
+            _record_job_run("job_noon_feedback", now=now)
+    except Exception as exc:
+        logger.warning("12:00 정상 완료 시각 기록 보조 검사 실패: %s", exc)
+    return True
+
+
+async def _run_noon_feedback_for_rec_date(rec_date: str) -> bool:
+    """토스 체결 동기화부터 마지막 DM까지 모두 성공해야 True."""
     try:
         from stock.backtest import (
             build_feedback_stock_detail_reports,
             build_feedback_summary_report,
             diagnose_noon_feedback_empty,
             evaluate_pending_for_rec_date,
+            get_feedback_data_status,
             get_evaluated_feedback_results_for_rec_date,
-            previous_recommendation_market_day,
         )
-        from stock.toss_order_tracker import mark_auto_trace_failures_for_rec_date
+        from stock.toss_order_tracker import sync_toss_executions_for_rec_date
 
         now = datetime.now(tz=_KST)
-        rec_date = previous_recommendation_market_day(now.date()).isoformat()
         day_label = f"직전 추천 거래일 {rec_date}"
 
-        if not await _send_with_plain_fallback(
-            f"📋 <b>[12:00 피드백]</b> {day_label} 추천 종목 결과 분석 중..."
-        ):
-            logger.error("12:00 시작 DM 전송 실패 — job_state 미기록")
-            return
+        try:
+            sync_result = await _run_sync(sync_toss_executions_for_rec_date, rec_date)
+            logger.info("12:00 토스 체결 동기화 완료 (%s): %s", rec_date, sync_result)
+        except Exception as exc:
+            await _alert_noon_sync_failure_once(rec_date, exc)
+            return False
 
-        await _run_sync(mark_auto_trace_failures_for_rec_date, rec_date)
         results = await _run_sync(evaluate_pending_for_rec_date, rec_date)
         try:
             from stock.v3_shadow_tracker import (
@@ -779,42 +817,93 @@ async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
         if not results:
             results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date)
         if not results:
-            detail = await _run_sync(diagnose_noon_feedback_empty, None, rec_date)
-            if not await _send_with_plain_fallback(detail, label="12:00 empty feedback"):
-                logger.error("12:00 빈 결과 안내 DM 전송 실패 — job_state 미기록")
-                return
-            _record_job_run("job_noon_feedback")
-            return
+            data_status = await _run_sync(get_feedback_data_status, rec_date)
+            if data_status == "no_recommendations":
+                detail = await _run_sync(diagnose_noon_feedback_empty, None, rec_date)
+                if not await _send_with_plain_fallback(detail, label="12:00 empty feedback"):
+                    logger.error("12:00 빈 결과 안내 DM 전송 실패 — job_state 미기록")
+                    return False
+                return _record_noon_success(rec_date, now)
+            pending = _pending_noon_row(rec_date)
+            if not pending.get("price_alerted"):
+                notice = (
+                    "⚠️ <b>[12:00 성과 자료 대기]</b>\n"
+                    "토스 체결 조회는 완료됐지만 장초반 가격 자료가 아직 준비되지 않았습니다.\n"
+                    "보고서를 완료하지 않고 10분 뒤 다시 확인합니다."
+                )
+                if not await _send_with_plain_fallback(notice, label="12:00 pending price"):
+                    return False
+                _update_pending_noon_feedback(rec_date, price_alerted=True)
+            logger.warning("12:00 성과 가격 대기 — 10분 뒤 재시도 (%s)", rec_date)
+            return False
+
+        pending = _pending_noon_row(rec_date)
+        if not pending.get("started"):
+            if not await _send_with_plain_fallback(
+                f"📋 <b>[12:00 피드백]</b> {day_label} 추천 종목 결과 분석 중..."
+            ):
+                logger.error("12:00 시작 DM 전송 실패 — job_state 미기록")
+                return False
+            if not _update_pending_noon_feedback(rec_date, started=True):
+                return False
 
         # 종목별 상세 피드백 (복사/재학습용)
         try:
             detail_reports = await _run_sync(build_feedback_stock_detail_reports, results)
             if detail_reports:
-                for detail_report in detail_reports:
+                sent_count = int(_pending_noon_row(rec_date).get("detail_sent") or 0)
+                for index, detail_report in enumerate(detail_reports[sent_count:], start=sent_count + 1):
                     if not await _send_with_plain_fallback(detail_report, label="12:00 stock detail feedback"):
                         logger.error("12:00 종목별 상세 피드백 DM 전송 실패 — job_state 미기록")
-                        return
+                        return False
+                    if not _update_pending_noon_feedback(rec_date, detail_sent=index):
+                        return False
             else:
                 logger.error("12:00 종목별 상세 피드백이 비어 있음 — job_state 미기록")
-                return
+                return False
             summary_report = await _run_sync(build_feedback_summary_report, results)
             if summary_report:
-                if not await _send_with_plain_fallback(summary_report, label="12:00 summary feedback"):
-                    logger.error("12:00 종목별 상세 피드백 DM 전송 실패 — job_state 미기록")
-                    return
+                if not _pending_noon_row(rec_date).get("summary_sent"):
+                    if not await _send_with_plain_fallback(summary_report, label="12:00 summary feedback"):
+                        logger.error("12:00 요약 피드백 DM 전송 실패 — job_state 미기록")
+                        return False
+                    if not _update_pending_noon_feedback(rec_date, summary_sent=True):
+                        return False
             else:
                 logger.error("12:00 요약 피드백이 비어 있음 — job_state 미기록")
-                return
+                return False
         except Exception as _de:
             logger.error("정오 상세 피드백 생성 실패 — job_state 미기록: %s", _de)
-            return
+            return False
 
-        _record_job_run("job_noon_feedback")
+        return _record_noon_success(rec_date, now)
 
     except Exception as e:
         import traceback
         from telegram_bot.sender import send_error_alert
         await _run_sync(send_error_alert, "12:00 피드백 오류", e, traceback.format_exc()[-600:])
+        return False
+
+
+async def _retry_pending_noon_feedback() -> bool:
+    for row in _load_pending_noon_feedback():
+        rec_date = str(row.get("rec_date") or "")[:10]
+        if rec_date and not await _run_noon_feedback_for_rec_date(rec_date):
+            return False
+    return True
+
+
+async def job_noon_feedback(context: ContextTypes.DEFAULT_TYPE):
+    """거래일 12:00 — 토스 체결과 추천 성과 DM이 모두 성공할 때까지 보존."""
+    now = datetime.now(tz=_KST)
+    if not is_market_day(now):
+        logger.info("휴장일 — job_noon_feedback skip")
+        return
+    from stock.backtest import previous_recommendation_market_day
+
+    rec_date = previous_recommendation_market_day(now.date()).isoformat()
+    _add_pending_noon_feedback(rec_date)
+    await _retry_pending_noon_feedback()
 
 
 async def resend_noon_feedback_for_rec_date(
@@ -835,7 +924,7 @@ async def resend_noon_feedback_for_rec_date(
         get_evaluated_feedback_results_for_rec_date,
         reprice_evaluated_recommendations,
     )
-    from stock.toss_order_tracker import mark_auto_trace_failures_for_rec_date
+    from stock.toss_order_tracker import sync_toss_executions_for_rec_date
 
     label = f"추천일 {rec_date_iso}"
     ok_all = True
@@ -845,7 +934,7 @@ async def resend_noon_feedback_for_rec_date(
     ):
         return False
 
-    await _run_sync(mark_auto_trace_failures_for_rec_date, rec_date_iso)
+    await _run_sync(sync_toss_executions_for_rec_date, rec_date_iso)
     await _run_sync(evaluate_pending_for_rec_date, rec_date_iso)
     await _run_sync(reprice_evaluated_recommendations, None, rec_date_iso)
     results = await _run_sync(get_evaluated_feedback_results_for_rec_date, rec_date_iso)
@@ -1996,6 +2085,7 @@ def _latest_due_friday(now_kst: datetime) -> datetime:
 
 async def _send_weekly_report(*, now_kst: datetime, report_friday: datetime) -> bool:
     from stock.backtest import get_report_for_period
+    from stock.toss_order_tracker import sync_toss_executions_for_rec_dates
 
     global _weekly_report_running
     if _weekly_report_running:
@@ -2011,6 +2101,20 @@ async def _send_weekly_report(*, now_kst: datetime, report_friday: datetime) -> 
     title = f"📆 [주간 보고] {report_friday.year}년 {report_friday.month}월 {week_number}째주"
     _weekly_report_running = True
     try:
+        rec_days = [(report_friday - timedelta(days=offset)).date() for offset in range(4, -1, -1)]
+        try:
+            sync_result = await _run_sync(
+                partial(sync_toss_executions_for_rec_dates, rec_days, through_date=now_kst.date())
+            )
+            logger.info("주간 보고 전 토스 체결 보충 완료: %s", sync_result)
+        except Exception as exc:
+            from telegram_bot.sender import send_error_alert
+
+            if state.get("last_error_week") != friday_key:
+                await _run_sync(send_error_alert, "주간 실제 체결 조회 오류", exc)
+                state["last_error_week"] = friday_key
+                _save_weekly_report_state(state)
+            return False
         loop = asyncio.get_event_loop()
         report = await loop.run_in_executor(
             None,
@@ -2029,6 +2133,7 @@ async def _send_weekly_report(*, now_kst: datetime, report_friday: datetime) -> 
             last_sent_week=friday_key,
             last_sent_at=now_kst.strftime("%Y-%m-%dT%H:%M:%S"),
         )
+        state.pop("last_error_week", None)
         if not _save_weekly_report_state(state):
             logger.error("주간 보고 상태 저장 실패 — %s 다음 점검에서 재시도", friday_key)
             return False
@@ -2069,13 +2174,16 @@ async def job_weekly_report(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
-    """시작·절전 복귀 후 누락 주간 보고와 오늘 작업을 순서대로 실행한다."""
+    """시작·절전 복귀 후 미완료 정오 피드백·주간 보고·당일 작업을 복구한다."""
     now = datetime.now(tz=_KST)
+    pending_noon_ok = await _retry_pending_noon_feedback()
     await _send_missed_weekly_reports(now)
     if not is_market_day(now):
         return
     state = _load_job_state()
     for job_name, scheduled, desc in _CATCHUP_JOBS:
+        if job_name == "job_noon_feedback" and not pending_noon_ok:
+            continue
         if not _should_run_job_today(job_name, scheduled, state, now=now):
             continue
         func = globals().get(job_name)
@@ -2097,28 +2205,9 @@ async def job_missed_schedule_catchup(context: ContextTypes.DEFAULT_TYPE):
             logger.warning("missed catch-up 미완료: %s — 다음 점검에서 재시도", job_name)
 
 
-async def job_trace_recommended_sells(context: ContextTypes.DEFAULT_TYPE):
-    """장전~정오 전: 직전 추천 종목 SELL orderId 조회 전용 추적."""
-    now = datetime.now(tz=_KST)
-    if not is_market_day(now):
-        return
-    cur = now.time()
-    if cur < time(7, 55) or cur >= time(12, 0):
-        return
-    try:
-        from stock.toss_order_tracker import poll_recommended_sell_orders
-
-        result = await _run_sync(poll_recommended_sell_orders, now)
-        if result.get("captured") or result.get("updated"):
-            logger.info("추천 매도 주문 추적: %s", result)
-    except Exception as e:
-        logger.error("추천 매도 주문 추적 실패: %s", e, exc_info=True)
-
-
 def setup_jobs(application):
     job_queue = application.job_queue
     job_names = [
-        "추천매도추적",
         "놓친스케줄복구",
         "정오피드백",
         "오버나이트추천",
@@ -2134,13 +2223,6 @@ def setup_jobs(application):
             job.schedule_removal()
 
     # 단일 로컬 인스턴스
-    job_queue.run_repeating(
-        job_trace_recommended_sells,
-        interval=20,
-        first=15,
-        name="추천매도추적",
-        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30},
-    )
     job_queue.run_repeating(
         job_missed_schedule_catchup,
         interval=600,
@@ -2159,6 +2241,6 @@ def setup_jobs(application):
     logger.info(" - 15:00 오버나이트 스윙 추천 (선정 종목 전체)")
     logger.info(" - 20:00 추천 상세 점검 (실제 매수/종가/내일 기준)")
     logger.info(" - 금요일 21:00 실제매매 주간 보고")
-    logger.info(" - 07:55~12:00 추천 종목 매도 orderId 조회 전용 추적 (20초간격)")
-    logger.info(" - 시작 5초 후·이후 10분마다 누락 주간 보고·당일 스케줄 복구")
+    logger.info(" - 12:00 실제 체결 1회 조회, 실패 시 10분마다 완료될 때까지 복구")
+    logger.info(" - 시작 5초 후·이후 10분마다 미완료 정오·주간·당일 스케줄 복구")
     logger.info(" - 매일 10:00 휴장 여부 확인·매월 25일 공휴일 업데이트")

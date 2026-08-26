@@ -54,6 +54,7 @@ def test_rate_limit_retry_uses_retry_after(monkeypatch):
 
     monkeypatch.setattr(toss_api.requests, "request", fake_request)
     monkeypatch.setattr(toss_api.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(toss_api.random, "uniform", lambda _low, _high: 0.0)
 
     rows = toss_api.get_prices("005930")
 

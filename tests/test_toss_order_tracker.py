@@ -1,254 +1,134 @@
-from datetime import date, datetime
+from datetime import date
+
+import pytest
 
 from stock import toss_order_tracker as tracker
 
 
-def test_watchlist_includes_all_recommendations(monkeypatch):
-    def fake_get_recommendations_by_date(day):
-        return [
-            {"code": "088910", "name": "동우팜투테이블"},
-            {"code": "136480", "name": "하림"},
-        ]
+def _closed_order(*, order_id, symbol, side, filled_at, fee="10", tax="0"):
+    return {
+        "orderId": order_id,
+        "symbol": symbol,
+        "side": side,
+        "status": "FILLED",
+        "orderedAt": filled_at,
+        "execution": {
+            "filledQuantity": "3",
+            "averageFilledPrice": "72100",
+            "commission": fee,
+            "tax": tax,
+            "filledAt": filled_at,
+        },
+    }
 
-    monkeypatch.setattr("stock.backtest.get_recommendations_by_date", fake_get_recommendations_by_date)
+
+def test_watchlist_uses_exactly_the_recommendations_saved_after_dm(monkeypatch):
+    monkeypatch.setattr(
+        "scheduler.state.load_daily_recommendations",
+        lambda: {
+            "2026-06-11": {
+                "items": [
+                    {"stock_code": "088910", "name": "동우팜투테이블"},
+                    {"stock_code": "136480", "name": "하림"},
+                ]
+            }
+        },
+    )
+    monkeypatch.setattr(
+        "stock.backtest.get_recommendations_by_date",
+        lambda _day: pytest.fail("DM 저장 목록이 있으면 DB 후보로 넓히면 안 됨"),
+    )
 
     out = tracker.build_recommended_sell_watchlist("2026-06-11")
 
     assert set(out) == {"088910", "136480"}
 
 
-def test_poll_tracks_only_recommended_sell_orders(monkeypatch, tmp_path):
-    monkeypatch.setattr(tracker, "_STATE_PATH", tmp_path / "state.json")
-    monkeypatch.setattr(tracker, "is_market_day", lambda dt: True)
-    monkeypatch.setattr(tracker, "_previous_market_day", lambda day: date(2026, 6, 11))
+def test_sync_reads_closed_orders_once_and_records_matching_buy_and_sell(monkeypatch):
     monkeypatch.setattr(
         tracker,
         "build_recommended_sell_watchlist",
-        lambda rec_date: {
-            "005930": {"code": "005930", "name": "삼성전자"},
-            "000660": {"code": "000660", "name": "SK하이닉스"},
-        },
+        lambda _rec_date: {"005930": {"code": "005930", "name": "삼성전자", "market_tag": "[KRX]"}},
     )
-    recorded = []
-    monkeypatch.setattr(tracker, "record_execution", lambda payload: recorded.append(payload) or 1)
-
-    class _Toss:
-        @staticmethod
-        def is_configured():
-            return True
-
-        @staticmethod
-        def get_open_orders():
-            return [
-                {
-                    "orderId": "sell-1",
-                    "symbol": "005930",
-                    "side": "SELL",
-                    "status": "PARTIAL_FILLED",
-                    "orderedAt": "2026-06-12T08:03:00+09:00",
-                    "execution": {
-                        "filledQuantity": "3",
-                        "averageFilledPrice": "72100",
-                        "commission": "10",
-                        "tax": "1",
-                        "filledAt": "2026-06-12T08:04:00+09:00",
-                    },
-                },
-                {"orderId": "buy-1", "symbol": "000660", "side": "BUY", "execution": {}},
-                {"orderId": "sell-other", "symbol": "035420", "side": "SELL", "execution": {}},
-            ]
-
-        @staticmethod
-        def get_order(order_id):
-            return {
-                "orderId": order_id,
-                "symbol": "005930",
-                "side": "SELL",
-                "status": "FILLED",
-                "orderedAt": "2026-06-12T08:03:00+09:00",
-                "execution": {
-                    "filledQuantity": "3",
-                    "averageFilledPrice": "72100",
-                    "commission": "10",
-                    "tax": "1",
-                    "filledAt": "2026-06-12T08:04:00+09:00",
-                },
-            }
-
-    monkeypatch.setattr("stock.toss_api.is_configured", _Toss.is_configured)
-    monkeypatch.setattr("stock.toss_api.get_open_orders", _Toss.get_open_orders)
-    monkeypatch.setattr("stock.toss_api.get_order", _Toss.get_order)
-
-    out = tracker.poll_recommended_sell_orders(datetime(2026, 6, 12, 8, 5))
-
-    assert out["captured"] == 1
-    assert out["watching"] == 2
-    assert {p["order_id"] for p in recorded} == {"sell-1"}
-    assert all(p["side"] == "SELL" for p in recorded)
-
-
-def test_mark_auto_trace_failures_does_not_create_execution(monkeypatch, tmp_path):
-    monkeypatch.setattr(tracker, "_STATE_PATH", tmp_path / "state.json")
-    monkeypatch.setattr(
-        tracker,
-        "backfill_closed_recommended_sell_orders",
-        lambda rec_date: {"rec_date": rec_date, "captured": 0, "updated": 0},
-    )
-    monkeypatch.setattr(
-        tracker,
-        "build_recommended_sell_watchlist",
-        lambda rec_date: {"005930": {"code": "005930", "name": "삼성전자"}},
-    )
-    monkeypatch.setattr(tracker, "get_sell_execution_for_recommendation", lambda rec_date, code: None)
-
-    failures = tracker.mark_auto_trace_failures_for_rec_date("2026-06-11")
-
-    assert failures == [
-        {
-            "rec_date": "2026-06-11",
-            "code": "005930",
-            "name": "삼성전자",
-            "market_tag": "[KRX]",
-            "reason": "No Toss SELL orderId captured in OPEN or CLOSED orders before noon feedback.",
-        }
+    calls = []
+    orders = [
+        _closed_order(order_id="buy-1", symbol="005930", side="BUY", filled_at="2026-06-11T15:05:00+09:00"),
+        _closed_order(order_id="sell-1", symbol="005930", side="SELL", filled_at="2026-06-12T09:02:00+09:00", tax="432"),
+        _closed_order(order_id="other-1", symbol="035420", side="SELL", filled_at="2026-06-12T09:02:00+09:00"),
     ]
-    assert tracker.get_trace_state_for_symbol("2026-06-11", "005930")["status"] == "AUTO_TRACE_FAILED"
+    monkeypatch.setattr("stock.toss_api.is_configured", lambda: True)
+    monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **kwargs: calls.append(kwargs) or orders)
+    monkeypatch.setattr("stock.toss_api.get_commissions", lambda: [{"marketCountry": "KR", "commissionRate": "0.015"}])
+    monkeypatch.setattr("stock.toss_api.get_order", lambda _oid: pytest.fail("비용이 있으면 상세 조회하지 않음"))
+    monkeypatch.setattr(tracker, "get_execution_by_order_id", lambda *_args: None)
+    recorded = []
+    monkeypatch.setattr(tracker, "upsert_execution", lambda row: (recorded.append(row) or len(recorded), True))
+
+    out = tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))
+
+    assert len(calls) == 1
+    assert calls[0]["from_date"] == date(2026, 6, 11)
+    assert calls[0]["to_date"] == date(2026, 6, 12)
+    assert out == {"recommendation_days": 1, "orders": 3, "matched": 2, "changed": 2}
+    assert {(row["order_id"], row["side"]) for row in recorded} == {("buy-1", "BUY"), ("sell-1", "SELL")}
+    assert all(row["source"] == "toss_order_history" for row in recorded)
 
 
-def test_backfill_closed_orders_records_recommended_sell(monkeypatch, tmp_path):
-    monkeypatch.setattr(tracker, "_STATE_PATH", tmp_path / "state.json")
+def test_zero_costs_try_detail_then_use_official_fallback(monkeypatch):
     monkeypatch.setattr(
         tracker,
         "build_recommended_sell_watchlist",
-        lambda rec_date: {
-            "005930": {"code": "005930", "name": "삼성전자"},
-            "000660": {"code": "000660", "name": "SK하이닉스"},
-        },
+        lambda _rec_date: {"005930": {"code": "005930", "name": "삼성전자", "market_tag": "[KRX]"}},
     )
+    order = _closed_order(order_id="sell-zero", symbol="005930", side="SELL", filled_at="2026-06-12T09:02:00+09:00", fee="0", tax="0")
+    detail_calls = []
+    monkeypatch.setattr("stock.toss_api.is_configured", lambda: True)
+    monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **_kwargs: [order])
+    monkeypatch.setattr("stock.toss_api.get_commissions", lambda: [])
+    monkeypatch.setattr("stock.toss_api.get_order", lambda oid: detail_calls.append(oid) or order)
+    monkeypatch.setattr(tracker, "get_execution_by_order_id", lambda *_args: None)
     recorded = []
-    monkeypatch.setattr(tracker, "record_execution", lambda payload: recorded.append(payload) or 1)
+    monkeypatch.setattr(tracker, "upsert_execution", lambda row: (recorded.append(row) or 1, True))
 
-    class _Toss:
-        @staticmethod
-        def is_configured():
-            return True
+    tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))
 
-        @staticmethod
-        def get_closed_orders(symbol=None, from_date=None, to_date=None, limit=100):
-            if symbol == "005930":
-                return [
-                    {
-                        "orderId": "closed-sell-1",
-                        "symbol": "005930",
-                        "side": "SELL",
-                        "status": "FILLED",
-                        "orderedAt": "2026-06-12T09:01:00+09:00",
-                        "execution": {
-                            "filledQuantity": "3",
-                            "averageFilledPrice": "72100",
-                            "commission": "10",
-                            "tax": "1",
-                            "filledAt": "2026-06-12T09:02:00+09:00",
-                        },
-                    },
-                    {"orderId": "closed-buy-1", "symbol": "005930", "side": "BUY", "execution": {}},
-                ]
-            return []
-
-        @staticmethod
-        def get_order(order_id):
-            return {
-                "orderId": order_id,
-                "symbol": "005930",
-                "side": "SELL",
-                "status": "FILLED",
-                "orderedAt": "2026-06-12T09:01:00+09:00",
-                "execution": {
-                    "filledQuantity": "3",
-                    "averageFilledPrice": "72100",
-                    "commission": "10",
-                    "tax": "1",
-                    "filledAt": "2026-06-12T09:02:00+09:00",
-                },
-            }
-
-    monkeypatch.setattr("stock.toss_api.is_configured", _Toss.is_configured)
-    monkeypatch.setattr("stock.toss_api.get_closed_orders", _Toss.get_closed_orders)
-    monkeypatch.setattr("stock.toss_api.get_order", _Toss.get_order)
-
-    out = tracker.backfill_closed_recommended_sell_orders("2026-06-11", trade_date=date(2026, 6, 12))
-
-    assert out["captured"] == 1
-    assert out["updated"] == 1
-    assert [p["order_id"] for p in recorded] == ["closed-sell-1"]
-    state = tracker.get_trace_state_for_symbol("2026-06-11", "005930")
-    assert state["status"] == "OFFICIAL_SELL_EXECUTION_RECORDED"
-    assert state["capturedSource"] == "closed_orders"
+    assert detail_calls == ["sell-zero"]
+    assert recorded[0]["fee"] > 0
+    assert recorded[0]["tax"] > 0
 
 
-def test_backfill_closed_orders_records_recommended_buy(monkeypatch, tmp_path):
-    monkeypatch.setattr(tracker, "_STATE_PATH", tmp_path / "state.json")
-    monkeypatch.setattr(
-        tracker,
-        "build_recommended_sell_watchlist",
-        lambda rec_date: {
-            "005290": {"code": "005290", "name": "동진쎄미켐"},
-        },
-    )
-    recorded = []
-    monkeypatch.setattr(tracker, "record_execution", lambda payload: recorded.append(payload) or 1)
+def test_already_synced_order_skips_detail_and_database_write(monkeypatch):
+    monkeypatch.setattr(tracker, "build_recommended_sell_watchlist", lambda _rec_date: {"005930": {"code": "005930", "name": "삼성전자"}})
+    order = _closed_order(order_id="same-order", symbol="005930", side="SELL", filled_at="2026-06-12T09:02:00+09:00", fee="0", tax="0")
+    monkeypatch.setattr("stock.toss_api.is_configured", lambda: True)
+    monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **_kwargs: [order])
+    monkeypatch.setattr("stock.toss_api.get_commissions", lambda: [])
+    monkeypatch.setattr("stock.toss_api.get_order", lambda _oid: pytest.fail("이미 반영한 주문은 상세 재조회하지 않음"))
+    monkeypatch.setattr(tracker, "get_execution_by_order_id", lambda *_args: {"rec_date": "2026-06-11", "source": "toss_order_history"})
+    monkeypatch.setattr(tracker, "upsert_execution", lambda _row: pytest.fail("이미 반영한 주문은 다시 쓰지 않음"))
 
-    class _Toss:
-        @staticmethod
-        def is_configured():
-            return True
+    out = tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))
 
-        @staticmethod
-        def get_closed_orders(symbol=None, from_date=None, to_date=None, limit=100):
-            assert str(from_date) == "2026-06-12"
-            assert str(to_date) == "2026-06-15"
-            return [
-                {
-                    "orderId": "closed-buy-1",
-                    "symbol": "005290",
-                    "side": "BUY",
-                    "status": "FILLED",
-                    "orderedAt": "2026-06-12T19:59:00+09:00",
-                    "execution": {
-                        "filledQuantity": "10",
-                        "averageFilledPrice": "59800",
-                        "commission": "0",
-                        "tax": "0",
-                        "filledAt": "2026-06-12T19:59:01+09:00",
-                    },
-                }
-            ]
+    assert out["matched"] == 1
+    assert out["changed"] == 0
 
-        @staticmethod
-        def get_order(order_id):
-            return {
-                "orderId": order_id,
-                "symbol": "005290",
-                "side": "BUY",
-                "status": "FILLED",
-                "orderedAt": "2026-06-12T19:59:00+09:00",
-                "execution": {
-                    "filledQuantity": "10",
-                    "averageFilledPrice": "59800",
-                    "commission": "0",
-                    "tax": "0",
-                    "filledAt": "2026-06-12T19:59:01+09:00",
-                },
-            }
 
-    monkeypatch.setattr("stock.toss_api.is_configured", _Toss.is_configured)
-    monkeypatch.setattr("stock.toss_api.get_closed_orders", _Toss.get_closed_orders)
-    monkeypatch.setattr("stock.toss_api.get_order", _Toss.get_order)
+def test_consecutive_recommendations_do_not_steal_previous_sell():
+    order = _closed_order(order_id="previous-sell", symbol="000660", side="SELL", filled_at="2026-06-22T08:03:00+09:00")
+    watchlists = {
+        "2026-06-19": {"000660": {"code": "000660"}},
+        "2026-06-22": {"000660": {"code": "000660"}},
+    }
 
-    out = tracker.backfill_closed_recommended_sell_orders("2026-06-12", trade_date=date(2026, 6, 15))
+    matched = tracker._candidate_for_order(order, rec_days=[date(2026, 6, 19), date(2026, 6, 22)], watchlists=watchlists)
 
-    assert out["captured"] == 1
-    assert out["updated"] == 1
-    assert recorded[0]["side"] == "BUY"
-    assert recorded[0]["qty"] == 10
-    assert recorded[0]["price"] == 59800
+    assert matched[0] == "2026-06-19"
+
+
+def test_sync_failure_stays_a_retryable_failure(monkeypatch):
+    monkeypatch.setattr(tracker, "build_recommended_sell_watchlist", lambda _rec_date: {"005930": {"code": "005930", "name": "삼성전자"}})
+    monkeypatch.setattr("stock.toss_api.is_configured", lambda: True)
+    monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("timeout")))
+
+    with pytest.raises(tracker.TossExecutionSyncError, match="종료 주문 조회 실패"):
+        tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))
