@@ -13,6 +13,8 @@ def _minimal_candidate(**extra):
         "catchup_gap": 2.0,
         "trading_value": 100_000_000_000,
         "volume_ratio20": 2.5,
+        "execution_strength": 100.0,
+        "execution_strength_source": "trade_strength",
         "rsi": 60.0,
         "above_ma5": True,
         "inv_foreign": 100,

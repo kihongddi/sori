@@ -8,6 +8,7 @@ from typing import Iterable
 
 
 REASON_LABELS: tuple[tuple[str, str], ...] = (
+    ("체결강도 미수신", "체결강도 미수신"),
     ("상한가 구간", "상한가 구간"),
     ("추격매수 차단", "추격매수 차단"),
     ("추격매수 후순위", "추격매수 후순위"),

@@ -22,6 +22,7 @@
 
 import logging
 import json
+import math
 import threading
 import requests
 import time as _time
@@ -160,6 +161,22 @@ def _parse_float(val) -> float:
         return float(s)
     except ValueError:
         return 0.0
+
+
+def parse_execution_strength(value) -> float | None:
+    """실제 체결강도만 해석한다. 미수신과 숫자 0을 구분한다."""
+    if isinstance(value, bool):
+        return None
+    try:
+        strength = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return strength if math.isfinite(strength) and strength >= 0 else None
+
+
+def has_trade_execution_strength(item: dict) -> bool:
+    return (item.get("execution_strength_source") in {"trade_strength", "ka10095_AL"}
+            and parse_execution_strength(item.get("execution_strength")) is not None)
 
 
 def _check_circuit(api_id: str) -> None:
@@ -496,7 +513,7 @@ def get_market_snapshots(codes: list[str]) -> dict[str, dict]:
                 "Volume": number("trde_qty"),
                 "Value": None if raw.get("trde_prica") in (None, "") else _number(raw["trde_prica"]) * 1_000_000,
                 "base_price": number("base_pric", absolute=True),
-                "change_pct": number("flu_rt"), "execution_strength": number("cntr_str"),
+                "change_pct": number("flu_rt"), "execution_strength": parse_execution_strength(raw.get("cntr_str")),
                 "market_scope": "KRX+NXT",
             }
     return result
@@ -670,7 +687,7 @@ def get_current_price(code: str) -> dict:
     change = _parse_int(latest.get("pred_pre"))          # 등락금액 — 부호 보존
     change_pct = _parse_float(latest.get("pre_rt"))      # 등락률 — 부호 보존
     volume = _parse_int(latest.get("acc_trde_qty"))
-    strength = _parse_float(latest.get("cntr_str"))      # 체결강도
+    strength = parse_execution_strength(latest.get("cntr_str"))
 
     return {
         "price": price,

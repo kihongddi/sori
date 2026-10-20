@@ -18,7 +18,8 @@ def normalize_weights(adaptive: dict | None = None) -> dict:
 def score_factors(stock: dict) -> dict:
     """최적화에 쓰는 가중치 적용 전 요인을 반환한다."""
     volume_ratio = float(stock.get("volume_ratio20", 0) or 0)
-    strength = float(stock.get("execution_strength", 50) or 50)
+    raw_strength = stock.get("execution_strength")
+    strength = float(raw_strength) if raw_strength is not None else 50.0
     foreign = float(stock.get("inv_foreign", 0) or 0)
     institution = float(stock.get("inv_inst", 0) or 0)
     flow = (

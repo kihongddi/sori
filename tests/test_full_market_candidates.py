@@ -164,7 +164,7 @@ def test_live_query_keeps_missing_and_new_listings_visible(monkeypatch):
     current={"000001":{"market":"거래소"},"000002":{"market":"코스닥"},"000003":{"market":"코스닥"}}
     monkeypatch.setattr(kw,"get_stock_master",lambda **kwargs:current)
     good={"date":"20261020","time":"193900","Open":190,"High":192,"Low":188,"Close":190,
-          "Volume":100000,"Value":19000000,"base_price":189,"source":"ka10095_AL"}
+          "Volume":100000,"Value":19000000,"base_price":189,"source":"ka10095_AL", "execution_strength":100}
     monkeypatch.setattr(kw,"get_market_snapshots",lambda codes:{"000001":good,"000002":{**good,"date":"20261019"}})
     rows,coverage=mc.collect_market_candidates()
     assert len(rows)==1 and rows[0]["candidate_price_timestamp"]=="2026-10-20T19:39:00+09:00"
@@ -220,7 +220,7 @@ def test_history_column_order_does_not_swap_snapshot_price_and_volume(monkeypatc
     snapshot = {"date": "20261020", "time": "153000", "received_at": fixed.isoformat(),
                 "Open": 190, "High": 192, "Low": 188, "Close": 191,
                 "Volume": 200000, "Value": 38000000, "base_price": 189,
-                "source": "ka10095_AL", "market_scope": "KRX+NXT"}
+                "source": "ka10095_AL", "market_scope": "KRX+NXT", "execution_strength": 100}
     normal, _ = mc._candidate("005930", {}, frame(), fixed.date(), snapshot)
     reversed_columns, reason = mc._candidate("005930", {}, frame().iloc[:, ::-1], fixed.date(), snapshot)
     assert not reason and normal == reversed_columns
@@ -239,7 +239,7 @@ def test_invalid_snapshot_numbers_have_a_clear_missing_reason(monkeypatch, field
     monkeypatch.setattr(mc, "datetime", Clock)
     snapshot = {"date": "20261020", "time": "193900", "Open": 190, "High": 192,
                 "Low": 188, "Close": 190, "Volume": 100000, "Value": 19000000,
-                "base_price": 189, "source": "ka10095_AL", field: value}
+                "base_price": 189, "source": "ka10095_AL", "execution_strength": 100, field: value}
     item, reason = mc._candidate("005930", {}, frame(), fixed.date(), snapshot)
     assert item is None and reason == "snapshot_numbers_invalid"
 

@@ -11,6 +11,8 @@ def _live_candidate(code: str, **extra) -> dict:
         "stock_diff": 4.0,
         "trading_value": 150_000_000_000,
         "volume_ratio20": 2.5,
+        "execution_strength": 100.0,
+        "execution_strength_source": "trade_strength",
         "rsi": 60.0,
         "ma5": 9_800,
         "legacy_bucket": "main",

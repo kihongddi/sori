@@ -27,6 +27,7 @@ import logging
 import os
 import re
 from datetime import date, datetime
+from stock import kiwoom_api as kw
 
 from stock.data import (
     get_ohlcv,
@@ -132,7 +133,8 @@ def _overnight_edge_score(stock: dict) -> dict:
     theme_diff = float(stock.get("theme_diff") or 0.0)
     catchup_gap = float(stock.get("catchup_gap") or 0.0)
     volume_ratio = float(stock.get("volume_ratio20") or 0.0)
-    execution_strength = float(stock.get("execution_strength") or 50.0)
+    strength = stock.get("execution_strength")
+    execution_strength = float(strength) if strength is not None else 50.0
     inv_foreign = float(stock.get("inv_foreign") or 0.0)
     inv_inst = float(stock.get("inv_inst") or 0.0)
     above_ma5 = bool(stock.get("above_ma5", True))
@@ -685,44 +687,8 @@ def _strip_num(s: str) -> float:
     return float(cleaned) if cleaned else 0.0
 
 
-def _get_buy_ratio(code: str) -> float:
-    """
-    호가 잔량에서 매수비율 계산.
-    = 매수잔량 / (매수잔량 + 매도잔량) × 100
-    100% = 완전 매수세 (상한가), 0% = 완전 매도세, 50% = 균형.
-    키움 API 우선, 네이버 fallback.
-    """
-    # 키움 API 우선
-    try:
-        from stock import kiwoom_api as kw
-        if kw.is_configured():
-            ob = kw.get_orderbook(code)
-            if ob.get("buy_total") or ob.get("sell_total"):
-                return ob["buy_ratio"]
-    except Exception:
-        pass
-
-    # 네이버 fallback
-    try:
-        import requests
-        r = requests.get(
-            f"https://m.stock.naver.com/api/stock/{code}/askingPrice",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=5,
-        )
-        if r.status_code != 200:
-            return 50.0
-        d = r.json()
-        sell = int(str(d.get("totalSell", "0")).replace(",", "") or 0)
-        buy  = int(str(d.get("totalBuy",  "0")).replace(",", "") or 0)
-        total = sell + buy
-        return round(buy / total * 100, 1) if total > 0 else 50.0
-    except Exception:
-        return 50.0
-
-
-def _calc_execution_strength_fallback(row) -> float:
-    """OHLCV 기반 체결강도 폴백: (종가-저가)/(고가-저가)*100."""
+def _calc_close_position(row) -> float:
+    """과거 일봉 연구 재현용 종가 위치. 실제 체결강도가 아니다."""
     try:
         h, l, c = float(row["High"]), float(row["Low"]), float(row["Close"])
         rng = h - l
@@ -792,7 +758,8 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
     enriched["overnight_verdict"] = overnight.get("verdict", "데이터 부족")
     enriched["overnight_phase"] = overnight.get("current_phase", "")
 
-    enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
+    # 옛 연구 재현용 대체값이며 실제 체결강도 필수 규칙의 검증 자료가 아니다.
+    enriched["execution_strength"] = _calc_close_position(latest)
     enriched["execution_strength_source"] = "ohlcv_as_of"
 
     avg20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
@@ -839,7 +806,6 @@ def enrich_stock(
     # ── 시세 + 펀더멘탈 (키움 우선, 네이버 fallback) ────
     _kiwoom_ok = False
     try:
-        from stock import kiwoom_api as kw
         if kw.is_configured():
             info = kw.get_stock_info(code6)
             if info.get("price"):
@@ -907,19 +873,12 @@ def enrich_stock(
         rt = get_realtime_price(code6)
         rt_price = int(rt.get("price", 0) or 0)
         rt_volume = int(rt.get("volume", 0) or 0)
-        rt_strength = rt.get("strength")
         if rt_price > 0:
             enriched["current_price"] = rt_price
             enriched["price_source"] = "realtime"
         if rt_volume > 0:
             enriched["volume"] = rt_volume
             enriched["volume_source"] = "realtime"
-        if isinstance(rt_strength, (int, float)) and rt_strength > 0:
-            enriched["execution_strength"] = round(float(rt_strength), 1)  # 체결강도(거래체결 기반)
-            enriched["execution_strength_source"] = "trade_strength"
-        else:
-            enriched["execution_strength"] = _get_buy_ratio(code6)  # 0~100 매수잔량비율(호가 기반)
-            enriched["execution_strength_source"] = "buy_ratio"
     except Exception as e:
         try:
             import traceback
@@ -927,8 +886,20 @@ def enrich_stock(
             send_error_alert(f"screener 실시간 스냅샷 실패 ({code})", e, traceback.format_exc())
         except Exception:
             pass
-        enriched["execution_strength"] = _get_buy_ratio(code6)
-        enriched["execution_strength_source"] = "buy_ratio"
+
+    # 토스 현재가의 성공 여부와 체결강도 수신 여부는 별개다.
+    # 이미 후보 수집 때 받은 값은 재조회하지 않으며, 호가/봉 모양으로 대체하지 않는다.
+    if not kw.has_trade_execution_strength(enriched):
+        try:
+            quote = kw.get_market_snapshots([code6]).get(code6, {}) if kw.is_configured() else {}
+        except Exception as error:
+            logger.warning("체결강도 조회 실패 (%s): %s", code6, type(error).__name__)
+            quote = {}
+        if quote.get("date") != datetime.now().strftime("%Y%m%d"):
+            quote = {}
+        enriched["execution_strength"] = kw.parse_execution_strength(quote.get("execution_strength"))
+        enriched["execution_strength_source"] = "trade_strength" if enriched["execution_strength"] is not None else "unavailable"
+        enriched["execution_strength_timestamp"] = str(quote.get("date") or "") + str(quote.get("time") or "")
 
     # ── 투자자 수급 (외국인/기관/개인 raw int) ──
     # investor_cache가 있으면 API 재호출 없이 캐시 사용 (rate limit 방지)
@@ -957,7 +928,6 @@ def enrich_stock(
     # ── 프로그램매매 수급 (ka90004) ──
     try:
         if _is_kiwoom_configured():
-            from stock import kiwoom_api as kw
             prog = kw.get_program_trading_for_code(code6)
             if prog:
                 enriched["program_net"] = prog.get("net_amt", 0)
@@ -996,9 +966,6 @@ def enrich_stock(
             enriched["overnight_score"] = overnight.get("score", 0)
             enriched["overnight_verdict"] = overnight.get("verdict", "데이터 부족")
             enriched["overnight_phase"] = overnight.get("current_phase", "")
-            # 체결강도/호가비율 모두 중립값일 때 OHLCV 폴백
-            if enriched.get("execution_strength", 50.0) == 50.0:
-                enriched["execution_strength"] = _calc_execution_strength_fallback(latest)
             avg20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
             today_vol = float(latest["Volume"]) if float(latest["Volume"]) > 0 else float(enriched.get("volume", 0))
             if today_vol <= 0 and len(df) >= 2:
@@ -1141,6 +1108,12 @@ def screen_stocks(
         name = stock.get("name", stock.get("stock_code"))
         logger.info("스크리닝 중 (%d/%d): %s", i, total, name)
         e = enrich_stock(stock, investor_cache=investor_cache, as_of=as_of)
+
+        # 필수 자료 미수신은 위험 추천/최소 1개 보충으로 되살리지 않는다.
+        if as_of is None and not kw.has_trade_execution_strength(e):
+            filtered_out.append({"name": name, "stock_code": stock.get("stock_code"),
+                                 "reason": "체결강도 미수신"})
+            continue
 
         tv  = e.get("trading_value", 0)
         vr  = e.get("volume_ratio20", 0)
@@ -1293,7 +1266,7 @@ def screen_stocks(
             "risk": risk_selected,
             "high_risk": risk_selected,
             "ultra_high_risk": [],
-            "filtered_out": [],
+            "filtered_out": filtered_out,
             "filter_audit": filter_audit,
             "v3_shadow_variants": v3_shadow_variants,
         }
@@ -1455,7 +1428,7 @@ def screen_stocks(
             "risk": risk_selected,
             "high_risk": risk_selected,
             "ultra_high_risk": [],
-            "filtered_out": [],
+            "filtered_out": filtered_out,
             "filter_audit": filter_audit,
         }
         if v3_shadow_variants:
@@ -1640,7 +1613,7 @@ def screen_stocks(
             # 하위호환: 아직 high_risk 키를 읽는 오래된 분석 도구는 risk와 같은 목록을 본다.
             "high_risk": risk_selected,
             "ultra_high_risk": [],
-            "filtered_out": [],
+            "filtered_out": filtered_out,
             "filter_audit": filter_audit,
         }
 

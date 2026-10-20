@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import math
 from typing import Any
+from stock.kiwoom_api import has_trade_execution_strength
 
 from stock.v3_scoring import score_v3_row, select_v3_for_day, v3_hard_block_reasons
 
 
 V3_ENGINE_NAME = "v3_shadow"
-V3_ENGINE_VERSION = "v3_shadow_sma20_50_20261016"
+V3_ENGINE_VERSION = "v3_shadow_trade_strength_20261021"
 V3_WEIGHTS = {
     "trend": 0,
     "liquidity": 60,
@@ -136,11 +137,15 @@ def select_live_v3_candidates(
 ) -> dict:
     """Score live candidates and return regular/rescue/emergency selections.
 
-    A non-empty input guarantees at least ``minimum_daily_picks`` selections.
-    An empty market-data input is reported explicitly rather than fabricating a stock.
+    필수 체결강도를 받은 후보 안에서 최소 추천을 적용한다.
+    필수 자료가 없으면 추천을 만들어내지 않는다.
     """
     rows_by_code: dict[str, dict] = {}
+    unavailable_codes = []
     for candidate in candidates or []:
+        if not has_trade_execution_strength(candidate):
+            unavailable_codes.append(str(candidate.get("stock_code") or candidate.get("code") or ""))
+            continue
         row = live_candidate_to_v3_row(candidate)
         code = str(row.get("stock_code") or "")
         if not code:
@@ -200,6 +205,7 @@ def select_live_v3_candidates(
         "candidate_count": len(rows),
         "minimum_pick_satisfied": len(selected) >= minimum_daily_picks,
         "data_unavailable": not rows,
+        "execution_strength_unavailable_codes": unavailable_codes,
         "policy": {
             "engine": V3_ENGINE_NAME,
             "version": V3_ENGINE_VERSION,

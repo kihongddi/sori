@@ -41,6 +41,9 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             return None, "snapshot_time_missing"
         if stamp > datetime.now(_KST):
             return None, "snapshot_from_future"
+        strength = kw.parse_execution_strength(snapshot.get("execution_strength"))
+        if strength is None:
+            return None, "execution_strength_unavailable"
         values = [snapshot.get(key) for key in columns]
         if any(value is None for value in values):
             return None, "snapshot_fields_missing"
@@ -105,6 +108,9 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             "candidate_price_timestamp": timestamp, "candidate_bar_date": as_of.isoformat(),
             "candidate_received_at": snapshot.get("received_at") if snapshot else None,
             "candidate_market_scope": snapshot.get("market_scope") if snapshot else "KRX regular session",
+            "execution_strength": strength if snapshot is not None else None,
+            "execution_strength_source": "trade_strength" if snapshot is not None else "unavailable",
+            "execution_strength_timestamp": timestamp,
             "candidate_history_count": len(frame)}, ""
 
 
