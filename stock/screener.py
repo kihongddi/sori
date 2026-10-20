@@ -25,6 +25,7 @@
 
 import logging
 import os
+import re
 from datetime import date, datetime
 
 from stock.data import (

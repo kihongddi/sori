@@ -474,6 +474,7 @@ def get_market_snapshots(codes: list[str]) -> dict[str, dict]:
         rows = _call_all("ka10095", "/api/dostk/stkinfo",
                          {"stk_cd": "|".join(code + "_AL" for code in batch)},
                          list_key="atn_stk_infr")
+        received_at = datetime.now().astimezone().isoformat()
         for raw in rows:
             code = str(raw.get("stk_cd") or "").split("_")[0]
             if code not in batch or code in result:
@@ -487,6 +488,7 @@ def get_market_snapshots(codes: list[str]) -> dict[str, dict]:
             result[code] = {
                 "stock_code": code, "date": str(raw.get("dt") or ""),
                 "time": str(raw.get("cntr_tm") or ""), "source": "ka10095_AL",
+                "received_at": received_at,  # 조회 응답 시각. 마지막 체결 시각(time)과 다르다.
                 "Open": number("open_pric", absolute=True),
                 "High": number("high_pric", absolute=True),
                 "Low": number("low_pric", absolute=True),

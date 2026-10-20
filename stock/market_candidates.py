@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date, datetime, timedelta
+from math import isfinite
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -22,23 +23,36 @@ def candidate_rank(item: dict) -> tuple:
 
 
 def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapshot: dict | None) -> tuple[dict | None, str]:
+    columns = ("Open", "High", "Low", "Close", "Volume", "Value")
+    if not isinstance(history.index, pd.DatetimeIndex) or history.index.hasnans or history.index.has_duplicates:
+        return None, "history_dates_invalid"
+    if not set(columns) <= set(history.columns):
+        return None, "history_fields_missing"
     frame = history.loc[history.index.date <= as_of].copy()
+    frame = frame.loc[:, columns].sort_index().apply(pd.to_numeric, errors="coerce")
     price_source = "KRX regular-session daily bar"
     timestamp = None
     if snapshot is not None:
         if snapshot.get("date") != as_of.strftime("%Y%m%d"):
             return None, "snapshot_date_mismatch"
         try:
-            stamp = datetime.strptime(snapshot["date"] + snapshot.get("time", ""), "%Y%m%d%H%M%S").replace(tzinfo=_KST)
+            stamp = datetime.strptime(snapshot["date"] + str(snapshot.get("time") or ""), "%Y%m%d%H%M%S").replace(tzinfo=_KST)
         except ValueError:
             return None, "snapshot_time_missing"
         if stamp > datetime.now(_KST):
             return None, "snapshot_from_future"
-        values = [snapshot.get(key) for key in ("Open", "High", "Low", "Close", "Volume", "Value")]
+        values = [snapshot.get(key) for key in columns]
         if any(value is None for value in values):
             return None, "snapshot_fields_missing"
+        try:
+            values = [float(value) for value in values]
+            base_price = float(snapshot.get("base_price") or 0)
+        except (ValueError, TypeError, OverflowError):
+            return None, "snapshot_numbers_invalid"
+        if not all(isfinite(value) for value in (*values, base_price)):
+            return None, "snapshot_numbers_invalid"
         if not frame.empty and frame.index[-1].date() < as_of:
-            if snapshot.get("base_price") is None or float(frame.iloc[-1]["Close"]) != snapshot["base_price"]:
+            if base_price <= 0 or float(frame.iloc[-1]["Close"]) != base_price:
                 return None, "history_price_basis_mismatch"
         frame.loc[pd.Timestamp(as_of)] = values
         price_source, timestamp = snapshot["source"], stamp.isoformat()
@@ -46,8 +60,10 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
         return None, "history_date_missing"
     if len(frame) < 35:  # 현재 기술엔진의 MACD 계산에 필요한 최소 길이
         return None, "indicator_history_insufficient"
-    if frame[["Open", "High", "Low", "Close", "Volume", "Value"]].isna().any().any():
+    if frame.isna().any().any():
         return None, "history_fields_missing"
+    if frame.isin([float("inf"), -float("inf")]).any().any() or (frame < 0).any().any():
+        return None, "history_numbers_invalid"
     last = frame.iloc[-1]
     if min(last["Open"], last["High"], last["Low"], last["Close"]) <= 0 or last["Volume"] <= 0:
         return None, "no_trades_or_price"
@@ -87,6 +103,8 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             "trading_value": float(last["Value"]), "volume_ratio20": ratio,
             "candidate_price": float(last["Close"]), "candidate_price_source": price_source,
             "candidate_price_timestamp": timestamp, "candidate_bar_date": as_of.isoformat(),
+            "candidate_received_at": snapshot.get("received_at") if snapshot else None,
+            "candidate_market_scope": snapshot.get("market_scope") if snapshot else "KRX regular session",
             "candidate_history_count": len(frame)}, ""
 
 

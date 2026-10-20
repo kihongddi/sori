@@ -101,6 +101,8 @@ def test_kiwoom_batches_all_codes_and_converts_million_won(monkeypatch):
     assert len(result)==130 and list(map(len,calls))==[50,50,30]
     assert result["000000"]["Value"]==12000000 and result["000000"]["Close"]==100
     assert result["000000"]["execution_strength"] is None
+    assert datetime.fromisoformat(result["000000"]["received_at"]).tzinfo is not None
+    assert result["000000"]["time"] == "153000"
 
 
 def test_whole_market_source_returns_more_than_160_before_final_merge(monkeypatch):
@@ -188,3 +190,100 @@ def test_theme_constituent_collection_keeps_second_theme(monkeypatch):
     tm._append_theme_stocks([{"keyword":"반도체","diff":3},{"keyword":"AI","diff":4}],
                             stocks_per_theme=10,seen_codes=set(),result=rows)
     assert len(rows)==1 and rows[0]["candidate_themes"]==["AI","반도체"]
+
+
+@pytest.mark.parametrize("column,value", [
+    ("Close", float("inf")), ("Close", -1),
+    ("Volume", -100), ("Value", -100),
+])
+def test_invalid_historical_numbers_do_not_get_normal_candidate_score(column, value):
+    broken = frame().astype(float)
+    broken.loc[broken.index[10], column] = value
+    item, reason = mc._candidate("005930", {}, broken, date(2026, 10, 19), None)
+    assert item is None and reason == "history_numbers_invalid"
+
+
+@pytest.mark.parametrize("time", [None, "", "not-a-time", "256100"])
+def test_missing_or_invalid_trade_time_returns_reason_instead_of_crashing(time):
+    item, reason = mc._candidate("005930", {}, frame(), date(2026, 10, 20),
+                                 {"date": "20261020", "time": time})
+    assert item is None and reason == "snapshot_time_missing"
+
+
+def test_history_column_order_does_not_swap_snapshot_price_and_volume(monkeypatch):
+    fixed = datetime(2026, 10, 20, 19, 40, tzinfo=ZoneInfo("Asia/Seoul"))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+    monkeypatch.setattr(mc, "datetime", Clock)
+    snapshot = {"date": "20261020", "time": "153000", "received_at": fixed.isoformat(),
+                "Open": 190, "High": 192, "Low": 188, "Close": 191,
+                "Volume": 200000, "Value": 38000000, "base_price": 189,
+                "source": "ka10095_AL", "market_scope": "KRX+NXT"}
+    normal, _ = mc._candidate("005930", {}, frame(), fixed.date(), snapshot)
+    reversed_columns, reason = mc._candidate("005930", {}, frame().iloc[:, ::-1], fixed.date(), snapshot)
+    assert not reason and normal == reversed_columns
+    assert normal["candidate_price_timestamp"] == "2026-10-20T15:30:00+09:00"
+    assert normal["candidate_received_at"] == fixed.isoformat()
+    assert normal["candidate_market_scope"] == "KRX+NXT"
+
+
+@pytest.mark.parametrize("field,value", [("Close", float("inf")), ("Volume", "broken"), ("base_price", float("nan"))])
+def test_invalid_snapshot_numbers_have_a_clear_missing_reason(monkeypatch, field, value):
+    fixed = datetime(2026, 10, 20, 19, 40, tzinfo=ZoneInfo("Asia/Seoul"))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+    monkeypatch.setattr(mc, "datetime", Clock)
+    snapshot = {"date": "20261020", "time": "193900", "Open": 190, "High": 192,
+                "Low": 188, "Close": 190, "Volume": 100000, "Value": 19000000,
+                "base_price": 189, "source": "ka10095_AL", field: value}
+    item, reason = mc._candidate("005930", {}, frame(), fixed.date(), snapshot)
+    assert item is None and reason == "snapshot_numbers_invalid"
+
+
+def test_duplicate_history_dates_and_missing_columns_are_not_normal_data():
+    broken = frame()
+    broken.index = pd.DatetimeIndex([broken.index[0]] * len(broken))
+    assert mc._candidate("005930", {}, broken, date(2026, 10, 19), None)[1] == "history_dates_invalid"
+    assert mc._candidate("005930", {}, frame().drop(columns="Volume"), date(2026, 10, 19), None)[1] == "history_fields_missing"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("14,458백만", 14458000000), ("753억원", 75300000000),
+    ("7,527,020만원", 75270200000), ("1조 5,656억", 1565600000000),
+])
+def test_existing_quote_fallback_can_parse_korean_amount_units(text, expected):
+    from stock.screener import _parse_trading_value
+    assert _parse_trading_value(text) == expected
+
+
+def test_known_closed_days_are_not_queried_again_between_cached_days(monkeypatch):
+    calls = []
+    def daily(day):
+        calls.append(day)
+        return {"005930": [100, 102, 98, 101, 100, 10100]}
+    monkeypatch.setattr(km, "_daily_rows", daily)
+    frames, _ = km.get_history(date(2026, 10, 12), bars=2)
+    # 10/9 한글날과 주말을 건너뛴다.
+    assert calls == [date(2026, 10, 12), date(2026, 10, 8)]
+    assert list(frames["005930"].index.date) == [date(2026, 10, 8), date(2026, 10, 12)]
+    km.get_history(date(2026, 10, 12), bars=2)
+    assert len(calls) == 2
+
+
+def test_unpublished_trading_day_is_retried_not_saved_as_a_holiday(monkeypatch):
+    calls = []
+    ready = False
+    def daily(day):
+        calls.append(day)
+        return {} if day == date(2026, 10, 20) and not ready else {"005930": [100, 102, 98, 101, 100, 10100]}
+    monkeypatch.setattr(km, "_daily_rows", daily)
+    _, first = km.get_history(date(2026, 10, 20), bars=2)
+    assert first["history_end"] == "2026-10-19"
+    ready = True
+    _, second = km.get_history(date(2026, 10, 20), bars=2)
+    assert second["history_end"] == "2026-10-20"
+    assert calls.count(date(2026, 10, 20)) == 2

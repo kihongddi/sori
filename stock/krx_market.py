@@ -14,6 +14,7 @@ import pandas as pd
 import requests
 
 from config import KRX_API_KEY
+from utils.market_calendar import is_market_day
 
 logger = logging.getLogger("sori.stock.krx_market")
 _CACHE_PATH = Path(__file__).resolve().parents[1] / "data" / "market_history.json"
@@ -161,7 +162,7 @@ def get_history(as_of: date, *, bars: int = 90) -> tuple[dict[str, pd.DataFrame]
             if cursor.weekday() < 5:
                 key = cursor.isoformat()
                 rows = cache.get(key)
-                if rows is None:
+                if rows is None and is_market_day(cursor):
                     rows = _daily_rows(cursor)
                     if rows:
                         cache[key] = rows
