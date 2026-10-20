@@ -62,3 +62,21 @@ def test_ai_failure_returns_rule_explanation(monkeypatch):
 
     assert "선정 근거:" in result
     assert "offline" not in result
+
+
+def test_ai_worker_warning_is_collected_without_private_response_text(monkeypatch):
+    import logging
+    from telegram_bot import sender
+    monkeypatch.setattr(analyzer, "build_swing_prompt", lambda *a, **k: "입력")
+    def response(*args, **kwargs):
+        logging.getLogger("sori.llm").warning("DO_NOT_COPY_PRIVATE_AI_RESPONSE")
+        return ai_client.AIResult("선정 근거: 계산 자료를 확인했습니다.", ())
+    monkeypatch.setattr(ai_client, "call_ai_with_status", response)
+    issues = []
+    scope = sender.begin_recommendation_issues(issues)
+    try:
+        result = asyncio.run(analyzer.analyze_swing({"stock_code": "005930", "name": "시험", "current_price": 100}))
+    finally:
+        sender.end_recommendation_issues(scope)
+    assert "선정 근거" in result and any(item["stage"] == "AI 처리" for item in issues)
+    assert "DO_NOT_COPY" not in str(issues)

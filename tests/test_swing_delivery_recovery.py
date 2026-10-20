@@ -11,6 +11,8 @@ from scheduler import jobs, state
 from stock import analyzer, backtest, data, screener, theme_mapper, v3_shadow_tracker
 from telegram_bot import sender
 
+_real_error_alert = sender.send_error_alert
+
 
 @pytest.fixture
 def delivery(monkeypatch, tmp_path):
@@ -74,6 +76,7 @@ def test_all_required_delivery_and_storage_precede_completion(delivery):
     assert "swing_recommendation_progress" not in state.load_job_state()
     assert len(state.load_daily_recommendations()["2026-10-16"]["items"]) == 2
     assert jobs._swing_reco_running is False
+    assert not any("추천 후 오류 요약" in text for text in delivery.sent)
     sent = list(delivery.sent)
     assert delivery.call() is True
     assert delivery.sent == sent
@@ -136,7 +139,9 @@ def test_completion_save_failure_stays_retryable(delivery, monkeypatch):
     sent = list(delivery.sent)
     monkeypatch.setattr(state, "_save_json", original)
     assert delivery.call() is True
-    assert delivery.sent == sent
+    assert delivery.sent[:len(sent)] == sent
+    assert len(delivery.sent) == len(sent) + 1
+    assert "추천 후 오류 요약" in delivery.sent[-1]
 
 
 @pytest.mark.parametrize("failure", ["start", "collection", "screen", "database", "price"])
@@ -190,6 +195,89 @@ def test_corrupt_original_is_not_overwritten(delivery):
 
 
 def test_previous_day_progress_is_not_replayed(delivery):
-    state.save_swing_progress({"rec_date": "2026-10-15", "selection": {"bad": "old"}})
+    state.save_swing_progress({"rec_date": "2026-10-15", "selection": {"bad": "old"},
+                               "issues": [{"reason": "체결강도 미수신", "codes": ["000001"]}]})
     assert delivery.call() is True
     assert delivery.collected == 1
+    assert len(state.load_daily_recommendations()["2026-10-16"]["items"]) == 2
+
+
+def test_data_ai_and_storage_errors_are_reported_once_after_recommendations(delivery, monkeypatch):
+    import logging
+    def collect(**kwargs):
+        delivery.collected += 1
+        sender.record_recommendation_issue("후보 자료", "체결강도 미수신", target="제외종목(000003)",
+                                           handling="해당 종목은 이번 후보에서 제외")
+        logging.getLogger("sori.stock.data").warning("DO_NOT_COPY_PRIVATE_RESPONSE")
+        return deepcopy(delivery.stocks)
+    async def analyze(stock):
+        stock["ai_explanation_issue_labels"] = ["AI 응답 없음"]
+        return "계산된 자료로 설명합니다."
+    def shadow(*args, **kwargs):
+        raise OSError("DO_NOT_COPY_PRIVATE_STORAGE_ERROR")
+    monkeypatch.setattr(theme_mapper, "get_broad_swing_candidates", collect)
+    monkeypatch.setattr(analyzer, "analyze_swing", analyze)
+    monkeypatch.setattr(v3_shadow_tracker, "record_v3_shadow_screen", shadow)
+    # 일반 오류 전송도 실제 수집기로 확인한다. 실제 네트워크 전송은 막는다.
+    monkeypatch.setattr(sender, "send_error_alert", _real_error_alert)
+    monkeypatch.setattr(sender, "send_message", lambda text: pytest.fail("추천 전 개별 오류 DM 금지"))
+    assert delivery.call() is True
+    summaries = [text for text in delivery.sent if "추천 후 오류 요약" in text]
+    assert len(summaries) == 1 and delivery.sent[-1] == summaries[0]
+    assert "체결강도 미수신" in summaries[0] and "AI 응답 없음" in summaries[0]
+    assert "DO_NOT_COPY" not in summaries[0]
+    assert all("진입 기준가" in text for text in delivery.sent[1:-1])
+    assert len(state.load_daily_recommendations()["2026-10-16"]["items"]) == 2
+    sent = list(delivery.sent)
+    assert delivery.call() is True and delivery.sent == sent
+
+
+def test_summary_send_failure_retries_only_summary_after_restart(delivery, monkeypatch):
+    def collect(**kwargs):
+        delivery.collected += 1
+        sender.record_recommendation_issue("차트 자료", "차트 조회 재시도 발생")
+        return deepcopy(delivery.stocks)
+    monkeypatch.setattr(theme_mapper, "get_broad_swing_candidates", collect)
+    delivery.fail = lambda text: "추천 후 오류 요약" in text
+    assert delivery.call() is False
+    assert "job_swing_recommendation" not in state.load_job_state()
+    progress = state.load_swing_progress("2026-10-16")
+    assert progress["issues"] and progress["messages"]["issue_summary"]["sent"] == 0
+    state._SESSION_JOB_STATE.clear()
+    delivery.fail = None
+    assert delivery.call() is True
+    assert delivery.collected == 1
+    assert sum("오늘 추천:" in text for text in delivery.sent) == 1
+    assert sum("진입 기준가" in text for text in delivery.sent) == 2
+    assert sum("추천 후 오류 요약" in text for text in delivery.sent) == 2
+
+
+def test_successful_summary_is_not_repeated_when_only_completion_storage_failed(delivery, monkeypatch):
+    def collect(**kwargs):
+        sender.record_recommendation_issue("후보 자료", "일부 시세 미수신")
+        return deepcopy(delivery.stocks)
+    monkeypatch.setattr(theme_mapper, "get_broad_swing_candidates", collect)
+    original = state._save_json
+    monkeypatch.setattr(state, "_save_json", lambda path, payload, label:
+                        False if label == "추천 완료 기록" else original(path, payload, label))
+    assert delivery.call() is False
+    sent = list(delivery.sent)
+    monkeypatch.setattr(state, "_save_json", original)
+    assert delivery.call() is True and delivery.sent == sent
+
+
+def test_missing_strength_stock_stays_excluded_for_same_day_recovery(delivery, monkeypatch):
+    def collect(**kwargs):
+        delivery.collected += 1
+        if delivery.collected == 1:
+            sender.record_recommendation_issue("후보 자료", "체결강도 미수신", code="000002",
+                                               target="시험둘(000002)", handling="해당 종목은 이번 후보에서 제외")
+            raise RuntimeError("첫 후보 수집 도중 오류")
+        return deepcopy(delivery.stocks)
+    monkeypatch.setattr(theme_mapper, "get_broad_swing_candidates", collect)
+    assert delivery.call() is False
+    state._SESSION_JOB_STATE.clear()
+    assert delivery.call() is True
+    items = state.load_daily_recommendations()["2026-10-16"]["items"]
+    assert [item["stock_code"] for item in items] == ["000001"]
+    assert "시험둘(000002)" in delivery.sent[-1]

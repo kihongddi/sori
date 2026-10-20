@@ -119,3 +119,16 @@ def test_legacy_score_does_not_silently_change_zero_strength_to_fifty():
 def test_kiwoom_latest_trade_does_not_convert_missing_strength_to_zero(monkeypatch):
     monkeypatch.setattr(kw, "_call", lambda *a, **k: {"cntr_infr": [{"cur_prc": "191", "cntr_str": ""}]})
     assert kw.get_current_price("005930_AL")["strength"] is None
+
+
+def test_empty_investor_response_is_recorded_without_fabricating_zero(monkeypatch):
+    from telegram_bot import sender
+    prepare_enrichment(monkeypatch, {"date": "20261020", "time": "194000", "execution_strength": 121.17})
+    issues = []
+    scope = sender.begin_recommendation_issues(issues)
+    try:
+        item = screener.enrich_stock({"stock_code": "005930"})
+    finally:
+        sender.end_recommendation_issues(scope)
+    assert item["inv_foreign"] is None and item["inv_inst"] is None
+    assert any(row["stage"] == "수급 자료" for row in issues)

@@ -14,6 +14,23 @@ from stock.overnight_technical import analyze_overnight_setup
 
 MAX_CANDIDATES = 160
 _KST = ZoneInfo("Asia/Seoul")
+_DATA_ISSUES = {
+    "execution_strength_unavailable": "체결강도 미수신",
+    "snapshot_missing": "당일 시세 미수신",
+    "snapshot_date_mismatch": "시세 날짜 불일치",
+    "snapshot_time_missing": "체결 시각 미수신 또는 형식 오류",
+    "snapshot_from_future": "시세 시각 불일치",
+    "snapshot_fields_missing": "시세 필수 항목 미수신",
+    "snapshot_numbers_invalid": "시세 숫자 오류",
+    "history_missing": "과거 차트 미수신",
+    "history_date_missing": "차트 기준일 자료 미수신",
+    "history_dates_invalid": "차트 날짜 오류",
+    "history_fields_missing": "차트 필수 항목 미수신",
+    "history_numbers_invalid": "차트 숫자 오류",
+    "history_price_basis_mismatch": "차트와 시세의 가격 기준 불일치",
+    "invalid_price_range": "시가·고가·저가·현재가 관계 오류",
+    "previous_price_missing": "이전 거래일 가격 미수신",
+}
 
 
 def candidate_rank(item: dict) -> tuple:
@@ -163,6 +180,13 @@ def collect_market_candidates(as_of: date | None = None) -> tuple[list[dict], di
                "excluded_counts": dict(Counter(excluded.values())),
                "missing_counts": dict(Counter(missing.values())), "live": live,
                "preselection_rule": "existing_overnight_technical; not backtest-optimized"}
+    if live:
+        from telegram_bot.sender import record_recommendation_issue
+        for code, reason in missing.items():
+            if reason in _DATA_ISSUES:
+                name = members.get(code, {}).get("name") or code
+                record_recommendation_issue("후보 자료", _DATA_ISSUES[reason], target=f"{name}({code})",
+                                            handling="해당 종목은 이번 후보에서 제외", code=code)
     # 160개 제한은 이 함수가 아닌 출처 합치기가 끝난 외부 한 곳에서만 적용한다.
     for row in results:
         row["candidate_pool_coverage"] = summary

@@ -12,6 +12,7 @@ import os
 import re
 import requests
 import time
+from contextvars import ContextVar
 from threading import RLock
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from utils.ai_output_guard import ai_output_quality_error
@@ -322,6 +323,109 @@ _error_last_sent: dict[str, float] = {}
 _error_pending: dict[str, str] = {}
 _error_lock = RLock()
 
+# 추천 작업에만 적용한다. 다른 명령·정기 작업의 오류 알림은 그대로 유지한다.
+_recommendation_issues = ContextVar("recommendation_issues", default=None)
+
+
+def record_recommendation_issue(stage: str, reason: str, *, target: str = "",
+                                handling: str = "", location: str = "", kind: str = "", code: str = "") -> bool:
+    """원문 응답·프롬프트 없이 확인 항목을 묶는다. 수집 중이 아니면 전송하지 않는다."""
+    active = _recommendation_issues.get()
+    if active is None or not active["active"]:
+        return False
+    issues, lock = active["issues"], active["lock"]
+    fields = dict(stage=stage, reason=reason, handling=handling, location=location, kind=kind)
+    with lock:
+        if not active["active"]:
+            return False
+        item = next((row for row in issues if all(row.get(key, "") == value for key, value in fields.items())), None)
+        if item is None:
+            item = {**fields, "targets": []}
+            issues.append(item)
+        if target and target not in item["targets"]:
+            item["targets"].append(target)
+        if code and code not in item.setdefault("codes", []):
+            item["codes"].append(code)
+    return True
+
+
+class _RecommendationIssueHandler(logging.Handler):
+    def emit(self, record):
+        if record.name == "sori.sender" or record.levelno < logging.WARNING:
+            return
+        name = record.name
+        stage = ("AI 처리" if name == "sori.llm" or "analyzer" in name
+                 else "키움 조회" if "kiwoom" in name
+                 else "토스 조회" if "toss" in name
+                 else "테마 자료" if "theme" in name
+                 else "거래량 자료" if "volume" in name
+                 else "후보 계산" if "screener" in name
+                 else "추천 작업" if "scheduler" in name
+                 else "시세·차트·수급" if "stock.data" in name
+                 else "보조 처리")
+        # getMessage()/args는 읽지 않는다. API 원문·키·AI 입력이 섞일 수 있다.
+        record_recommendation_issue(
+            stage, "처리 경고" if record.levelno < logging.ERROR else "처리 오류",
+            location=f"{os.path.basename(record.pathname)}:{record.lineno}",
+            kind=record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else "")
+
+
+def begin_recommendation_issues(issues: list[dict]):
+    if not isinstance(issues, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("targets"), list)
+        or any(not isinstance(value, str) for value in row["targets"])
+        or not isinstance(row.get("codes", []), list)
+        or any(not isinstance(value, str) for value in row.get("codes", []))
+        or any(not isinstance(row.get(key, ""), str) for key in ("stage", "reason", "handling", "location", "kind"))
+        for row in issues
+    ):
+        raise ValueError("추천 오류 기록 형식 오류")
+    token = _recommendation_issues.set({"issues": issues, "lock": RLock(), "active": True})
+    handler = _RecommendationIssueHandler()
+    logging.getLogger("sori").addHandler(handler)
+    return token, handler
+
+
+def end_recommendation_issues(scope) -> None:
+    token, handler = scope
+    active = _recommendation_issues.get()
+    with active["lock"]:
+        active["active"] = False
+    logging.getLogger("sori").removeHandler(handler)
+    handler.close()
+    _recommendation_issues.reset(token)
+
+
+def format_recommendation_issues(issues: list[dict], day: str) -> str:
+    """긴 목록도 한 통으로 요약한다. 전체 확인 항목은 기존 추천 검사 기록에 남긴다."""
+    groups = {}
+    for item in issues:
+        key = (item.get("stage", "확인"), item.get("reason", "처리 오류"), item.get("handling", ""))
+        group = groups.setdefault(key, {"targets": [], "locations": []})
+        for target in item.get("targets", []):
+            if target not in group["targets"]:
+                group["targets"].append(target)
+        if item.get("location") and item["location"] not in group["locations"]:
+            group["locations"].append(item["location"])
+    if not groups:
+        return ""
+    lines = [f"⚠️ <b>[추천 후 오류 요약]</b> {html.escape(day)}"]
+    for index, ((stage, reason, handling), group) in enumerate(groups.items()):
+        block = [f"• {html.escape(stage)}: {html.escape(reason)}"]
+        targets = group["targets"]
+        if targets:
+            block.append("  대상: " + html.escape(", ".join(str(x)[:60] for x in targets[:3]))
+                         + (f" 외 {len(targets) - 3}종목" if len(targets) > 3 else ""))
+        if handling:
+            block.append(f"  처리: {html.escape(handling)}")
+        elif group["locations"]:
+            block.append("  확인 위치: " + html.escape(", ".join(group["locations"][:2])))
+        if len("\n".join(lines + block)) > 2800:
+            lines.append(f"• 나머지 {len(groups) - index}종류는 추천 검사 기록에 보관했습니다.")
+            break
+        lines.extend(block)
+    return "\n".join(lines)
+
 _STATUS_COOLDOWN_SECONDS = 6 * 60 * 60
 _status_last_sent: dict[str, float] = {}
 
@@ -379,6 +483,8 @@ def send_error_alert(context: str, error: Exception, tb_str: str = "") -> bool:
     kind = type(error).__name__
     key = hashlib.sha256(f"{group}:{kind}:{location}".encode()).hexdigest()[:10]
     logger.error("오류 확인번호=%s 작업=%s 위치=%s 종류=%s", key, label, location, kind)
+    if not critical and record_recommendation_issue(label, "처리 오류", location=location, kind=kind):
+        return True
     now = time.time()
     with _error_lock:
         # 오래된 사건만 버린다. 못 보낸 오류는 연결 회복 시 다시 안내한다.

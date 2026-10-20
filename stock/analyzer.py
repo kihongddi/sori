@@ -398,7 +398,6 @@ async def analyze_swing(stock: dict) -> str:
     오버나이트 스윙 전용 분석.
     stock: screener.py가 반환한 enrich된 종목 dict
     """
-    loop = asyncio.get_event_loop()
     code = stock.get("stock_code", "")
     name = stock.get("name", code)
 
@@ -462,8 +461,7 @@ async def analyze_swing(stock: dict) -> str:
 
         from utils.ai_client import AIResult, call_ai_with_status, issue_labels, record_ai_replacement
         try:
-            ai_result = await loop.run_in_executor(
-                None,
+            ai_result = await asyncio.to_thread(
                 lambda: call_ai_with_status(
                     "너는 단기 스윙 트레이더 전문 애널리스트야. 오버나이트 매매 관점으로 한국어 본문만 답변하고 내부 작성 지침은 출력하지 마.",
                     prompt,

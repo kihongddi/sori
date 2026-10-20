@@ -28,6 +28,7 @@ import os
 import re
 from datetime import date, datetime
 from stock import kiwoom_api as kw
+from telegram_bot.sender import record_recommendation_issue
 
 from stock.data import (
     get_ohlcv,
@@ -913,6 +914,11 @@ def enrich_stock(
         enriched["inv_indiv"]   = inv_raw.get("indiv")
         enriched["investor_flow_source"] = inv_raw.get("source", "")
         enriched["investor_flow"] = dict(inv_raw)
+        unknown = [label for key, label in (("foreign", "외국인"), ("inst", "기관"), ("indiv", "개인"))
+                   if inv_raw.get(key) is None]
+        if unknown:
+            record_recommendation_issue("수급 자료", "·".join(unknown) + " 수급 미확인",
+                                        target=f"{enriched.get('name') or code6}({code6})")
     except Exception as e:
         try:
             import traceback
@@ -938,7 +944,8 @@ def enrich_stock(
         else:
             enriched["program_net"] = 0
             enriched["program_ratio"] = 0
-    except Exception:
+    except Exception as error:
+        logger.warning("프로그램 수급 조회 실패 (%s): %s", code6, type(error).__name__)
         enriched["program_net"] = 0
         enriched["program_ratio"] = 0
 
@@ -986,6 +993,7 @@ def enrich_stock(
             rsi = enriched["analysis_indicators"]["rsi"]
             enriched["rsi"] = rsi if rsi is not None else 50.0
         else:
+            record_recommendation_issue("차트 자료", "일봉 자료 미수신", target=f"{enriched.get('name') or code6}({code6})")
             enriched.setdefault("overnight_score", 0)
             enriched.setdefault("overnight_verdict", "데이터 부족")
             enriched.setdefault("execution_strength", 50.0)
@@ -1111,6 +1119,9 @@ def screen_stocks(
 
         # 필수 자료 미수신은 위험 추천/최소 1개 보충으로 되살리지 않는다.
         if as_of is None and not kw.has_trade_execution_strength(e):
+            record_recommendation_issue("후보 자료", "체결강도 미수신",
+                                        target=f"{name}({stock.get('stock_code')})",
+                                        handling="해당 종목은 이번 후보에서 제외", code=stock.get("stock_code", ""))
             filtered_out.append({"name": name, "stock_code": stock.get("stock_code"),
                                  "reason": "체결강도 미수신"})
             continue

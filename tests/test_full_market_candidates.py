@@ -287,3 +287,34 @@ def test_unpublished_trading_day_is_retried_not_saved_as_a_holiday(monkeypatch):
     _, second = km.get_history(date(2026, 10, 20), bars=2)
     assert second["history_end"] == "2026-10-20"
     assert calls.count(date(2026, 10, 20)) == 2
+
+
+def test_full_market_missing_strength_is_reported_but_normal_no_trade_is_not(monkeypatch):
+    from telegram_bot import sender
+    fixed = datetime(2026, 10, 20, 19, 40, tzinfo=ZoneInfo("Asia/Seoul"))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+    monkeypatch.setattr(mc, "datetime", Clock)
+    members = {code: {"name": code, "market": market} for code, market in
+               (("000001", "KOSPI"), ("000002", "KOSDAQ"), ("000003", "KOSDAQ"))}
+    monkeypatch.setattr(mc, "get_history", lambda *a, **k: ({code: frame() for code in members}, {"history_end": "2026-10-19"}))
+    monkeypatch.setattr(mc, "get_universe", lambda day: (members, {"listed": 3, "listed_by_market": {"KOSPI": 1, "KOSDAQ": 2}, "excluded": {}}))
+    monkeypatch.setattr(kw, "get_stock_master", lambda **kwargs: members)
+    snapshot = {"date": "20261020", "time": "193900", "Open": 190, "High": 192, "Low": 188,
+                "Close": 190, "Volume": 100000, "Value": 19000000, "base_price": 189,
+                "source": "ka10095_AL", "execution_strength": 100}
+    monkeypatch.setattr(kw, "get_market_snapshots", lambda codes: {
+        "000001": snapshot, "000002": {**snapshot, "execution_strength": None},
+        "000003": {**snapshot, "Volume": 0}})
+    issues = []
+    scope = sender.begin_recommendation_issues(issues)
+    try:
+        rows, coverage = mc.collect_market_candidates()
+    finally:
+        sender.end_recommendation_issues(scope)
+    assert [row["stock_code"] for row in rows] == ["000001"]
+    assert coverage["missing_counts"] == {"execution_strength_unavailable": 1, "no_trades_or_price": 1}
+    assert len(issues) == 1 and issues[0]["reason"] == "체결강도 미수신"
+    assert issues[0]["targets"] == ["000002(000002)"]

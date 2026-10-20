@@ -15,6 +15,7 @@ import re
 import time as _time_module
 from datetime import time, datetime, timedelta
 from functools import lru_cache, partial
+from contextvars import copy_context
 from telegram.ext import ContextTypes
 from scheduler.state import load_daily_recommendations as _load_daily_recommendations
 from scheduler.state import load_job_state as _load_job_state
@@ -32,7 +33,10 @@ from scheduler.state import save_today_recommendations as _save_today_recommenda
 from scheduler.state import should_run_job_today as _should_run_job_today
 from scheduler.state import update_pending_noon_feedback as _update_pending_noon_feedback
 from telegram_bot.sender import (
-    format_ai_issue_message,
+    begin_recommendation_issues,
+    end_recommendation_issues,
+    format_recommendation_issues,
+    record_recommendation_issue,
     send_message,
     send_message_ok,
     send_status_alert,
@@ -70,7 +74,7 @@ def _env_float(name: str, default: float) -> float:
 def _run_sync(func, *args):
     """동기 함수를 executor에서 실행 (이벤트 루프 블로킹 방지)."""
     loop = asyncio.get_event_loop()
-    return loop.run_in_executor(None, func, *args)
+    return loop.run_in_executor(None, copy_context().run, func, *args)
 
 
 def _plain_text_from_html(text: str) -> str:
@@ -876,6 +880,7 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         return False
     _swing_reco_running = True
     progress = {}
+    issue_scope = None
 
     def checkpoint():
         if datetime.now(tz=_KST).date().isoformat() != day:
@@ -901,10 +906,15 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
         if str(_load_job_state().get("job_swing_recommendation") or "").startswith(day):
             return True
         progress = _load_swing_progress(day)
+        issue_scope = begin_recommendation_issues(progress.setdefault("issues", []))
         checkpoint()
         if "selection" not in progress:
             themes = await _run_sync(partial(theme_mapper.get_rising_themes, min_diff=3.0, limit=5))
             candidates = await _run_sync(partial(theme_mapper.get_broad_swing_candidates, themes=themes))
+            checkpoint()
+            excluded_today = {code for issue in progress["issues"] if issue.get("reason") == "체결강도 미수신"
+                              for code in issue.get("codes", [])}
+            candidates = [item for item in candidates if item.get("stock_code") not in excluded_today]
             if not candidates:
                 await send_once("⚠️ 추천에 필요한 후보 자료가 없습니다. 다음 복구 때 다시 확인합니다.", "empty")
                 return False
@@ -956,11 +966,13 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                     await _run_sync(send_error_alert, "추천 AI 설명", error)
                     report = ""
                 if not report or _has_model_artifact_text(report) or has_prompt_draft_artifacts(report):
+                    record_recommendation_issue("AI 설명", "응답 없음 또는 형식 오류", target=item.get("name", code),
+                                                handling="계산된 수치 설명으로 대체")
                     report = f"선정 근거: 규칙 점수 {float(item.get('screen_score') or 0):.1f}점. 계산된 자료를 기준으로 선정했습니다."
                 issue_labels = explanation_input.get("ai_explanation_issue_labels") or []
-                if issue_labels:
-                    progress.setdefault("ai_issues", []).append({
-                        "name": item.get("name", code), "reasons": issue_labels})
+                for label in issue_labels:
+                    record_recommendation_issue("AI 설명", label, target=item.get("name", code),
+                                                handling="계산된 수치 설명으로 대체")
                 warnings = " / ".join(str(x) for x in item.get("risk_warnings") or [])
                 prepared[code] = (
                     f"<b>[추천 {rank}/{len(picks)}] {html.escape(str(item.get('name') or code))}</b>\n"
@@ -972,13 +984,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 checkpoint()
             await send_once(prepared[code], f"recommendation:{code}")
 
-        if progress.get("ai_issues"):
-            issues = progress["ai_issues"]
-            await send_once(format_ai_issue_message(
-                "추천 설명", targets=[x["name"] for x in issues],
-                reasons=list(dict.fromkeys(r for x in issues for r in x["reasons"]))), "ai_issue")
-        if not _save_today_filter_audit(progress["audit"], now):
-            raise OSError("추천 검사 기록 저장 실패")
+        # 기존 복구 기록의 AI 항목도 새 오류 요약에 합친다.
+        for issue in progress.pop("ai_issues", []):
+            for reason in issue.get("reasons", []):
+                record_recommendation_issue("AI 설명", reason, target=issue.get("name", ""),
+                                            handling="계산된 수치 설명으로 대체")
         if not progress.get("shadow_saved"):
             try:
                 await _run_sync(partial(v3_shadow_tracker.record_v3_shadow_screen, day,
@@ -989,14 +999,30 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
             except Exception as error:
                 await _run_sync(send_error_alert, "V3 비교 기록 저장", error)
                 # 비교용 기록 실패는 이미 전달한 운영 추천을 무효로 만들지 않는다.
+        progress["audit"]["recommendation_issues"] = deepcopy(progress["issues"])
+        if not _save_today_filter_audit(progress["audit"], now):
+            raise OSError("추천 검사 기록 저장 실패")
+        summary = format_recommendation_issues(progress["issues"], day)
+        if summary:
+            pending = progress.get("messages", {}).get("issue_summary")
+            if pending and pending["sent"] == 0:
+                pending["parts"] = split_and_balance_html(summary)
+            await send_once(summary, "issue_summary")
         if not _complete_swing_recommendation(datetime.now(tz=_KST)):
             raise OSError("추천 완료 기록 저장 실패")
         return True
     except Exception as error:
         logger.exception("추천 미완료 — 완료된 전송은 보존하고 다음 복구에서 재시도")
+        if issue_scope is not None:
+            try:
+                checkpoint()
+            except Exception:
+                logger.warning("추천 오류 기록 저장 실패 — 기존 기록을 보존합니다")
         await _run_sync(send_error_alert, "15:00 추천 저장·전송", error)
         return False
     finally:
+        if issue_scope is not None:
+            end_recommendation_issues(issue_scope)
         _swing_reco_running = False
 
 

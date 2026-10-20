@@ -124,7 +124,10 @@ def _safe_usage_call(func, *args, **kwargs):
     logger.warning("AI 사용량 장부 작업 2회 실패: %s", last_error)
     if should_alert:
         try:
-            from telegram_bot.sender import send_message
+            from telegram_bot.sender import record_recommendation_issue, send_message
+
+            if record_recommendation_issue("AI 사용량 장부", "사용량 기록 실패", handling="추천은 계속 진행, 사용량 숫자는 일부 누락 가능"):
+                return None
 
             send_message(
                 "⚠️ <b>[AI 사용량 기록 오류]</b>\n"
