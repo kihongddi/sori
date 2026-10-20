@@ -12,6 +12,7 @@ import time as _time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from stock import kiwoom_api as kw
+from stock.market_candidates import MAX_CANDIDATES, candidate_rank, collect_market_candidates
 
 logger = logging.getLogger("sori.stock.theme_mapper")
 
@@ -22,10 +23,6 @@ _KIWOOM_SKIP_LOGGED: set[str] = set()
 # 15:00 스크리너 최소 후보 — 이보다 적으면 테마·임계 확장
 MIN_THEME_CANDIDATES = int(os.getenv("THEME_MIN_CANDIDATES", "15"))
 MAX_THEME_EXPAND = int(os.getenv("THEME_MAX_EXPAND", "15"))
-BROAD_SWING_MAX_CANDIDATES = int(os.getenv("BROAD_SWING_MAX_CANDIDATES", "80"))
-BROAD_SWING_UNIVERSE_SIZE = int(os.getenv("BROAD_SWING_UNIVERSE_SIZE", "180"))
-BROAD_SWING_MAX_SCAN = int(os.getenv("BROAD_SWING_MAX_SCAN", "120"))
-BROAD_SWING_MARKET_CANDIDATES = int(os.getenv("BROAD_SWING_MARKET_CANDIDATES", "45"))
 _KST = ZoneInfo("Asia/Seoul")
 
 
@@ -259,15 +256,15 @@ def _append_theme_stocks(
 ) -> int:
     """themes 순회해 result에 종목 추가. 종목이 1개 이상 추가된 테마 수 반환."""
     themes_with_stocks = 0
+    by_code = {row["stock_code"]: row for row in result}
     for theme in themes:
         stocks, source = _fetch_theme_constituents(theme)
         added = 0
         for s in stocks[:stocks_per_theme]:
             code = s.get("code", "") or s.get("stock_code", "")
-            if not code or code in seen_codes:
+            if not code:
                 continue
-            seen_codes.add(code)
-            result.append({
+            item = {
                 "stock_code": code,
                 "name": s.get("name", ""),
                 "theme": theme.get("keyword", ""),
@@ -278,8 +275,14 @@ def _append_theme_stocks(
                 "candidate_source": "theme",
                 "candidate_sources": ["theme"],
                 "candidate_source_labels": ["상승테마"],
-            })
-            added += 1
+            }
+            if code in by_code:
+                _merge_candidate(by_code[code], item)
+            else:
+                result.append(item)
+                by_code[code] = item
+                seen_codes.add(code)
+                added += 1
         if added > 0:
             themes_with_stocks += 1
         logger.info(
@@ -394,13 +397,23 @@ def _merge_candidate(target: dict, incoming: dict) -> None:
     target["candidate_sources"] = sources
     target["candidate_source_labels"] = labels
     target["candidate_source"] = sources[0] if sources else target.get("candidate_source")
+    if incoming.get("theme"):
+        themes = set(target.get("candidate_themes") or [])
+        if target.get("theme"):
+            themes.add(target["theme"])
+        themes.add(incoming["theme"])
+        target["candidate_themes"] = sorted(themes)
+        old_diff, new_diff = float(target.get("theme_diff") or 0), float(incoming.get("theme_diff") or 0)
+        if not target.get("theme") or new_diff > old_diff or (new_diff == old_diff and incoming["theme"] < target["theme"]):
+            for key in ("theme", "theme_diff", "theme_score", "theme_rank"):
+                target[key] = incoming.get(key, target.get(key, 0))
     if details:
         target["candidate_source_details"] = details
     if not target.get("name") and incoming.get("name"):
         target["name"] = incoming.get("name")
 
 
-def _dedupe_candidates(candidates: list[dict], *, limit: int) -> list[dict]:
+def _dedupe_candidates(candidates: list[dict], *, limit: int | None = None) -> list[dict]:
     by_code: dict[str, dict] = {}
     out: list[dict] = []
     for raw in candidates or []:
@@ -418,22 +431,23 @@ def _dedupe_candidates(candidates: list[dict], *, limit: int) -> list[dict]:
         by_code[code] = item
         out.append(item)
     # 제한 뒤에서 다시 발견된 종목의 출처도 먼저 합친다.
-    return out[:max(0, limit)]
+    out.sort(key=candidate_rank)
+    return out if limit is None else out[:max(0, min(limit, MAX_CANDIDATES))]
 
 
 def _volume_candidates() -> list[dict]:
     out: list[dict] = []
-    try:
-        from stock.volume_screener import scan_volume_record, scan_volume_surge
-        scans = (
-            ("volume_surge", "거래량급증", scan_volume_surge(top_n=30)),
-            ("volume_record", "거래량갱신", scan_volume_record(top_n=30)),
-        )
-    except Exception as e:
-        logger.warning("거래량 후보 수집 실패: %s", e)
-        return out
-
-    for source, label, rows in scans:
+    from stock.volume_screener import scan_volume_record, scan_volume_surge
+    scans = (("volume_surge", "거래량급증", scan_volume_surge),
+             ("volume_record", "거래량갱신", scan_volume_record))
+    for source, label, fetch in scans:
+        try:
+            rows = fetch(top_n=30)
+        except Exception as error:
+            logger.warning("거래량 출처 조회 실패 (%s): %s", source, type(error).__name__)
+            from telegram_bot.sender import send_error_alert
+            send_error_alert(f"거래량 후보 {source}", error)
+            continue
         for row in rows or []:
             code = _normalise_candidate_code(row)
             if not code:
@@ -466,39 +480,10 @@ def _volume_candidates() -> list[dict]:
 
 
 def _market_broad_candidates_today() -> list[dict]:
-    try:
-        from stock.data import resolve_code
-        from stock.market_candidates import build_momentum_candidates_for_date, krx_marcap_universe
-
-        today = datetime.now(tz=_KST).date()
-        universe = krx_marcap_universe(BROAD_SWING_UNIVERSE_SIZE)
-        rows, diag = build_momentum_candidates_for_date(
-            today,
-            universe,
-            max_scan=BROAD_SWING_MAX_SCAN,
-            max_candidates=BROAD_SWING_MARKET_CANDIDATES,
-            diagnostics=True,
-        )
-        for row in rows:
-            code = _normalise_candidate_code(row)
-            if not code:
-                continue
-            if not row.get("name") or row.get("name") == code:
-                try:
-                    _code, name = resolve_code(code)
-                    if name:
-                        row["name"] = name
-                except Exception:
-                    pass
-        logger.info(
-            "시장 확장 후보 수집 완료: %d종목 source=%s",
-            len(rows),
-            (diag or {}).get("source_counts", {}),
-        )
-        return rows
-    except Exception as e:
-        logger.warning("시장 확장 후보 수집 실패: %s", e)
-        return []
+    rows, coverage = collect_market_candidates()
+    logger.info("전 시장 확인: listed=%d eligible=%d valid=%d missing=%s",
+                coverage["listed"], coverage["eligible"], coverage["valid"], coverage["missing_counts"])
+    return rows
 
 
 def get_broad_swing_candidates(
@@ -509,14 +494,11 @@ def get_broad_swing_candidates(
     *,
     max_candidates: int | None = None,
 ) -> list[dict]:
-    """
-    Build the live 15:00 candidate pool.
+    """전 시장의 정상 자료에 발견 출처를 합친 뒤 공통 점수로 최대160개 선별.
 
-    It starts with rising-theme constituents, then adds volume-surge,
-    high-liquidity, pullback, cooled-off strength, and leader-like market
-    candidates. Final recommendation quality is still decided by screener.py.
+    시총·종류 순서·출처 개수로 자르지 않는다. 최종 추천은 screener가 결정한다.
     """
-    max_candidates = BROAD_SWING_MAX_CANDIDATES if max_candidates is None else int(max_candidates)
+    limit = MAX_CANDIDATES if max_candidates is None else max(0, min(MAX_CANDIDATES, int(max_candidates)))
     if themes is None:
         themes = get_rising_themes(min_diff=min_theme_diff, limit=top_themes)
     theme_candidates = get_top_theme_stocks(
@@ -527,23 +509,17 @@ def get_broad_swing_candidates(
     ) if themes else []
     volume_candidates = _volume_candidates()
     market_candidates = _market_broad_candidates_today()
-    theme_quota = max(20, max_candidates // 2)
-    market_quota = max(20, max_candidates // 2)
-    volume_quota = max(10, max_candidates // 4)
-    combined = []
-    combined.extend(theme_candidates[:theme_quota])
-    combined.extend(market_candidates[:market_quota])
-    combined.extend(volume_candidates[:volume_quota])
-    combined.extend(theme_candidates[theme_quota:])
-    combined.extend(market_candidates[market_quota:])
-    combined.extend(volume_candidates[volume_quota:])
-    out = _dedupe_candidates(combined, limit=max_candidates)
+    # 전 시장에서 자료가 정상인 종목만 사용한다. 발견 출처는 가산점이 아니다.
+    allowed = {_normalise_candidate_code(row) for row in market_candidates}
+    additions = [row for row in theme_candidates + volume_candidates
+                 if _normalise_candidate_code(row) in allowed]
+    out = _dedupe_candidates(market_candidates + additions, limit=limit)
     source_counts: dict[str, int] = {}
     for item in out:
         for source in item.get("candidate_sources") or [item.get("candidate_source") or "unknown"]:
             source_counts[str(source)] = source_counts.get(str(source), 0) + 1
     logger.info(
-        "15:00 후보 확장 완료: theme=%d total=%d source=%s",
+        "전 시장 후보 선별: theme=%d total=%d source=%s",
         len(theme_candidates),
         len(out),
         source_counts,

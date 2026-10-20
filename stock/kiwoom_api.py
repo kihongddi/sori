@@ -464,6 +464,42 @@ def get_stock_master(refresh: bool = False) -> dict:
     return master
 
 
+def get_market_snapshots(codes: list[str]) -> dict[str, dict]:
+    """ka10095 통합시장 일자·가격·거래량. 여러 코드를 묶되 누락을 0으로 만들지 않는다."""
+    from stock.krx_market import MarketDataError, _number
+    result = {}
+    unique = sorted(set(str(code).split("_")[0] for code in codes))
+    for offset in range(0, len(unique), 50):
+        batch = unique[offset:offset + 50]
+        rows = _call_all("ka10095", "/api/dostk/stkinfo",
+                         {"stk_cd": "|".join(code + "_AL" for code in batch)},
+                         list_key="atn_stk_infr")
+        for raw in rows:
+            code = str(raw.get("stk_cd") or "").split("_")[0]
+            if code not in batch or code in result:
+                raise MarketDataError("키움 일괄 시세 종목코드 중복 또는 불일치")
+            def number(key, *, absolute=False):
+                value = raw.get(key)
+                if value in (None, ""):
+                    return None
+                parsed = _number(value)
+                return abs(parsed) if absolute else parsed
+            result[code] = {
+                "stock_code": code, "date": str(raw.get("dt") or ""),
+                "time": str(raw.get("cntr_tm") or ""), "source": "ka10095_AL",
+                "Open": number("open_pric", absolute=True),
+                "High": number("high_pric", absolute=True),
+                "Low": number("low_pric", absolute=True),
+                "Close": number("cur_prc", absolute=True),
+                "Volume": number("trde_qty"),
+                "Value": None if raw.get("trde_prica") in (None, "") else _number(raw["trde_prica"]) * 1_000_000,
+                "base_price": number("base_pric", absolute=True),
+                "change_pct": number("flu_rt"), "execution_strength": number("cntr_str"),
+                "market_scope": "KRX+NXT",
+            }
+    return result
+
+
 def name_to_code(name: str) -> str | None:
     """종목명 → 종목코드."""
     name = name.strip()

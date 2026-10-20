@@ -29,6 +29,9 @@ GROQ_API_KEY = _env("GROQ_API_KEY")
 KIWOOM_APP_KEY = _env("KIWOOM_APP_KEY")
 KIWOOM_SECRET_KEY = _env("KIWOOM_SECRET_KEY")
 
+# KRX 무료 OPEN API (전체 상장 명단·과거 일봉)
+KRX_API_KEY = _env("KRX_API_KEY")
+
 # 토스증권 Open API (토스증권 WTS > Open API에서 발급)
 # 실제 키는 절대 코드에 쓰지 않고 .env 에만 둔다.
 TOSS_CLIENT_ID = _env("TOSS_CLIENT_ID")

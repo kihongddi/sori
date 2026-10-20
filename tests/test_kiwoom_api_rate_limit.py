@@ -29,6 +29,7 @@ def reset_kiwoom_state(monkeypatch):
     old_last_failure = kw._circuit_last_failure
     old_open = kw._circuit_open
 
+    monkeypatch.setattr(kw, "is_configured", lambda: True)
     monkeypatch.setattr(kw, "get_token", lambda: "TEST_TOKEN")
     kw._MIN_CALL_INTERVAL = 0.0
     kw._last_call_ts = 0.0

@@ -1,236 +1,148 @@
-"""시장 후보 수집. 과거 시뮬레이션 실행 코드는 가져오지 않는다."""
+"""전 시장을 같은 기준으로 계산한 뒤 상세 검사 후보를 최대 160개로 줄인다."""
 from __future__ import annotations
-import logging
-from datetime import date
-from functools import lru_cache
+
+from collections import Counter
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import pandas as pd
-from stock.data import get_ohlcv_as_of
-logger = logging.getLogger("sori.stock.market_candidates")
 
-@lru_cache(maxsize=1)
-def krx_marcap_universe(n: int = 200) -> tuple[str, ...]:
-    """시총 상위 종목 코드(6자리). FDR 실패 시 소수 대형주로 폴백."""
-    try:
-        import FinanceDataReader as fdr
+from stock import kiwoom_api as kw
+from stock.krx_market import MarketDataError, get_history, get_universe
+from stock.overnight_technical import analyze_overnight_setup
 
-        df = fdr.StockListing("KRX-MARCAP")
-        codes = df.nlargest(n * 2, "Marcap")["Code"].astype(str).str.zfill(6).tolist()[:n]
-        return tuple(codes)
-    except Exception as e:
-        logger.warning("KRX-MARCAP 로드 실패: %s — 기본 유니버스", e)
-        return ("005930", "000660", "373220", "207940", "005380", "035420", "000270", "035720")
+MAX_CANDIDATES = 160
+_KST = ZoneInfo("Asia/Seoul")
 
 
-def build_momentum_candidates_for_date(
-    as_of: date,
-    universe: tuple[str, ...],
-    *,
-    min_change_pct: float = 2.0,
-    max_candidates: int = 45,
-    max_scan: int = 140,
-    diagnostics: bool = False,
-) -> tuple[list[dict], dict | None]:
-    """
-    Build a broad daily candidate pool for the 15:00 swing engine.
+def candidate_rank(item: dict) -> tuple:
+    # 새 가중치 없이 기존 기술점수로 비교한다. 동점이면 거래대금·코드 순서.
+    return (-float(item.get("candidate_pre_score") or 0),
+            -float(item.get("trading_value") or 0), str(item.get("stock_code") or ""))
 
-    This keeps the old momentum bucket but also includes high-liquidity,
-    pullback, cooled-off prior strength, and leader-like candidates so the
-    selector is not forced to choose only from already-hot theme stocks.
-    """
-    records: list[dict] = []
-    diag: dict | None = (
-        {
-            "rule": "broad_daily_swing_candidates",
-            "min_change_pct": min_change_pct,
-            "max_scan": max_scan,
-            "max_candidates": max_candidates,
-            "as_of": as_of.isoformat(),
-            "source_counts": {},
-            "scanned": [],
-        }
-        if diagnostics
-        else None
-    )
-    for code in universe[:max_scan]:
-        df = get_ohlcv_as_of(code, as_of, lookback=80)
-        if df is None or len(df) < 2:
-            if diag is not None:
-                diag["scanned"].append(
-                    {"code": code, "result": "insufficient_bars", "bars": 0 if df is None else len(df)}
-                )
+
+def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapshot: dict | None) -> tuple[dict | None, str]:
+    frame = history.loc[history.index.date <= as_of].copy()
+    price_source = "KRX regular-session daily bar"
+    timestamp = None
+    if snapshot is not None:
+        if snapshot.get("date") != as_of.strftime("%Y%m%d"):
+            return None, "snapshot_date_mismatch"
+        try:
+            stamp = datetime.strptime(snapshot["date"] + snapshot.get("time", ""), "%Y%m%d%H%M%S").replace(tzinfo=_KST)
+        except ValueError:
+            return None, "snapshot_time_missing"
+        if stamp > datetime.now(_KST):
+            return None, "snapshot_from_future"
+        values = [snapshot.get(key) for key in ("Open", "High", "Low", "Close", "Volume", "Value")]
+        if any(value is None for value in values):
+            return None, "snapshot_fields_missing"
+        if not frame.empty and frame.index[-1].date() < as_of:
+            if snapshot.get("base_price") is None or float(frame.iloc[-1]["Close"]) != snapshot["base_price"]:
+                return None, "history_price_basis_mismatch"
+        frame.loc[pd.Timestamp(as_of)] = values
+        price_source, timestamp = snapshot["source"], stamp.isoformat()
+    if frame.empty or frame.index[-1].date() != as_of:
+        return None, "history_date_missing"
+    if len(frame) < 35:  # 현재 기술엔진의 MACD 계산에 필요한 최소 길이
+        return None, "indicator_history_insufficient"
+    if frame[["Open", "High", "Low", "Close", "Volume", "Value"]].isna().any().any():
+        return None, "history_fields_missing"
+    last = frame.iloc[-1]
+    if min(last["Open"], last["High"], last["Low"], last["Close"]) <= 0 or last["Volume"] <= 0:
+        return None, "no_trades_or_price"
+    if not last["Low"] <= min(last["Open"], last["Close"]) <= max(last["Open"], last["Close"]) <= last["High"]:
+        return None, "invalid_price_range"
+    previous = float(frame.iloc[-2]["Close"])
+    if previous <= 0:
+        return None, "previous_price_missing"
+    technical = analyze_overnight_setup(frame, current_price=float(last["Close"]))
+    score = float(technical.get("score") or 0)
+    avg_volume = frame["Volume"].iloc[-21:-1].mean()
+    ratio = float(last["Volume"] / avg_volume) if avg_volume > 0 else None
+    change = (last["Close"] / previous - 1) * 100
+    previous_change = (previous / float(frame.iloc[-3]["Close"]) - 1) * 100 if frame.iloc[-3]["Close"] > 0 else 0
+    ma5, ma20 = frame["Close"].tail(5).mean(), frame["Close"].tail(20).mean()
+    high20 = float(frame["High"].tail(20).max())
+    near_high = (high20 - last["Close"]) / high20 * 100 if high20 > 0 else None
+    sources = []
+    price_range = float(last["High"] - last["Low"])
+    close_position = (float(last["Close"] - last["Low"]) / price_range * 100) if price_range > 0 else 50
+    if 2 <= change <= 10 and last["Value"] >= 50_000_000_000 and ratio is not None and ratio >= 1 and near_high is not None and (near_high <= 3 or close_position >= 65):
+        sources.append("leader")
+    if -3.5 <= change <= 2.5 and last["Close"] >= ma20 * .98 and ma5 >= ma20 * .98 and last["Value"] >= 30_000_000_000 and ratio is not None and ratio >= .5 and near_high is not None and 1 <= near_high <= 12:
+        sources.append("pullback")
+    if previous_change >= 4 and -4 <= change <= 3 and last["Close"] >= ma20 * .98 and ma5 >= ma20 * .98 and last["Value"] >= 30_000_000_000:
+        sources.append("cooldown")
+    if -3 <= change <= 9 and last["Value"] >= 100_000_000_000 and ratio is not None and ratio >= .5:
+        sources.append("large_value")
+    if change >= 2:
+        sources.append("momentum")
+    # 특정 종류에 해당하지 않아도 유효한 시장 종목은 비교에서 빠뜨리지 않는다.
+    return {**info, "stock_code": code, "theme": "", "theme_diff": 0.0, "theme_score": 0.0,
+            "theme_rank": 0, "stock_diff": round(float(change), 4),
+            "candidate_source": sources[0] if sources else "market",
+            "candidate_sources": sources or ["market"], "candidate_source_labels": [],
+            "candidate_pre_score": score, "candidate_pre_score_rule": "existing_overnight_technical",
+            "trading_value": float(last["Value"]), "volume_ratio20": ratio,
+            "candidate_price": float(last["Close"]), "candidate_price_source": price_source,
+            "candidate_price_timestamp": timestamp, "candidate_bar_date": as_of.isoformat(),
+            "candidate_history_count": len(frame)}, ""
+
+
+def collect_market_candidates(as_of: date | None = None) -> tuple[list[dict], dict]:
+    """날짜 지정은 KRX 확정 일봉, 운영은 당일 통합시장 스냅샷을 사용한다."""
+    live = as_of is None
+    day = as_of or datetime.now(_KST).date()
+    frames, history_meta = get_history(day - timedelta(days=1) if live else day)
+    master_day = date.fromisoformat(history_meta["history_end"])
+    members, coverage = get_universe(master_day)
+    excluded = dict(coverage["excluded"])
+    missing, snapshots = {}, {}
+    if live:
+        # 전일 KRX 명단만 사용하면 당일 새 상장을 놓칠 수 있어 현행 명단도 대조한다.
+        current = kw.get_stock_master(refresh=True)
+        market_map = {"거래소": "KOSPI", "코스피": "KOSPI", "코스닥": "KOSDAQ",
+                      "KOSPI": "KOSPI", "KOSDAQ": "KOSDAQ", "KOSDAQ GLOBAL": "KOSDAQ"}
+        present_markets = {market_map.get(str(row.get("market") or "")) for row in current.values()}
+        if not {"KOSPI", "KOSDAQ"} <= present_markets:
+            raise MarketDataError("키움 현행 명단의 한쪽 시장이 비어 있습니다")
+        for code, row in current.items():
+            if market_map.get(str(row.get("market") or "")) and code not in members and code not in excluded:
+                missing[code] = "new_or_unclassified_listing"
+        for code in members:
+            if code not in current:
+                missing[code] = "absent_from_current_master"
+        snapshots = kw.get_market_snapshots(sorted(members))
+        for market in ("KOSPI", "KOSDAQ"):
+            if not any(code in snapshots for code, info in members.items() if info["market"] == market):
+                raise MarketDataError(f"{market} 전체 스냅샷 미수신")
+    results = []
+    for code, info in sorted(members.items()):
+        if code in missing:
             continue
-        ts = df.index[-1]
-        last_d = pd.Timestamp(ts).date()
-        if last_d != as_of:
-            if diag is not None:
-                diag["scanned"].append(
-                    {
-                        "code": code,
-                        "result": "last_bar_not_as_of",
-                        "last_bar_date": last_d.isoformat(),
-                        "expected": as_of.isoformat(),
-                    }
-                )
+        frame = frames.get(code)
+        if frame is None:
+            missing[code] = "history_missing"
             continue
-        prev_close = float(df.iloc[-2]["Close"])
-        last = df.iloc[-1]
-        close_d = float(last["Close"])
-        volume = float(last["Volume"] or 0)
-        if prev_close <= 0:
-            if diag is not None:
-                diag["scanned"].append({"code": code, "result": "bad_prev_close", "prev_close": prev_close})
+        if live and code not in snapshots:
+            missing[code] = "snapshot_missing"
             continue
-        pch = (close_d - prev_close) / prev_close * 100.0
-        avg20_vol = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
-        volume_ratio = round(volume / avg20_vol, 4) if avg20_vol > 0 else 0.0
-        trading_value = close_d * volume if close_d > 0 and volume > 0 else 0.0
-        ma5 = float(df["Close"].rolling(5).mean().iloc[-1]) if len(df) >= 5 else close_d
-        ma20 = float(df["Close"].rolling(20).mean().iloc[-1]) if len(df) >= 20 else close_d
-        high20 = float(df["High"].iloc[-20:].max()) if len(df) >= 20 else float(df["High"].max())
-        near_high_pct = round((high20 - close_d) / high20 * 100.0, 4) if high20 > 0 else 0.0
-        day_range = float(last["High"]) - float(last["Low"])
-        close_position = round((close_d - float(last["Low"])) / day_range * 100.0, 4) if day_range > 0 else 50.0
-        prev_gain = 0.0
-        if len(df) >= 3:
-            before_prev_close = float(df.iloc[-3]["Close"] or 0)
-            if before_prev_close > 0:
-                prev_gain = (prev_close - before_prev_close) / before_prev_close * 100.0
-
-        rec = {
-            "code": str(code).zfill(6),
-            "prev_close": prev_close,
-            "as_of_close": close_d,
-            "pct_vs_prev_close": round(pch, 4),
-            "prev_day_pct": round(prev_gain, 4),
-            "trading_value": round(trading_value, 4),
-            "volume_ratio20": volume_ratio,
-            "ma5": round(ma5, 4),
-            "ma20": round(ma20, 4),
-            "near_high_pct": near_high_pct,
-            "close_position_pct": close_position,
-            "trend_up": close_d >= ma20 * 0.98 and ma5 >= ma20 * 0.98,
-        }
-        records.append(rec)
-        if diag is not None:
-            diag["scanned"].append(
-                {
-                    "code": code,
-                    "result": "scanned",
-                    "prev_close": prev_close,
-                    "as_of_close": close_d,
-                    "pct_vs_prev_close": round(pch, 4),
-                    "prev_day_pct": round(prev_gain, 4),
-                    "trading_value": round(trading_value, 0),
-                    "volume_ratio20": volume_ratio,
-                    "near_high_pct": near_high_pct,
-                }
-            )
-
-    by_code: dict[str, dict] = {}
-    source_counts: dict[str, int] = {}
-    labels = {
-        "leader": "주도주",
-        "pullback": "눌림목",
-        "cooldown": "전일강세식힘",
-        "large_value": "거래대금상위",
-        "momentum": "모멘텀",
-    }
-
-    def _add(rec: dict, source: str) -> None:
-        if len(by_code) >= max_candidates and rec["code"] not in by_code:
-            return
-        code = rec["code"]
-        label = labels.get(source, source)
-        existing = by_code.get(code)
-        detail = {
-            "source": source,
-            "label": label,
-            "trading_value": rec["trading_value"],
-            "volume_ratio20": rec["volume_ratio20"],
-            "near_high_pct": rec["near_high_pct"],
-            "prev_day_pct": rec["prev_day_pct"],
-            "pct_vs_prev_close": rec["pct_vs_prev_close"],
-        }
-        if existing is None:
-            by_code[code] = {
-                "stock_code": code,
-                "name": code,
-                "theme": "",
-                "theme_diff": 0.0,
-                "theme_score": 0.0,
-                "theme_rank": 0,
-                "stock_diff": round(rec["pct_vs_prev_close"], 2),
-                "candidate_source": source,
-                "candidate_sources": [source],
-                "candidate_source_labels": [label],
-                "candidate_source_details": [detail],
-                "_momentum": {
-                    "prev_close": rec["prev_close"],
-                    "as_of_close": rec["as_of_close"],
-                    "pct_vs_prev_close": rec["pct_vs_prev_close"],
-                    "prev_day_pct": rec["prev_day_pct"],
-                },
-            }
+        item, reason = _candidate(code, info, frame, day, snapshots.get(code) if live else None)
+        if item is None:
+            missing[code] = reason
         else:
-            if source not in existing["candidate_sources"]:
-                existing["candidate_sources"].append(source)
-                existing["candidate_source_labels"].append(label)
-                existing["candidate_source_details"].append(detail)
-        source_counts[source] = source_counts.get(source, 0) + 1
-
-    leader_pool = [
-        r for r in records
-        if 2.0 <= r["pct_vs_prev_close"] <= 10.0
-        and r["trading_value"] >= 50_000_000_000
-        and r["volume_ratio20"] >= 1.0
-        and (r["near_high_pct"] <= 3.0 or r["close_position_pct"] >= 65.0)
-    ]
-    pullback_pool = [
-        r for r in records
-        if -3.5 <= r["pct_vs_prev_close"] <= 2.5
-        and r["trend_up"]
-        and r["trading_value"] >= 30_000_000_000
-        and r["volume_ratio20"] >= 0.5
-        and 1.0 <= r["near_high_pct"] <= 12.0
-    ]
-    cooldown_pool = [
-        r for r in records
-        if r["prev_day_pct"] >= 4.0
-        and -4.0 <= r["pct_vs_prev_close"] <= 3.0
-        and r["trend_up"]
-        and r["trading_value"] >= 30_000_000_000
-    ]
-    large_value_pool = [
-        r for r in records
-        if -3.0 <= r["pct_vs_prev_close"] <= 9.0
-        and r["trading_value"] >= 100_000_000_000
-        and r["volume_ratio20"] >= 0.5
-    ]
-    momentum_pool = [
-        r for r in records
-        if r["pct_vs_prev_close"] >= min_change_pct
-    ]
-
-    ranked_sources = (
-        ("leader", sorted(leader_pool, key=lambda x: (x["pct_vs_prev_close"], x["trading_value"]), reverse=True), 15),
-        ("pullback", sorted(pullback_pool, key=lambda x: (x["trading_value"], -abs(x["pct_vs_prev_close"])), reverse=True), 12),
-        ("cooldown", sorted(cooldown_pool, key=lambda x: (x["prev_day_pct"], x["trading_value"]), reverse=True), 10),
-        ("large_value", sorted(large_value_pool, key=lambda x: x["trading_value"], reverse=True), 15),
-        ("momentum", sorted(momentum_pool, key=lambda x: x["pct_vs_prev_close"], reverse=True), 20),
-    )
-    for source, pool, limit in ranked_sources:
-        for rec in pool[:limit]:
-            _add(rec, source)
-
-    out = list(by_code.values())
-    priority = {"leader": 0, "pullback": 1, "cooldown": 2, "large_value": 3, "momentum": 4}
-    out.sort(
-        key=lambda x: (
-            priority.get(str(x.get("candidate_source")), 99),
-            -float((x.get("_momentum") or {}).get("pct_vs_prev_close") or 0.0),
-        )
-    )
-    if diag is not None:
-        diag["source_counts"] = source_counts
-        diag["candidate_count"] = len(out)
-    return out, diag
+            results.append(item)
+    summary = {**history_meta, "universe_date": master_day.isoformat(), "evaluation_date": day.isoformat(),
+               "listed": coverage["listed"], "listed_by_market": coverage["listed_by_market"],
+               "eligible": len(members), "valid": len(results),
+               "excluded_counts": dict(Counter(excluded.values())),
+               "missing_counts": dict(Counter(missing.values())), "live": live,
+               "preselection_rule": "existing_overnight_technical; not backtest-optimized"}
+    # 160개 제한은 이 함수가 아닌 출처 합치기가 끝난 외부 한 곳에서만 적용한다.
+    for row in results:
+        row["candidate_pool_coverage"] = summary
+    if not results:
+        raise MarketDataError(f"전 시장의 유효 후보 없음: {summary['missing_counts']}")
+    results.sort(key=candidate_rank)
+    return results, {**summary, "missing": missing, "excluded": excluded}

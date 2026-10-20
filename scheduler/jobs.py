@@ -924,6 +924,8 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 item["theme"] = item.get("theme") or "테마 알 수 없음"
             progress["selection"] = picks
             progress["audit"] = buckets.get("filter_audit") or {}
+            if candidates[0].get("candidate_pool_coverage"):
+                progress["audit"]["market_coverage"] = candidates[0]["candidate_pool_coverage"]
             progress["shadow"] = buckets.get("v3_shadow_variants") or {}
             checkpoint()
 

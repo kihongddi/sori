@@ -48,7 +48,7 @@ def test_broad_candidate_builder_includes_non_theme_sources(monkeypatch):
         assert d == as_of
         return frames.get(code, pd.DataFrame())
 
-    monkeypatch.setattr("stock.market_candidates.get_ohlcv_as_of", fake_as_of)
+    monkeypatch.setattr(wf, "get_ohlcv_as_of", fake_as_of)
 
     candidates, diag = wf.build_momentum_candidates_for_date(
         as_of,

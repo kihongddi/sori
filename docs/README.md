@@ -1,6 +1,10 @@
 # SORI 작업 보고서
 
-다른 컴퓨터에서는 GitHub의 `codex/toss-api-migration` 브랜치에서 이 문서를 열면 됩니다.
+전체 시장 후보 작업은 `codex/full-market-candidates` 브랜치에 보관합니다. 실행 중인 원래 SORI에는 적용하지 않았습니다.
+
+- **[전체 시장 후보 수집 결과 — 먼저 보기](full-market-stage-2026-10-20.md)**
+
+기존 일괄 정리 결과는 `codex/toss-api-migration` 브랜치에도 보관되어 있습니다.
 
 ## 2026-10-20 확정한 내용
 
