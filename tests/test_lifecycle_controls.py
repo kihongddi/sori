@@ -118,7 +118,7 @@ def test_config_error_does_not_replace_running_bot(monkeypatch):
     sori_main.main()
 
 
-def test_stop_command_is_owner_only(monkeypatch):
+def test_stop_command_stops_application(monkeypatch):
     monkeypatch.setattr(bot, "TELEGRAM_CHAT_ID", "100")
     bot._COMMAND_LAST_RUN.clear()
     application = SimpleNamespace(stop_calls=0)
@@ -133,15 +133,8 @@ def test_stop_command_is_owner_only(monkeypatch):
     assert application.stop_calls == 1
     assert owner_update.message.sent == ["⏹️ 소리 봇을 종료합니다."]
 
-    other_update = _update("200")
-    asyncio.run(
-        bot.stop_command(other_update, SimpleNamespace(application=application))
-    )
-    assert application.stop_calls == 1
-    assert other_update.message.sent == ["⛔ 이 명령을 사용할 권한이 없습니다."]
 
-
-def test_restart_command_is_owner_only_and_uses_absolute_main(monkeypatch):
+def test_restart_command_uses_absolute_main(monkeypatch):
     monkeypatch.setattr(bot, "TELEGRAM_CHAT_ID", "100")
     bot._COMMAND_LAST_RUN.clear()
     calls = []
@@ -151,10 +144,6 @@ def test_restart_command_is_owner_only_and_uses_absolute_main(monkeypatch):
 
     monkeypatch.setattr(bot.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(bot.os, "execv", lambda executable, args: calls.append((executable, args)))
-
-    other_update = _update("200")
-    asyncio.run(bot.restart_command(other_update, SimpleNamespace()))
-    assert calls == []
 
     owner_update = _update("100")
     asyncio.run(bot.restart_command(owner_update, SimpleNamespace()))

@@ -162,61 +162,46 @@ def test_send_message_blocks_additional_live_prompt_draft_phrases(monkeypatch):
 
 def _reset_alert_state():
     sender._error_last_sent.clear()
-    sender._error_events.clear()
+    sender._error_pending.clear()
     sender._status_last_sent.clear()
 
 
-def test_granular_errors_are_log_only_until_group_repeats(monkeypatch):
+def test_error_dm_is_immediate_diagnostic_and_contains_no_raw_secret(monkeypatch):
     _reset_alert_state()
     sent = []
-    now = [100.0]
-    monkeypatch.setattr(sender.time, "time", lambda: now[0])
     monkeypatch.setattr(sender, "send_message", lambda text: sent.append(text) or True)
-
-    assert sender.send_error_alert("screener 키움 enrich 실패 (000001)", RuntimeError("HTTP 500"), "Traceback English") is False
-    now[0] += 1
-    assert sender.send_error_alert("screener 실시간 스냅샷 실패 (000002)", ValueError("bad token"), "secret traceback") is False
-    now[0] += 1
-    assert sender.send_error_alert("data.get_ohlcv 최종 실패 (000003)", TimeoutError("timed out")) is True
-
+    try:
+        raise ValueError("token=SECRET prompt=INTERNAL")
+    except ValueError as error:
+        assert sender.send_error_alert("screener SECRET", error, "PRIVATE traceback")
+        assert not sender.send_error_alert("screener SECRET", error)
     assert len(sent) == 1
-    assert sent[0] == "⚠️ <b>[일부 기능 제한]</b> 시세·종목 자료 조회 기능이 반복 실패해 오늘 자료가 일부 빠질 수 있습니다."
-    assert "RuntimeError" not in sent[0]
-    assert "Traceback" not in sent[0]
-    assert "screener" not in sent[0]
+    assert "test_sender.py:" in sent[0] and "확인번호:" in sent[0]
+    assert "ValueError" in sent[0]
+    assert all(value not in sent[0] for value in ("SECRET", "PRIVATE", "INTERNAL"))
 
 
-def test_job_failure_is_immediate_short_korean_dm(monkeypatch):
+def test_failed_error_dm_retries_on_reconnection(monkeypatch):
     _reset_alert_state()
     sent = []
-    monkeypatch.setattr(sender.time, "time", lambda: 200.0)
+    monkeypatch.setattr(sender, "send_message", lambda text: False)
+    assert not sender.send_error_alert("15:00 추천", TimeoutError("secret"))
+    assert sender._error_pending
     monkeypatch.setattr(sender, "send_message", lambda text: sent.append(text) or True)
-
-    assert sender.send_error_alert(
-        "15:00 오버나이트 추천 오류",
-        RuntimeError("Structure: We must expose nothing"),
-        "Traceback (most recent call last)",
-    ) is True
-
-    assert sent == ["⚠️ <b>[작업 실패]</b> 15시 추천 생성 작업을 완료하지 못했습니다. 다음 실행 전 확인이 필요합니다."]
-    assert all("Structure" not in text and "Traceback" not in text for text in sent)
-
-
-def test_error_group_uses_six_hour_cooldown(monkeypatch):
-    _reset_alert_state()
-    sent = []
-    now = [300.0]
-    monkeypatch.setattr(sender.time, "time", lambda: now[0])
-    monkeypatch.setattr(sender, "send_message", lambda text: sent.append(text) or True)
-
-    for index in range(3):
-        assert sender.send_error_alert(f"data_store.save 실패 {index}", RuntimeError("db")) is (index == 2)
-        now[0] += 1
-    for index in range(3, 6):
-        assert sender.send_error_alert(f"data_store.save 실패 {index}", RuntimeError("db")) is False
-        now[0] += 1
-
+    sender.retry_pending_error_alerts()
+    sender.retry_pending_error_alerts()
     assert len(sent) == 1
+    assert not sender._error_pending
+
+
+def test_different_error_locations_not_suppressed(monkeypatch):
+    _reset_alert_state()
+    sent = []
+    monkeypatch.setattr(sender, "send_message", lambda text: sent.append(text) or True)
+    assert sender.send_error_alert("15:00 추천", TimeoutError())
+    assert sender.send_error_alert("15:00 추천", OSError())
+    assert not sender.send_error_alert("15:00 추천", TimeoutError())
+    assert len(sent) == 2
 
 
 def test_diagnostic_status_alert_is_log_only_by_default(monkeypatch):

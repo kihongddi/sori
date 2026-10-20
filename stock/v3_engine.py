@@ -10,11 +10,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from stock.v3_walkforward import score_v3_row, select_v3_for_day, v3_hard_block_reasons
+from stock.v3_scoring import score_v3_row, select_v3_for_day, v3_hard_block_reasons
 
 
 V3_ENGINE_NAME = "v3_shadow"
-V3_ENGINE_VERSION = "v3_research_20260822"
+V3_ENGINE_VERSION = "v3_shadow_sma20_50_20261016"
 V3_WEIGHTS = {
     "trend": 0,
     "liquidity": 60,
@@ -75,8 +75,8 @@ def live_candidate_to_v3_row(candidate: dict) -> dict:
     item = dict(candidate)
     technical = item.get("overnight_technical") or {}
     price = _number(item.get("current_price") or item.get("close_price"))
-    ema20 = _number(_nested(technical, "axes", "trend", "ema20"))
-    ema50 = _number(_nested(technical, "axes", "trend", "ema50"))
+    ma20 = _number(item.get("ma20"))
+    ma50 = _number(item.get("ma50"))
     ma5 = _number(item.get("ma5"))
     resistance = _number(_nested(technical, "levels", "resistance_20d_high"))
     near_high_pct = (resistance - price) / resistance * 100.0 if resistance > 0 and price > 0 else 0.0
@@ -100,9 +100,9 @@ def live_candidate_to_v3_row(candidate: dict) -> dict:
         "return_20d_pct": _number(item.get("return_20d_pct")),
         "trading_value": _number(item.get("trading_value")),
         "volume_ratio20": _number(item.get("volume_ratio20")),
-        "above_ma20": bool(price > 0 and ema20 > 0 and price >= ema20),
-        "ma5_above_ma20": bool(ma5 > 0 and ema20 > 0 and ma5 >= ema20),
-        "ma20_above_ma60": bool(ema20 > 0 and ema50 > 0 and ema20 >= ema50),
+        "above_ma20": bool(price > 0 and ma20 > 0 and price >= ma20),
+        "ma5_above_ma20": bool(ma5 > 0 and ma20 > 0 and ma5 >= ma20),
+        "ma20_above_ma50": bool(ma20 > 0 and ma50 > 0 and ma20 >= ma50),
         "near_high_pct": near_high_pct,
         "close_position_pct": close_position,
         "rsi14": _number(item.get("rsi"), 50.0),

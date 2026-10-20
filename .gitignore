@@ -26,7 +26,16 @@ __pycache__/
 data/
 .sori.pid
 
-# Claude 내부 메모리
+# 재생성 자료와 비공개 보관 자료 (연구 코드는 포함)
+research/archive/
+research/candidate_mix_results/*.json
+research/candidate_mix_results/*.csv
+research/candidate_mix_results/*.parquet
+research/candidate_mix_results/*.log
+research/filter_audit/
+.pytest_cache/
+
+# 로컬 개발 도구 설정
 .claude/
 
 # 기타

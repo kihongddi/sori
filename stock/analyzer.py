@@ -64,7 +64,7 @@ def build_prompt(name: str, code: str, ind: dict, fund: dict, investor: dict, re
 
 ## Phase 1 — 기술적 지표 원문
 [MA 이동평균]
-- MA5={ma.get(5,"N/A")}원 / MA20={ma.get(20,"N/A")}원 / MA60={ma.get(60,"N/A")}원 / MA120={ma.get(120,"N/A")}원
+- MA5={ma.get(5,"N/A")}원 / MA20={ma.get(20,"N/A")}원 / MA50={ma.get(50,"N/A")}원 / MA120={ma.get(120,"N/A")}원
 - 배열도: {ma_align.get("label","N/A")} ({ma_align.get("score","N/A")}/{ma_align.get("max","N/A")}점)
 - MA 크로스: {cross_str}
 
@@ -223,7 +223,7 @@ def build_swing_prompt(
     price      = stock.get("current_price") or stock.get("close_price", "N/A")
     th_hours   = stock.get("trading_hours", {})
 
-    ma         = ind.get("ma", {})
+    ma         = {int(k): v for k, v in ind.get("ma", {}).items()}
     ma_align   = ind.get("ma_align", {})
     rsi        = ind.get("rsi", "N/A")
     bb         = ind.get("bollinger", {})
@@ -326,7 +326,7 @@ def build_swing_prompt(
 ## 단기 지표 원문
 
 [MA 이동평균 — 추세 방향]
-- MA5={ma.get(5,'N/A')}원 / MA20={ma.get(20,'N/A')}원 / MA60={ma.get(60,'N/A')}원
+- MA5={ma.get(5,'N/A')}원 / MA20={ma.get(20,'N/A')}원 / MA50={ma.get(50,'N/A')}원
 - 배열도: {ma_align.get('label','N/A')} ({ma_align.get('score','N/A')}/{ma_align.get('max','N/A')}점)
 
 [RSI(14) — 단기 모멘텀]
@@ -352,8 +352,13 @@ def build_swing_prompt(
 - 20일 평균 대비: {vol.get('ratio20','N/A')}배
 - 신호: {vol.get('label','N/A')}
 
-[투자자 수급 — 오늘 외국인/기관 방향]
+[투자자 수급 — 날짜·단위가 확인된 당일 자료]
 - 출처: {investor_source}
+- 기준일: {(stock.get('investor_flow') or {}).get('date', '미확인')} / 범위: {(stock.get('investor_flow') or {}).get('market_scope', '미확인')} / 단위: {(stock.get('investor_flow') or {}).get('unit', '미확인')}
+- 외국인: {stock.get('inv_foreign') if stock.get('inv_foreign') is not None else '미확인'}
+- 기관: {stock.get('inv_inst') if stock.get('inv_inst') is not None else '미확인'}
+- 개인: {stock.get('inv_indiv') if stock.get('inv_indiv') is not None else '미확인'}
+- 미확인은 실제 순매수 0이 아닙니다. 장중 수급은 나중에 달라질 수 있습니다.
 - {inv_sig.get('details','데이터 없음')}
 - 수급 판정: {inv_sig.get('label','N/A')} (스코어 {inv_sig.get('score','N/A')}점)
 
@@ -438,31 +443,14 @@ async def analyze_swing(stock: dict) -> str:
         )
 
     try:
-        df, fund, investor = await asyncio.gather(
-            loop.run_in_executor(None, lambda: get_ohlcv(code, days=90)),
-            loop.run_in_executor(None, lambda: get_fundamental(code)),
-            loop.run_in_executor(None, lambda: get_investor_trading(code, days=1)),
-        )
-
-        if df.empty:
-            return f"❌ <b>{name}</b> 주가 데이터를 가져올 수 없어요."
-
-        indicators = get_all_indicators(df, fund=fund, investor=investor)
-        overnight_technical = analyze_overnight_setup(
-            df,
-            current_price=stock.get("current_price") or stock.get("close_price"),
-        )
-        stock["overnight_technical"] = overnight_technical
-        stock["overnight_score"] = overnight_technical.get("score", 0)
-        stock["overnight_verdict"] = overnight_technical.get("verdict", "")
-        entry_guidance = analyze_entry_discipline(
-            df,
-            stock,
-            current_price=stock.get("current_price") or stock.get("close_price"),
-        )
-        stock["discipline_json"] = entry_guidance
-        stock["entry_guidance"] = entry_guidance.get("summary", "")
-        stock["discipline_notes"] = entry_guidance.get("notes", [])
+        # 이미 선정에 사용한 숫자를 읽는다. 설명 때문에 시세·수급·점수를 바꾸지 않는다.
+        indicators = stock.get("analysis_indicators") or {
+            "rsi": stock.get("rsi"), "volume": {"today": stock.get("volume", 0)},
+        }
+        fund = {}
+        investor = {"_source": stock.get("investor_flow_source", "미확인")}
+        overnight_technical = stock.get("overnight_technical") or {}
+        entry_guidance = stock.get("discipline_json") or {}
         prompt = build_swing_prompt(
             stock,
             indicators,
@@ -519,8 +507,5 @@ async def analyze_swing(stock: dict) -> str:
     except Exception as e:
         logger.error("swing 분석 실패 (%s): %s", code, e)
         # 최종 안전망: 예외가 나도 규칙 기반 리포트 반환
-        try:
-            fallback_ind = get_all_indicators(get_ohlcv(code, days=90)) if code else {}
-        except Exception:
-            fallback_ind = {}
+        fallback_ind = stock.get("analysis_indicators") or {}
         return _build_swing_fallback_report(stock, fallback_ind)

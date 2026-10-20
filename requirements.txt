@@ -7,7 +7,7 @@ pytz==2026.1.post1
 holidays==0.95
 finance-datareader==0.9.110
 pykrx
-websocket-client==1.9.0
+
 pandas==3.0.2
 numpy==2.4.4
 SQLAlchemy==2.0.40

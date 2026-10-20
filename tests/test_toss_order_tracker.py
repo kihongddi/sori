@@ -75,7 +75,7 @@ def test_sync_reads_closed_orders_once_and_records_matching_buy_and_sell(monkeyp
     ]
     monkeypatch.setattr("stock.toss_api.is_configured", lambda: True)
     monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **kwargs: calls.append(kwargs) or orders)
-    monkeypatch.setattr("stock.toss_api.get_commissions", lambda: [{"marketCountry": "KR", "commissionRate": "0.015"}])
+    monkeypatch.setattr("stock.toss_api.get_commissions", lambda: [{"marketCountry": "KR", "commissionRate": "0.00015"}])
     monkeypatch.setattr("stock.toss_api.get_order", lambda _oid: pytest.fail("비용이 있으면 상세 조회하지 않음"))
     monkeypatch.setattr(tracker, "get_execution_by_order_id", lambda *_args: None)
     recorded = []
@@ -175,4 +175,47 @@ def test_sync_failure_stays_a_retryable_failure(monkeypatch):
     monkeypatch.setattr("stock.toss_api.get_closed_orders", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("timeout")))
 
     with pytest.raises(tracker.TossExecutionSyncError, match="종료 주문 조회 실패"):
+        tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))
+
+
+@pytest.mark.parametrize("filled_at, expected", [
+    ("2025-12-31T15:00:00+09:00", None),
+    ("2026-01-01T15:00:00+09:00", 0.00015),
+    ("2026-06-30T15:00:00+09:00", 0.00015),
+    ("2026-06-30T15:00:00Z", 0.002),
+    ("2026-07-01T15:00:00+09:00", 0.002),
+    ("2027-01-01T15:00:00+09:00", None),
+    ("invalid-date", None),
+])
+def test_commission_uses_decimal_ratio_for_the_execution_date(filled_at, expected):
+    rows = [
+        {"marketCountry": "US", "commissionRate": "0.0025"},
+        {"marketCountry": "KR", "commissionRate": "0.002", "startDate": "2026-07-01", "endDate": "2026-12-31"},
+        {"marketCountry": "KR", "commissionRate": "0.00015", "startDate": "2026-01-01", "endDate": "2026-06-30"},
+    ]
+    assert tracker._account_commission_rate(rows, filled_at) == expected
+
+
+def test_missing_costs_use_historical_commission_period(monkeypatch):
+    from stock import toss_api
+
+    order = _closed_order(order_id="history", symbol="005930", side="BUY",
+                          filled_at="2026-06-12T15:10:00+09:00", fee=None)
+    monkeypatch.setattr(toss_api, "get_order", lambda _: order)
+    _, fee, tax = tracker._complete_order_costs(toss_api, order, market_tag="[KRX]", commissions=[
+        {"marketCountry": "KR", "commissionRate": "0.002", "startDate": "2026-07-01"},
+        {"marketCountry": "KR", "commissionRate": "0.00015", "endDate": "2026-06-30"},
+    ])
+    assert fee == int(72100 * 3 * 0.00015)
+    assert tax == 0
+
+
+def test_incomplete_api_history_never_writes_executions(monkeypatch):
+    from stock import toss_api
+
+    monkeypatch.setattr(tracker, "build_recommended_sell_watchlist", lambda _: {"005930": {"code": "005930"}})
+    monkeypatch.setattr(toss_api, "is_configured", lambda: True)
+    monkeypatch.setattr(toss_api, "_request", lambda *a, **kw: {"orders": []})
+    monkeypatch.setattr(tracker, "upsert_execution", lambda _: pytest.fail("불완전한 조회는 저장 금지"))
+    with pytest.raises(tracker.TossExecutionSyncError):
         tracker.sync_toss_executions_for_rec_date("2026-06-11", trade_date=date(2026, 6, 12))

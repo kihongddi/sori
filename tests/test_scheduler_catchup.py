@@ -35,13 +35,14 @@ def test_should_run_job_today_respects_time_and_current_day_state():
 def test_scheduler_state_paths_are_absolute_and_inside_project_data():
     paths = (
         scheduler_state._DAILY_RECOMM_PATH,
-        scheduler_state._FILTER_AUDIT_PATH,
+
         scheduler_state._WEEKLY_REPORT_STATE_PATH,
         scheduler_state._JOB_STATE_PATH,
     )
 
     assert all(path.is_absolute() for path in paths)
     assert all(path.parent == scheduler_state._DATA_DIR for path in paths)
+    assert scheduler_state._FILTER_AUDIT_PATH.parent == scheduler_state._SORI_ROOT / "research"
 
 
 def test_failed_job_state_write_does_not_repeat_in_same_process(monkeypatch, tmp_path):
@@ -271,13 +272,11 @@ def test_setup_jobs_checks_catchup_after_five_seconds_then_every_ten_minutes():
         if callback in {
             jobs.job_noon_feedback,
             jobs.job_swing_recommendation,
-            jobs.job_close_issue_check,
         }
     }
     assert weekdays_by_callback == {
         jobs.job_noon_feedback: (1, 2, 3, 4, 5),
         jobs.job_swing_recommendation: (1, 2, 3, 4, 5),
-        jobs.job_close_issue_check: (1, 2, 3, 4, 5),
     }
     _, weekly_options = next(call for call in daily_calls if call[0] is jobs.job_weekly_report)
     assert weekly_options["days"] == (5,)

@@ -16,7 +16,6 @@ def test_get_rising_themes_uses_today_sort_and_relaxes_threshold(monkeypatch):
         return list(sample)
 
     monkeypatch.setattr(tm, "search_themes", fake_search)
-    monkeypatch.setattr(tm, "_rising_themes_naver", lambda *a, **k: [])
 
     out = tm.get_rising_themes(min_diff=3.0, limit=5)
     assert calls[0] == ("1", "3")

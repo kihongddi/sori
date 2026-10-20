@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date, datetime, time, timedelta
 from typing import Iterable
 from zoneinfo import ZoneInfo
@@ -26,7 +27,8 @@ def _decimal(value: object) -> float | None:
     if value is None or value == "":
         return None
     try:
-        return float(str(value).replace(",", ""))
+        number = float(str(value).replace(",", ""))
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 
@@ -86,15 +88,35 @@ def build_recommended_sell_watchlist(rec_date: str) -> dict[str, dict]:
     return {row["code"]: row for row in _recommendations_for_rec_date(rec_date)}
 
 
-def _account_commission_rate(toss) -> float | None:
+def _load_account_commissions(toss) -> list[dict]:
     try:
-        for row in toss.get_commissions():
-            country = str(row.get("marketCountry") or "").upper()
-            rate = _decimal(row.get("commissionRate"))
-            if country in {"KR", "KOREA"} and rate is not None and rate >= 0:
-                return rate / 100.0 if rate > 0.001 else rate
+        return toss.get_commissions()
     except Exception as exc:
         logger.warning("토스 계좌 수수료율 조회 실패 — 공식 국내 기본값 사용: %s", exc)
+    return []
+
+
+def _account_commission_rate(commissions: list[dict], filled_at: object) -> float | None:
+    trade_dt = _parse_kst(filled_at)
+    if trade_dt is None:
+        return None
+    applicable: list[tuple[date, float]] = []
+    for row in commissions:
+        if str(row.get("marketCountry") or "").upper() != "KR":
+            continue
+        rate = _decimal(row.get("commissionRate"))
+        if rate is None or rate < 0:
+            continue
+        try:
+            start = date.fromisoformat(row["startDate"]) if row.get("startDate") else date.min
+            end = date.fromisoformat(row["endDate"]) if row.get("endDate") else date.max
+        except (TypeError, ValueError):
+            continue
+        if start <= trade_dt.date() <= end:
+            # 공식 소수 비율을 그대로 사용한다 (0.00015 = 0.015%).
+            applicable.append((start, rate))
+    if applicable:
+        return max(applicable, key=lambda item: item[0])[1]
     return None
 
 
@@ -133,7 +155,7 @@ def _complete_order_costs(
     order: dict,
     *,
     market_tag: str,
-    account_commission_rate: float | None,
+    commissions: list[dict],
 ) -> tuple[dict, float, float]:
     detail = order
     execution = detail.get("execution") or {}
@@ -160,7 +182,11 @@ def _complete_order_costs(
         side=side,
         market_tag=market_tag,
         trade_date=execution.get("filledAt") or detail.get("orderedAt"),
-        commission_rate=account_commission_rate,
+        commission_rate=(
+            None if "NXT" in market_tag.upper() else _account_commission_rate(
+                commissions, execution.get("filledAt") or detail.get("orderedAt")
+            )
+        ),
     )
     return detail, float(fee if fee is not None and fee > 0 else fallback_fee), float(
         tax if tax is not None and tax > 0 else fallback_tax
@@ -204,7 +230,7 @@ def sync_toss_executions_for_rec_dates(
     except Exception as exc:
         raise TossExecutionSyncError(f"토스 종료 주문 조회 실패: {exc}") from exc
 
-    commission_rate = _account_commission_rate(toss)
+    commissions = _load_account_commissions(toss)
     matched = 0
     changed = 0
     for order in orders:
@@ -235,9 +261,7 @@ def sync_toss_executions_for_rec_dates(
             toss,
             order,
             market_tag=str(rec.get("market_tag") or "[KRX]"),
-            account_commission_rate=(
-                None if "NXT" in str(rec.get("market_tag") or "").upper() else commission_rate
-            ),
+            commissions=commissions,
         )
         execution = detail.get("execution") or {}
         row_id, row_changed = upsert_execution(

@@ -6,7 +6,7 @@ import pandas as pd
 from types import SimpleNamespace
 
 from stock import backtest as bt
-from stock import walkforward_daily_swing as wf
+from research import walkforward_daily_swing as wf
 
 
 def _ohlcv_frame(as_of: date, closes: list[float], volumes: list[float] | None = None) -> pd.DataFrame:
@@ -48,7 +48,7 @@ def test_broad_candidate_builder_includes_non_theme_sources(monkeypatch):
         assert d == as_of
         return frames.get(code, pd.DataFrame())
 
-    monkeypatch.setattr(wf, "get_ohlcv_as_of", fake_as_of)
+    monkeypatch.setattr("stock.market_candidates.get_ohlcv_as_of", fake_as_of)
 
     candidates, diag = wf.build_momentum_candidates_for_date(
         as_of,
@@ -126,7 +126,7 @@ def test_run_daily_swing_walkforward_aggregates(monkeypatch):
 
 
 def test_render_walkforward_brief_report_smoke():
-    from stock.walkforward_daily_swing import render_walkforward_brief_report
+    from research.walkforward_daily_swing import render_walkforward_brief_report
 
     txt = render_walkforward_brief_report(
         {
@@ -160,7 +160,7 @@ def test_render_walkforward_brief_report_smoke():
 
 
 def test_write_markdown_report_starts_with_utf8_bom(tmp_path):
-    from stock.walkforward_daily_swing import write_markdown_report
+    from research.walkforward_daily_swing import write_markdown_report
 
     p = tmp_path / "wf.md"
     write_markdown_report(
@@ -187,7 +187,7 @@ def test_write_markdown_report_starts_with_utf8_bom(tmp_path):
 
 
 def test_render_walkforward_markdown_smoke():
-    from stock.walkforward_daily_swing import render_walkforward_markdown
+    from research.walkforward_daily_swing import render_walkforward_markdown
 
     md = render_walkforward_markdown(
         {

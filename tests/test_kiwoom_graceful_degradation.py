@@ -1,6 +1,6 @@
 import pytest
 
-from stock import etf_nav, kiwoom_api as kw, short_squeeze, theme_mapper
+from stock import kiwoom_api as kw, theme_mapper
 
 
 def test_call_without_credentials_stops_before_network(monkeypatch):
@@ -32,8 +32,5 @@ def test_kiwoom_only_scanners_skip_when_unconfigured(monkeypatch):
         lambda *args, **kwargs: pytest.fail("키움 미설정 환경에서 _call 호출 금지"),
     )
 
-    assert etf_nav.scan_etf_arbitrage() == []
     assert theme_mapper.search_themes() == []
     assert theme_mapper.get_theme_stocks("001") == []
-    assert short_squeeze.get_short_selling_trend("005930") == []
-    assert short_squeeze.get_securities_loan_by_stock() == []

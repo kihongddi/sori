@@ -1,4 +1,4 @@
-from stock.v3_research import V3AuditConfig, audit_v3_dataset, render_v3_audit_markdown
+from research.v3_research import V3AuditConfig, audit_v3_dataset, render_v3_audit_markdown
 
 
 def _row(day, code, open_return, *, window_return=None, stock_diff=3.0):

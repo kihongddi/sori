@@ -68,7 +68,7 @@ CHASE_HARD_BLOCK_DAILY_GAIN = float(os.getenv("SCREENER_CHASE_HARD_BLOCK_DAILY_G
 CHASE_RSI_HARD_BLOCK_DAILY_GAIN = float(os.getenv("SCREENER_CHASE_RSI_HARD_BLOCK_DAILY_GAIN", "10.0"))
 CHASE_SELECTION_PENALTY = float(os.getenv("SCREENER_CHASE_SELECTION_PENALTY", "35.0"))
 CHASE_MAX_WHEN_NO_SAFE = int(os.getenv("SCREENER_CHASE_MAX_WHEN_NO_SAFE", "1"))
-TWO_WAY_MAX_RECOMMENDATIONS = 3        # 하루 최대 3종목. 조건이 부족하면 억지로 채우지 않는다.
+TWO_WAY_MAX_RECOMMENDATIONS = 2        # 확인된 같은 테마를 피하고 하루 최대 2종목.
 TWO_WAY_MIN_RECOMMENDATIONS = int(os.getenv("SCREENER_TWO_WAY_MIN_RECOMMENDATIONS", "2"))
 TWO_WAY_MIN_MAIN = 0                   # 메인 강제 승격 금지: 없으면 쉬어간다.
 TWO_WAY_MAIN_SCORE_THRESHOLD = 66.0    # 종가베팅 기대값 점수 기준
@@ -82,7 +82,7 @@ TWO_WAY_MAIN_STRONG_MAX_DAILY_GAIN = 18.0
 TWO_WAY_MAIN_MIN_OVERNIGHT_SCORE = 60.0
 TWO_WAY_MAIN_MIN_VOLUME_RATIO = 1.0
 MIXED_V2_ENGINE_NAME = "mixed_v2"
-MIXED_V2_MAX_RECOMMENDATIONS = int(os.getenv("SCREENER_MIXED_V2_MAX_RECOMMENDATIONS", "3"))
+MIXED_V2_MAX_RECOMMENDATIONS = 2
 MIXED_V2_MIN_RECOMMENDATIONS = int(os.getenv("SCREENER_MIXED_V2_MIN_RECOMMENDATIONS", "1"))
 MIXED_V2_LEGACY_WEIGHT = float(os.getenv("SCREENER_MIXED_V2_LEGACY_WEIGHT", "0.35"))
 MIXED_V2_EDGE_WEIGHT = float(os.getenv("SCREENER_MIXED_V2_EDGE_WEIGHT", "0.65"))
@@ -805,15 +805,11 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
     else:
         enriched["above_ma5"] = True
 
-    if len(df) >= 15:
-        delta = df["Close"].diff()
-        gain = delta.clip(lower=0).rolling(14).mean()
-        loss = (-delta.clip(upper=0)).rolling(14).mean()
-        rs = gain / loss
-        rsi_val = float((100 - 100 / (1 + rs)).iloc[-1])
-        enriched["rsi"] = round(rsi_val, 2)
-    else:
-        enriched["rsi"] = 50.0
+    from stock.indicators import calc_rsi
+    rsi = calc_rsi(df)
+    enriched["rsi"] = rsi if rsi is not None else 50.0
+    for period in (20, 50):
+        enriched[f"ma{period}"] = float(df["Close"].tail(period).mean()) if len(df) >= period else None
 
     enriched["is_sanghan"] = enriched.get("stock_diff", 0) >= SANGHAN_THRESHOLD
     enriched["catchup_gap"] = round(
@@ -939,11 +935,12 @@ def enrich_stock(
         if investor_cache is not None and code6 in investor_cache:
             inv_raw = investor_cache[code6]
         else:
-            inv_raw = get_investor_trading_raw(code6, days=3)
-        enriched["inv_foreign"] = inv_raw.get("foreign", 0)
-        enriched["inv_inst"]    = inv_raw.get("inst", 0)
-        enriched["inv_indiv"]   = inv_raw.get("indiv", 0)
+            inv_raw = get_investor_trading_raw(code6, days=1)
+        enriched["inv_foreign"] = inv_raw.get("foreign")
+        enriched["inv_inst"]    = inv_raw.get("inst")
+        enriched["inv_indiv"]   = inv_raw.get("indiv")
         enriched["investor_flow_source"] = inv_raw.get("source", "")
+        enriched["investor_flow"] = dict(inv_raw)
     except Exception as e:
         try:
             import traceback
@@ -951,9 +948,9 @@ def enrich_stock(
             send_error_alert(f"screener 투자자 수급 조회 실패 ({code})", e, traceback.format_exc())
         except Exception:
             pass
-        enriched["inv_foreign"] = 0
-        enriched["inv_inst"]    = 0
-        enriched["inv_indiv"]   = 0
+        enriched["inv_foreign"] = None
+        enriched["inv_inst"]    = None
+        enriched["inv_indiv"]   = None
         enriched["investor_flow_source"] = "error"
 
     # ── 프로그램매매 수급 (ka90004) ──
@@ -976,9 +973,20 @@ def enrich_stock(
 
     # ── OHLCV — 거래량비율 + RSI + MA5 ────────
     try:
-        df = get_ohlcv(code6, days=30)
+        # 설명 단계에서 쓰던 90봉을 선정 때 한 번만 확보한다.
+        df = get_ohlcv(code6, days=90)
         if not df.empty:
             latest = df.iloc[-1]
+            from stock.indicators import get_all_indicators
+            flow = enriched.get("investor_flow") or {}
+            enriched["analysis_indicators"] = get_all_indicators(df, investor={
+                "외국인": flow.get("foreign"), "기관": flow.get("inst"), "개인": flow.get("indiv"),
+                "_unit": flow.get("unit", "주"),
+            })
+            enriched["indicator_bar_count"] = len(df)
+            enriched["indicator_last_date"] = str(df.index[-1])
+            for period in (20, 50):
+                enriched[f"ma{period}"] = float(df["Close"].tail(period).mean()) if len(df) >= period else None
             overnight = analyze_overnight_setup(
                 df,
                 current_price=enriched.get("current_price") or latest["Close"],
@@ -1007,15 +1015,8 @@ def enrich_stock(
                 enriched["above_ma5"] = True  # 데이터 부족 시 통과
 
             # RSI(14) — 과매수 체크
-            if len(df) >= 15:
-                delta = df["Close"].diff()
-                gain  = delta.clip(lower=0).rolling(14).mean()
-                loss  = (-delta.clip(upper=0)).rolling(14).mean()
-                rs    = gain / loss
-                rsi_val = float((100 - 100 / (1 + rs)).iloc[-1])
-                enriched["rsi"] = round(rsi_val, 2)
-            else:
-                enriched["rsi"] = 50.0  # 데이터 부족 시 중립
+            rsi = enriched["analysis_indicators"]["rsi"]
+            enriched["rsi"] = rsi if rsi is not None else 50.0
         else:
             enriched.setdefault("overnight_score", 0)
             enriched.setdefault("overnight_verdict", "데이터 부족")
@@ -1089,7 +1090,7 @@ def screen_stocks(
     ultra_high_risk_top_n: int = 2,
     bucket_mode: str = "two_way",
     as_of: date | None = None,
-    use_adaptive_weights: bool = True,
+    use_adaptive_weights: bool = False,
     include_v3_shadow: bool = False,
 ) -> dict:
     """
@@ -1132,53 +1133,8 @@ def screen_stocks(
         except Exception as _ae:
             logger.warning("적응 가중치 로드 실패(중립 유지): %s", _ae)
 
-    # ── 투자자별 전 종목 1회 사전 로드 ──────────────────────────
-    # 15:00 추천은 장중 최신성이 중요하므로 ka10063을 우선 사용한다.
-    # 실패 시 기존 ka10066(장마감후)으로만 fallback 한다.
-    investor_cache: dict = {}
-    if as_of is None:
-        try:
-            from stock import kiwoom_api as kw
-            if kw.is_configured():
-                investor_cache = kw.get_intraday_investor_trading_map()
-                if investor_cache:
-                    # ka10063에 안 잡힌 후보는 0으로 고정해 ka10066 전일/마감후 값이 섞이지 않게 한다.
-                    for _row in candidates:
-                        _c = str(_row.get("stock_code") or _row.get("code") or "").strip().split("_")[0]
-                        if _c and _c not in investor_cache:
-                            investor_cache[_c] = {
-                                "foreign": 0,
-                                "inst": 0,
-                                "indiv": 0,
-                                "source": "ka10063",
-                            }
-                    logger.info("ka10063 장중 투자자별 사전 로드 완료: %d종목", len(investor_cache))
-        except Exception as _e:
-            logger.warning("ka10063 장중 투자자별 사전 로드 실패: %s — ka10066 fallback", _e)
-            try:
-                from stock import kiwoom_api as kw
-                if kw.is_configured():
-                    _items = kw._call_all(
-                        "ka10066", "/api/dostk/mrkcond",
-                        {"mrkt_tp": "000", "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
-                        list_key="opaf_invsr_trde",
-                    )
-                    for _item in _items:
-                        _c = _item.get("stk_cd", "").strip().split("_")[0]
-                        if _c:
-                            investor_cache[_c] = {
-                                "foreign": kw._parse_int(_item.get("frgnr_invsr")),
-                                "inst":    kw._parse_int(_item.get("orgn")),
-                                "indiv":   kw._parse_int(_item.get("ind_invsr")),
-                                "source":  "ka10066",
-                            }
-                    logger.info("ka10066 투자자별 fallback 사전 로드 완료: %d종목", len(investor_cache))
-            except Exception:
-                try:
-                    from telegram_bot.sender import send_error_alert
-                    send_error_alert("ka10063/ka10066 투자자별 사전 로드 실패 (종목별 fallback 전환)", _e)
-                except Exception:
-                    pass
+    # 수급은 당일·통합시장·단주 기준으로 공통 조회한다. 목록 누락을 0으로 채우지 않는다.
+    investor_cache = None
 
     for i, stock in enumerate(candidates, 1):
         name = stock.get("name", stock.get("stock_code"))
@@ -1230,7 +1186,7 @@ def screen_stocks(
             warnings.append(f"거래량 약함 (20일평균 {vr}배)")
         inv_f = e.get("inv_foreign", 0)
         inv_i = e.get("inv_inst", 0)
-        if inv_f < 0 and inv_i < 0:
+        if inv_f is not None and inv_i is not None and inv_f < 0 and inv_i < 0:
             ultra_reasons.append(f"외국인({inv_f:+,})+기관({inv_i:+,}) 동시 매도")
         if not e.get("above_ma5", True):
             ultra_reasons.append(f"종가 < MA5({e.get('ma5',0):,.0f})")
@@ -1408,7 +1364,7 @@ def screen_stocks(
             min(1, max_recommendations) if mixed_main_pool else 0,
         )
         remaining = max(0, max_recommendations - len(main_selected))
-        risk_selected = select_with_theme_diversify(risk_selection_pool, remaining)
+        risk_selected = select_with_theme_diversify(risk_selection_pool, remaining, previous=main_selected)
 
         if len(main_selected) + len(risk_selected) < min_recommendations and reserve_selection_pool:
             used = {(s.get("stock_code"), s.get("name")) for s in main_selected + risk_selected}
@@ -1419,6 +1375,7 @@ def screen_stocks(
             reserve_fill = select_with_theme_diversify(
                 reserve_fill_pool,
                 min_recommendations - len(main_selected) - len(risk_selected),
+                previous=main_selected + risk_selected,
             )
             for item in reserve_fill:
                 risk_notes = [str(x) for x in (item.get("risk_warnings") or []) if str(x).strip()]

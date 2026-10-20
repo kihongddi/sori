@@ -8,7 +8,7 @@ import requests
 
 from stock.data import _norm_stk_cd, get_ohlcv_as_of
 
-logger = logging.getLogger("sori.stock.strict_intraday")
+logger = logging.getLogger("sori.research.strict_intraday")
 
 
 class StrictIntradayUnavailable(RuntimeError):

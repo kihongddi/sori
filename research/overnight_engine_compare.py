@@ -14,10 +14,15 @@ from zoneinfo import ZoneInfo
 from stock.backtest import _get_t1_intraday_window
 from stock.data import _norm_stk_cd, get_price_at_kst_hhmm, is_nxt_eligible
 from stock.screener import screen_stocks
-from stock.strict_intraday import StrictIntradayUnavailable, get_strict_t1_intraday_window
+from research.strict_intraday import StrictIntradayUnavailable, get_strict_t1_intraday_window
 from stock.trade_review import estimated_domestic_net_return_pct
-from stock.theme_diversify import theme_diversify_penalty, theme_key
-from stock.walkforward_daily_swing import (
+from stock.theme_diversify import theme_key
+
+
+def theme_diversify_penalty(prior: int) -> float:
+    """과거 엔진 재현에만 쓰는 옛 감점."""
+    return (0.0, -4.0, -10.0, -18.0)[min(max(0, prior), 3)]
+from research.walkforward_daily_swing import (
     build_momentum_candidates_for_date,
     iter_krx_market_days,
     json_sanitize,

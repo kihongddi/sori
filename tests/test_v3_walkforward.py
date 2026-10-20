@@ -2,7 +2,7 @@ from datetime import date
 
 import pandas as pd
 
-from stock.v3_walkforward import (
+from research.v3_walkforward import (
     V3WalkforwardConfig,
     build_v3_candidate_rows,
     optimise_v3_policy,
@@ -48,7 +48,7 @@ def _candidate(code, *, score_shape="normal", gain=4.0, return_pct=1.0):
         "volume_ratio20": 1.5,
         "above_ma20": True,
         "ma5_above_ma20": True,
-        "ma20_above_ma60": True,
+        "ma20_above_ma50": True,
         "near_high_pct": 5.0,
         "close_position_pct": 70.0,
         "rsi14": 60.0,

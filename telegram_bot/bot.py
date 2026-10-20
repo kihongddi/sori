@@ -7,19 +7,20 @@ import html
 import re
 import os
 import sys
-import subprocess
 from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from telegram import Update
-from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
+from telegram import Chat, Update
+from telegram.ext import (
+    Application, ApplicationHandlerStop, MessageHandler, CommandHandler,
+    TypeHandler, filters, ContextTypes,
+)
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from telegram_bot.sender import send_message
 
 # 한국 종목코드 패턴 (6자리 숫자)
 _STOCK_CODE_RE = re.compile(r"^\d{6}$")
 _ANALYSIS_SEMAPHORE = asyncio.Semaphore(2)
-_TESTS_LOCK = asyncio.Lock()
 _COMMAND_LAST_RUN: dict[str, float] = {}
 _DEFAULT_COMMAND_COOLDOWN_SEC = 5.0
 _EXPENSIVE_COMMAND_COOLDOWN_SEC = 30.0
@@ -56,13 +57,21 @@ def _chat_id(update: Update) -> str:
     return str(update.effective_chat.id) if update and update.effective_chat else ""
 
 
-async def _require_owner_chat(update: Update) -> bool:
-    """프로세스를 바꾸는 명령은 설정된 사용자 채팅에서만 허용한다."""
-    if _chat_id(update) == str(TELEGRAM_CHAT_ID or "").strip():
-        return True
-    if update and update.message:
-        await update.message.reply_text("⛔ 이 명령을 사용할 권한이 없습니다.")
-    return False
+async def _require_owner_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """모든 입력을 먼저 검사하고, 본인과의 개인 대화만 처리한다."""
+    owner_id = str(TELEGRAM_CHAT_ID or "").strip()
+    chat, user = update.effective_chat, update.effective_user
+    if not (
+        owner_id
+        and chat is not None
+        and chat.type == Chat.PRIVATE
+        and str(chat.id) == owner_id
+        and user is not None
+        and not user.is_bot
+        and str(user.id) == owner_id
+    ):
+        # 다른 사람에게 응답하거나 AI/증권사 조회를 시작하지 않는다.
+        raise ApplicationHandlerStop
 
 
 async def _check_command_cooldown(
@@ -170,8 +179,6 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /restart — 봇 프로세스 재시작
     """
-    if not await _require_owner_chat(update):
-        return
     if not await _check_command_cooldown(update, "/restart", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
 
@@ -182,100 +189,22 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """ /stop — 사용자 요청으로 봇을 정상 종료한다. 자동 종료 DM은 보내지 않는다. """
-    if not await _require_owner_chat(update):
-        return
     if not await _check_command_cooldown(update, "/stop", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
         return
     await update.message.reply_text("⏹️ 소리 봇을 종료합니다.")
     context.application.stop_running()
 
 
-async def _run_tests_with_mode(update: Update, mode: str):
-    """mode: quick | full"""
-    from telegram_bot.sender import split_and_balance_html
-
-    if not await _check_command_cooldown(update, f"/runtests:{mode}", _EXPENSIVE_COMMAND_COOLDOWN_SEC):
-        return
-    if _TESTS_LOCK.locked():
-        await update.message.reply_text("⏳ 이미 테스트가 실행 중이에요. 끝난 뒤 다시 요청해주세요.")
-        return
-
-    mode = (mode or "full").strip().lower()
-    if mode not in ("quick", "full"):
-        mode = "full"
-
-    async with _TESTS_LOCK:
-        msg = await update.message.reply_text(
-            "🧪 테스트 실행 중... (quick 약 10~30초 / full 약 1~3분)"
-        )
-        loop = asyncio.get_event_loop()
-
-        def _run_cmd(cmd: list[str], timeout_sec: int = 240) -> tuple[int, str]:
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(_ROOT),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
-                )
-                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-                return proc.returncode, out.strip()
-            except subprocess.TimeoutExpired:
-                return 124, f"timeout after {timeout_sec}s"
-            except Exception as e:
-                return 1, f"{type(e).__name__}: {e}"
-
-        steps = [
-            ("compileall", [sys.executable, "-m", "compileall", "-q", "."]),
-            ("core_smoke", [sys.executable, "main.py", "--test"]),
-        ]
-        if mode == "full":
-            steps.append(("pytest", [sys.executable, "-m", "pytest"]))
-
-        results: list[tuple[str, int, str]] = []
-        for name, cmd in steps:
-            code, output = await loop.run_in_executor(None, lambda c=cmd: _run_cmd(c))
-            results.append((name, code, output))
-
-        ok_all = all(code == 0 for _, code, _ in results)
-        icon = "✅" if ok_all else "❌"
-        summary_lines = [f"{icon} <b>테스트 실행 결과 ({mode})</b>"]
-        for name, code, _ in results:
-            summary_lines.append(f"- {name}: {'OK' if code == 0 else f'FAIL({code})'}")
-        await msg.edit_text("\n".join(summary_lines), parse_mode="HTML")
-
-        detail_lines = [f"🧾 <b>테스트 상세 리포트 ({mode})</b>"]
-        for name, code, output in results:
-            body = output if output else "(no output)"
-            if len(body) > 2500:
-                body = body[:2500] + "\n...(truncated)"
-            detail_lines.append(
-                f"\n<b>[{html.escape(name)}]</b> code={code}\n<pre>{html.escape(body)}</pre>"
-            )
-
-        chunks = split_and_balance_html("\n".join(detail_lines))
-        for chunk in chunks:
-            await update.message.reply_text(chunk, parse_mode="HTML")
 
 
-async def runtests_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /runtests — 운영 스모크 + pytest 실행, 결과 리포트 전송
-    """
-    # 기존 /runtests는 full과 동일 동작 유지
-    await _run_tests_with_mode(update, "full")
 
 
-async def runtests_quick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """ /runtestsquick — compileall + core_smoke """
-    await _run_tests_with_mode(update, "quick")
 
 
-async def runtests_full_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """ /runtestsfull — compileall + core_smoke + pytest """
-    await _run_tests_with_mode(update, "full")
+
+
+
+
 
 
 async def _run_analysis(update: Update, query: str):
@@ -552,156 +481,16 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ 성적표 조회 오류: {e}")
 
 
-def _sell_usage_text(candidates: list[dict] | None = None) -> str:
-    lines = [
-        "형식: /sell 1 0907 2885 3",
-        "뜻: 종목번호 시간 가격 수량",
-        "예: /sell 2 0905 29900 3",
-        "",
-        "또는: /sell 136480 0907 2885 3",
-    ]
-    if candidates:
-        lines.append("")
-        lines.append("입력 가능:")
-        for i, row in enumerate(candidates, 1):
-            lines.append(f"{i}. {row.get('name') or row.get('code')} ({row.get('code')})")
-    return "\n".join(lines)
 
 
-def _sell_trade_day_from_update(update: Update) -> datetime:
-    if update and update.message and update.message.date:
-        return update.message.date.astimezone(_KST)
-    return datetime.now(tz=_KST)
 
 
-def _parse_sell_hhmm(raw: str) -> tuple[int, int]:
-    text = str(raw or "").strip()
-    if ":" in text:
-        hh_s, mm_s = text.split(":", 1)
-        hh, mm = int(hh_s), int(mm_s)
-    else:
-        digits = re.sub(r"\D", "", text)
-        if len(digits) == 3:
-            hh, mm = int(digits[0]), int(digits[1:])
-        elif len(digits) == 4:
-            hh, mm = int(digits[:2]), int(digits[2:])
-        else:
-            raise ValueError("time must be HHMM")
-    if not (0 <= hh <= 23 and 0 <= mm <= 59):
-        raise ValueError("time out of range")
-    return hh, mm
 
 
-async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /sell 1 0907 72100 3
-    /sell 005930 2026-06-12 08:07 72100 3
-    토스 종료 주문 조회 후에도 매도가 없을 때만 쓰는 수동 보정 입력.
-    """
-    if not await _check_command_cooldown(update, "/sell", _DEFAULT_COMMAND_COOLDOWN_SEC):
-        return
-    args = list(context.args or [])
-    if len(args) not in (4, 5):
-        try:
-            from stock.backtest import previous_market_day
-            from stock.toss_order_tracker import get_manual_sell_candidates, sync_toss_executions_for_rec_date
 
-            trade_day = _sell_trade_day_from_update(update).date()
-            rec_date = previous_market_day(trade_day).isoformat()
-            await asyncio.to_thread(sync_toss_executions_for_rec_date, rec_date, trade_date=trade_day)
-            candidates = await asyncio.to_thread(get_manual_sell_candidates, trade_day)
-        except Exception as exc:
-            await update.message.reply_text(f"토스 실제 체결 조회에 실패했습니다. 잠시 후 다시 시도해 주세요. ({type(exc).__name__})")
-            return
-        await update.message.reply_text(_sell_usage_text(candidates))
-        return
 
-    try:
-        if len(args) == 5:
-            code_token, date_s, time_s, price_s, qty_s = args
-            sell_day = datetime.fromisoformat(f"{date_s}T00:00:00+09:00").date()
-        else:
-            code_token, time_s, price_s, qty_s = args
-            sell_day = _sell_trade_day_from_update(update).date()
-        hh, mm = _parse_sell_hhmm(time_s)
-        sell_dt = datetime(sell_day.year, sell_day.month, sell_day.day, hh, mm, tzinfo=_KST)
-        price = float(price_s.replace(",", ""))
-        qty = int(float(qty_s.replace(",", "")))
-    except Exception:
-        await update.message.reply_text("입력값을 확인해 주세요.\n" + _sell_usage_text())
-        return
-    if price <= 0 or qty <= 0:
-        await update.message.reply_text("매도가와 수량은 0보다 커야 합니다.")
-        return
 
-    try:
-        from stock.backtest import previous_market_day
-        from stock.toss_order_tracker import get_manual_sell_candidates, sync_toss_executions_for_rec_date
-        from stock.trade_review import (
-            get_sell_execution_for_recommendation,
-            has_official_sell_execution,
-            record_manual_sell_for_recommendation,
-        )
 
-        rec_date = previous_market_day(sell_dt.date()).isoformat()
-        await asyncio.to_thread(sync_toss_executions_for_rec_date, rec_date, trade_date=sell_dt.date())
-        candidates = get_manual_sell_candidates(sell_dt.date())
-        rec_map = {
-            _base_stock_code(str(r.get("code") or r.get("stock_code") or "")): r
-            for r in candidates
-        }
-        if _is_korean_stock_code(code_token):
-            code = _base_stock_code(code_token)
-        else:
-            try:
-                idx = int(re.sub(r"\D", "", str(code_token)))
-            except Exception:
-                idx = 0
-            if idx < 1 or idx > len(candidates):
-                await update.message.reply_text(
-                    "종목번호를 찾지 못했습니다.\n" + _sell_usage_text(candidates)
-                )
-                return
-            code = _base_stock_code(str(candidates[idx - 1].get("code") or ""))
-
-        if code not in rec_map:
-            await update.message.reply_text(
-                f"거부: {code}는 직전 추천 거래일 {rec_date} 추천 종목이 아닙니다."
-            )
-            return
-        if has_official_sell_execution(rec_date, code):
-            await update.message.reply_text(
-                f"거부: {code}는 이미 토스 공식 체결 기록이 있어 수동 입력하지 않습니다."
-            )
-            return
-        existing = get_sell_execution_for_recommendation(rec_date, code)
-        if existing:
-            await update.message.reply_text(
-                f"거부: {code}는 이미 매도 기록이 있습니다. 중복 저장하지 않습니다."
-            )
-            return
-
-        row_id = record_manual_sell_for_recommendation(
-            rec_date=rec_date,
-            stock_code=code,
-            stock_name=str(rec_map[code].get("name") or ""),
-            executed_at=sell_dt.isoformat(timespec="seconds"),
-            price=price,
-            qty=qty,
-        )
-        warning = (
-            "⚠️ <b>공식 매도 체결 미조회: 사용자가 직접 입력함</b>\n"
-            f"- 추천일: {rec_date}\n"
-            f"- 종목: {html.escape(str(rec_map[code].get('name') or code), quote=False)} ({code})\n"
-            f"- 입력 매도: {sell_dt.strftime('%Y-%m-%d %H:%M')} / {price:,.0f}원 / {qty}주\n"
-            "- 토스 종료 주문을 다시 확인한 뒤에도 체결이 없어 수동 기록했습니다."
-        )
-        send_message(warning)
-        await update.message.reply_text(
-            f"저장 완료(row {row_id}). 토스 공식 체결이 없는 종목의 사용자 확인 기록으로 저장했습니다."
-        )
-    except Exception as e:
-        await update.message.reply_text(f"❌ /sell 저장 실패: {e}")
 
 
 # ─────────────────────────────────────────
@@ -729,6 +518,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 봇 실행 함수
 # ─────────────────────────────────────────
 
+def _register_handlers(app: Application):
+    # 다른 그룹의 명령·메시지·버튼 처리보다 먼저, 반드시 끝까지 검사한다.
+    app.add_handler(TypeHandler(Update, _require_owner_chat, block=True), group=-1)
+    app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("restart", restart_command))
+    app.add_handler(CommandHandler("stop", stop_command))
+    app.add_handler(CommandHandler("test", test_command))
+    app.add_handler(CommandHandler("report", report_command))
+    app.add_handler(CommandHandler("theme", theme_command))
+    app.add_handler(CommandHandler("token", token_command))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+
 def run_bot(token=None):
     """
     텔레그램 봇을 시작하는 함수예요.
@@ -743,19 +546,7 @@ def run_bot(token=None):
         # 봇 애플리케이션 만들기
         app = Application.builder().token(token or TELEGRAM_BOT_TOKEN).build()
 
-        # 명령어 핸들러 등록
-        app.add_handler(CommandHandler("ping", ping_command))
-        app.add_handler(CommandHandler("restart", restart_command))
-        app.add_handler(CommandHandler("stop", stop_command))
-        app.add_handler(CommandHandler("test", test_command))
-        app.add_handler(CommandHandler("report", report_command))
-        app.add_handler(CommandHandler("theme", theme_command))
-        app.add_handler(CommandHandler("token", token_command))
-        app.add_handler(CommandHandler("help", help_command))
-
-        # 일반 텍스트 메시지 핸들러 등록
-        # filters.TEXT & ~filters.COMMAND = 명령어가 아닌 텍스트만 처리
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+        _register_handlers(app)
 
         # 추천·성과 스케줄 등록
         from scheduler.jobs import setup_jobs

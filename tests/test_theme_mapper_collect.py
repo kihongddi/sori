@@ -14,22 +14,11 @@ def _theme(code: str, name: str, diff: float = 5.0, rank: int = 1) -> dict:
     }
 
 
-def test_get_top_theme_stocks_naver_fallback_when_kiwoom_empty(monkeypatch):
-    themes = [_theme("T1", "셋톱박스")]
-
-    monkeypatch.setattr(tm, "get_theme_stocks", lambda _c: [])
-    monkeypatch.setattr(tm, "_naver_idx_for_keyword", lambda _k: 99)
-    monkeypatch.setattr(
-        tm,
-        "_theme_stocks_naver",
-        lambda idx: [{"code": "078890", "name": "가온그룹", "change_pct": 5.0}] if idx == 99 else [],
-    )
-    monkeypatch.setattr(tm, "get_rising_themes", lambda *a, **k: themes)
-
-    out = tm.get_top_theme_stocks(top_themes=1, themes=themes, min_candidates=1)
-    assert len(out) == 1
-    assert out[0]["stock_code"] == "078890"
-    assert out[0]["theme"] == "셋톱박스"
+def test_empty_theme_constituents_do_not_import_missing_fallback(monkeypatch):
+    monkeypatch.setattr(tm, "get_theme_stocks", lambda _code: [])
+    assert tm._fetch_theme_constituents(_theme("T1", "시험")) == ([], "kiwoom_empty")
+    monkeypatch.setattr(tm, "get_rising_themes", lambda **kwargs: [_theme("T1", "시험")])
+    assert tm.get_top_theme_stocks(themes=[_theme("T1", "시험")]) == []
 
 
 def test_get_top_theme_stocks_expands_when_below_min_candidates(monkeypatch):
@@ -56,7 +45,6 @@ def test_get_top_theme_stocks_expands_when_below_min_candidates(monkeypatch):
 
     monkeypatch.setattr(tm, "get_rising_themes", fake_rising)
     monkeypatch.setattr(tm, "get_theme_stocks", fake_stocks)
-    monkeypatch.setattr(tm, "_naver_idx_for_keyword", lambda _k: None)
     monkeypatch.setattr(tm, "MIN_THEME_CANDIDATES", 3)
 
     out = tm.get_top_theme_stocks(top_themes=5, min_theme_diff=3.0, min_candidates=3)

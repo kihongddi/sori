@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import threading
 import time
@@ -24,6 +25,9 @@ _ACCESS_TOKEN: str | None = None
 _TOKEN_EXPIRES_AT = 0.0
 _ACCOUNT_SEQ_CACHE: str | None = None
 _KST = ZoneInfo("Asia/Seoul")
+_RATE_LOCK = threading.Lock()
+_RATE_STATE: dict[str, tuple[float, float]] = {}
+_RATE_REQUEST_LOCKS: dict[str, Any] = {}
 
 
 class TossApiError(RuntimeError):
@@ -101,16 +105,21 @@ def _safe_int(value: object, default: int = 0) -> int:
 
 
 def _parse_error(resp: requests.Response, body: Any = None) -> TossApiError:
-    request_id = resp.headers.get("X-Request-Id") or resp.headers.get("cf-ray") or ""
+    request_id = (resp.headers.get("X-Request-Id") or resp.headers.get("referenceId")
+                  or resp.headers.get("x-amz-cf-id") or resp.headers.get("cf-ray") or "")
     err = body.get("error") if isinstance(body, dict) else None
     if isinstance(err, dict):
         code = str(err.get("code") or "")
         msg = str(err.get("message") or code or resp.reason)
         request_id = str(err.get("requestId") or request_id)
         data = err.get("data")
+    elif isinstance(err, str):
+        code = err
+        msg = str(body.get("error_description") or code)
+        data = None
     else:
         code = ""
-        msg = str(resp.text or resp.reason or "Toss API request failed")
+        msg = str(resp.reason or "Toss API request failed")
         data = None
     return TossApiError(
         f"Toss API error {resp.status_code} {code}: {msg}",
@@ -122,21 +131,72 @@ def _parse_error(resp: requests.Response, body: Any = None) -> TossApiError:
 
 
 def _unwrap_result(payload: Any) -> Any:
-    if isinstance(payload, dict) and "result" in payload:
+    if isinstance(payload, dict) and "result" in payload and payload["result"] is not None and "error" not in payload:
         return payload.get("result")
-    return payload
+    raise TossApiError("Toss API success response did not include a valid result.", code="invalid-response")
 
 
-def get_access_token(*, force_refresh: bool = False) -> str:
+def _rate_group(path: str) -> str:
+    """공식 한도는 개별 URL이 아닌 API 그룹 단위로 공유된다."""
+    if path.startswith("/api/v1/orders"):
+        return "ORDER_HISTORY"
+    if path in {"/api/v1/buying-power", "/api/v1/sellable-quantity", "/api/v1/commissions"}:
+        return "ORDER_INFO"
+    if path in {"/api/v1/prices", "/api/v1/orderbook", "/api/v1/trades"}:
+        return "MARKET_DATA"
+    return path
+
+
+def _wait_for_rate_limit(path: str) -> None:
+    with _RATE_LOCK:
+        group = _rate_group(path)
+        deadline, interval = _RATE_STATE.get(group, (0.0, 0.0))
+        now = time.monotonic()
+        delay = max(0.0, deadline - now)
+        if delay > 60:
+            raise TossApiError("Toss API cooldown is active; retry this job later.", code="rate-limit-deferred")
+        _RATE_STATE[group] = (max(now, deadline) + interval, interval)
+    if delay:
+        time.sleep(delay)
+
+
+def _rate_request_lock(path: str):
+    with _RATE_LOCK:
+        return _RATE_REQUEST_LOCKS.setdefault(_rate_group(path), threading.Lock())
+
+
+def _record_rate_limit(path: str, resp: requests.Response, attempt: int) -> None:
+    """Reset은 Unix 시각이 아니라 다음 토큰 충전까지 남은 초다."""
+    limit = _safe_float(resp.headers.get("X-RateLimit-Limit"))
+    remaining = _safe_float(resp.headers.get("X-RateLimit-Remaining"), None)
+    reset = _safe_float(resp.headers.get("X-RateLimit-Reset"))
+    delay = reset if remaining == 0 and math.isfinite(reset) else 0.0
+    if resp.status_code == 429:
+        retry = _safe_float(resp.headers.get("Retry-After"), None)
+        if retry is None or not math.isfinite(retry) or retry < 0:
+            retry = reset if math.isfinite(reset) and reset > 0 else min(10.0, 2 ** attempt)
+        delay = max(0.25, delay, retry) + random.uniform(0.05, 0.25)
+    with _RATE_LOCK:
+        group = _rate_group(path)
+        deadline, interval = _RATE_STATE.get(group, (0.0, 0.0))
+        if math.isfinite(limit) and limit > 0:
+            interval = 1.0 / limit
+        _RATE_STATE[group] = (max(deadline, time.monotonic() + max(delay, interval)), interval)
+
+
+def get_access_token(*, force_refresh: bool = False, rejected_token: str | None = None) -> str:
     """Issue or reuse an OAuth2 Client Credentials access token."""
     require_configured()
     global _ACCESS_TOKEN, _TOKEN_EXPIRES_AT
 
-    now = time.time()
     with _TOKEN_LOCK:
-        if not force_refresh and _ACCESS_TOKEN and now < (_TOKEN_EXPIRES_AT - 60):
+        now = time.time()
+        if _ACCESS_TOKEN and now < (_TOKEN_EXPIRES_AT - 60) and (
+            not force_refresh or (rejected_token is not None and _ACCESS_TOKEN != rejected_token)
+        ):
             return _ACCESS_TOKEN
 
+        _wait_for_rate_limit("/oauth2/token")
         resp = requests.post(
             f"{_base_url()}/oauth2/token",
             data={
@@ -147,6 +207,7 @@ def get_access_token(*, force_refresh: bool = False) -> str:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             timeout=10,
         )
+        _record_rate_limit("/oauth2/token", resp, 0)
         try:
             body = resp.json()
         except Exception:
@@ -154,10 +215,10 @@ def get_access_token(*, force_refresh: bool = False) -> str:
         if resp.status_code != 200:
             raise _parse_error(resp, body)
 
-        token = str(body.get("access_token") or "")
+        token = str(body.get("access_token") or "") if isinstance(body, dict) else ""
         if not token:
             raise TossApiError("Toss token response did not include access_token.")
-        expires_in = _safe_int(body.get("expires_in"), 3600)
+        expires_in = _safe_int(body.get("expires_in"), 86400)
         _ACCESS_TOKEN = token
         _TOKEN_EXPIRES_AT = time.time() + max(60, expires_in)
         logger.info(
@@ -179,7 +240,10 @@ def _request(
     timeout: float = 10.0,
     max_attempts: int = 3,
 ) -> Any:
+    if method.upper() != "GET" or json_body is not None:
+        raise TossApiError("SORI Toss API supports read-only GET requests.", code="read-only")
     require_configured()
+    max_attempts = max(1, max_attempts)
     url = f"{_base_url()}{path}"
     params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
 
@@ -194,14 +258,18 @@ def _request(
             headers["X-Tossinvest-Account"] = str(seq)
 
         try:
-            resp = requests.request(
-                method.upper(),
-                url,
-                params=params or None,
-                json=json_body,
-                headers=headers,
-                timeout=timeout,
-            )
+            # 같은 그룹의 다른 스레드가 429 대기 갱신 전에 먼저 전송하지 않도록 한다.
+            with _rate_request_lock(path):
+                _wait_for_rate_limit(path)
+                resp = requests.request(
+                    method.upper(),
+                    url,
+                    params=params or None,
+                    json=json_body,
+                    headers=headers,
+                    timeout=timeout,
+                )
+                _record_rate_limit(path, resp, attempt)
         except requests.RequestException as exc:
             if attempt < max_attempts - 1:
                 wait_s = min(10.0, 2**attempt) + random.uniform(0.05, 0.25)
@@ -219,18 +287,12 @@ def _request(
 
         err = _parse_error(resp, body)
         last_error = err
-        if resp.status_code == 401 and err.code in {"expired-token", "invalid-token"} and attempt == 0:
-            get_access_token(force_refresh=True)
+        if (resp.status_code == 401 and err.code in {"expired-token", "invalid-token", "token-revoked"}
+                and attempt == 0 and attempt < max_attempts - 1):
+            get_access_token(force_refresh=True, rejected_token=token)
             continue
         if resp.status_code == 429 and attempt < max_attempts - 1:
-            wait = resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Reset") or "1"
-            try:
-                wait_s = max(0.25, min(10.0, float(wait)))
-            except (TypeError, ValueError):
-                wait_s = min(10.0, 1.0 * (2 ** attempt))
-            wait_s += random.uniform(0.05, 0.25)
-            logger.warning("Toss rate limit; retrying in %.2fs (%s %s)", wait_s, method, _mask_path(path))
-            time.sleep(wait_s)
+            logger.warning("Toss rate limit; waiting for server cooldown (%s %s)", method, _mask_path(path))
             continue
         if resp.status_code >= 500 and attempt < max_attempts - 1:
             wait_s = min(10.0, 2**attempt) + random.uniform(0.05, 0.25)
@@ -266,19 +328,20 @@ def get_account_seq() -> str:
     return seq
 
 
+def _get_symbol_batches(path: str, symbols: str | list[str]) -> list[dict]:
+    values = symbols.split(",") if isinstance(symbols, str) else symbols
+    codes = list(dict.fromkeys(_norm_stk_cd(s) for s in values if str(s).strip()))
+    rows: list[dict] = []
+    for offset in range(0, len(codes), 200):
+        result = _request("GET", path, params={"symbols": ",".join(codes[offset:offset + 200])})
+        if not isinstance(result, list) or any(not isinstance(row, dict) for row in result):
+            raise TossApiError("Toss symbol response must be an array.", code="invalid-response")
+        rows.extend(result)
+    return rows
+
+
 def get_stocks(symbols: str | list[str]) -> list[dict]:
-    if isinstance(symbols, str):
-        sym_text = symbols
-    else:
-        sym_text = ",".join(str(s).strip() for s in symbols if str(s).strip())
-    if not sym_text:
-        return []
-    result = _request("GET", "/api/v1/stocks", params={"symbols": sym_text})
-    if isinstance(result, list):
-        return [x for x in result if isinstance(x, dict)]
-    if isinstance(result, dict):
-        return [result]
-    return []
+    return _get_symbol_batches("/api/v1/stocks", symbols)
 
 
 def get_stock_info(symbol: str) -> dict:
@@ -292,18 +355,7 @@ def code_to_name(symbol: str) -> str:
 
 
 def get_prices(symbols: str | list[str]) -> list[dict]:
-    if isinstance(symbols, str):
-        sym_text = symbols
-    else:
-        sym_text = ",".join(str(s).strip() for s in symbols if str(s).strip())
-    if not sym_text:
-        return []
-    result = _request("GET", "/api/v1/prices", params={"symbols": sym_text})
-    if isinstance(result, list):
-        return [x for x in result if isinstance(x, dict)]
-    if isinstance(result, dict):
-        return [result]
-    return []
+    return _get_symbol_batches("/api/v1/prices", symbols)
 
 
 def get_current_price(symbol: str) -> dict:
@@ -314,8 +366,9 @@ def get_current_price(symbol: str) -> dict:
         return {}
     price = _safe_float(row.get("lastPrice") or row.get("price"))
     prev = _safe_float(row.get("previousClose") or row.get("basePrice"))
-    change = _safe_float(row.get("change") or row.get("priceChange"))
-    change_pct = row.get("changeRate") or row.get("changePct") or row.get("fluctuationsRatio")
+    # 공식 PriceResponse에는 전일 대비 값이 없다. 미제공을 보합(0)으로 만들지 않는다.
+    change = _safe_float(row.get("change", row.get("priceChange")), None)
+    change_pct = row.get("changeRate", row.get("changePct", row.get("fluctuationsRatio")))
     if change_pct is None and prev > 0 and price > 0:
         change_pct = round((price - prev) / prev * 100, 2)
     return {
@@ -326,6 +379,24 @@ def get_current_price(symbol: str) -> dict:
         "currency": row.get("currency"),
         "raw": row,
     }
+
+
+def get_daily_investor_trading(symbol: str, day: date) -> dict:
+    """당일 수급만 반환한다. 미제공 개인 수급은 0이 아닌 None이다."""
+    result = _request("GET", f"/api/v1/stocks/{_norm_stk_cd(symbol)}/investor-trading",
+                      params={"count": 1, "until": day.isoformat()})
+    rows = result.get("records", []) if isinstance(result, dict) else []
+    row = next((r for r in rows if r.get("date") == day.isoformat()), None)
+    if row is None:
+        return {}
+    out = {}
+    for dest, key in (("foreign", "foreigner"), ("inst", "institution"), ("indiv", "individual")):
+        value = (row.get(key) or {}).get("netBuyVolume")
+        out[dest] = int(value) if value is not None else None
+    return {**out, "date": day.isoformat(), "source": "toss",
+            "unit": "주", "period_days": 1, "market_scope": "KRX+NXT",
+            "updated_at": row.get("updatedAt"),
+            "status": "provisional" if row.get("individual") is None else "daily"}
 
 
 def get_orderbook(symbol: str, *, timeout: float = 10.0, max_attempts: int = 3) -> dict:
@@ -464,11 +535,16 @@ def get_minute_chart_for_date(symbol: str, target_date: date) -> list[dict]:
     before: str | datetime | None = end
     out: list[dict] = []
     seen: set[str] = set()
+    seen_cursors: set[str] = set()
 
     for _ in range(10):
         page = get_candles(symbol, interval="1m", count=200, before=before, adjusted=True)
-        raw_rows = page.get("candles") if isinstance(page, dict) else []
-        if not isinstance(raw_rows, list) or not raw_rows:
+        raw_rows = page.get("candles") if isinstance(page, dict) else None
+        if not isinstance(raw_rows, list) or any(not isinstance(row, dict) for row in raw_rows):
+            raise TossApiError("Toss candle response is incomplete.", code="invalid-response")
+        if not raw_rows:
+            if page.get("nextBefore"):
+                raise TossApiError("Toss candle page is empty before completion.", code="invalid-response")
             break
 
         oldest: datetime | None = None
@@ -493,7 +569,12 @@ def get_minute_chart_for_date(symbol: str, target_date: date) -> list[dict]:
         next_before = page.get("nextBefore") if isinstance(page, dict) else None
         if not next_before:
             break
+        if str(next_before) in seen_cursors:
+            raise TossApiError("Toss candle pagination repeated a cursor.", code="invalid-response")
+        seen_cursors.add(str(next_before))
         before = str(next_before)
+    else:
+        raise TossApiError("Toss minute candle pagination did not finish.", code="invalid-response")
 
     out.sort(key=lambda row: str(row.get("time") or ""))
     return out
@@ -540,7 +621,28 @@ def get_orders(
         },
         account_required=True,
     )
-    return result if isinstance(result, dict) else {"orders": []}
+    _validate_order_page(result)
+    return result
+
+
+def _validate_order_page(result: Any) -> None:
+    if (not isinstance(result, dict) or not isinstance(result.get("orders"), list)
+            or any(not isinstance(row, dict) for row in result["orders"])
+            or not isinstance(result.get("hasNext"), bool)
+            or "nextCursor" not in result
+            or (result["nextCursor"] is not None and not isinstance(result["nextCursor"], str))):
+        raise TossApiError("Toss order history response is incomplete.", code="invalid-response")
+    for row in result["orders"]:
+        execution = row.get("execution")
+        if (not row.get("orderId") or not row.get("symbol") or row.get("side") not in {"BUY", "SELL"}
+                or not isinstance(execution, dict)):
+            raise TossApiError("Toss order history contains an invalid order.", code="invalid-response")
+        qty = _safe_float(execution.get("filledQuantity"), None)
+        price = _safe_float(execution.get("averageFilledPrice"), None)
+        if (qty is None or not math.isfinite(qty) or qty < 0
+                or (qty > 0 and (price is None or not math.isfinite(price) or price <= 0
+                                  or _parse_candle_dt(execution.get("filledAt")) is None))):
+            raise TossApiError("Toss order history contains an invalid execution.", code="invalid-response")
 
 
 def get_open_orders(symbol: str | None = None) -> list[dict]:
@@ -571,13 +673,15 @@ def iter_orders(
             cursor=cursor,
             limit=max(1, min(100, int(limit or 100))),
         )
-        chunk = result.get("orders") if isinstance(result, dict) else []
-        rows.extend(x for x in (chunk or []) if isinstance(x, dict))
+        _validate_order_page(result)
+        rows.extend(result["orders"])
         if status_s == "OPEN":
             break
-        next_cursor = str(result.get("nextCursor") or "") if isinstance(result, dict) else ""
-        if not next_cursor or next_cursor in seen_cursors or not bool(result.get("hasNext")):
+        if not result["hasNext"]:
             break
+        next_cursor = result["nextCursor"]
+        if not next_cursor or next_cursor in seen_cursors:
+            raise TossApiError("Toss order pagination did not advance.", code="invalid-response")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
     return rows

@@ -21,12 +21,14 @@ def calc_rsi(df: pd.DataFrame, period: int = 14) -> float | None:
     delta = df["Close"].diff()
     gain  = delta.clip(lower=0).rolling(period).mean()
     loss  = (-delta.clip(upper=0)).rolling(period).mean()
-    rs    = gain / loss
+    if loss.iloc[-1] == 0:
+        return 100.0 if gain.iloc[-1] > 0 else 50.0
+    rs = gain / loss
     return round(float((100 - 100 / (1 + rs)).iloc[-1]), 2)
 
 
-def calc_ma(df: pd.DataFrame, windows: list[int] = [5, 20, 60, 120]) -> dict:
-    """이동평균. {5: 가격, 20: 가격, 60: 가격, 120: 가격}"""
+def calc_ma(df: pd.DataFrame, windows: list[int] = [5, 20, 50, 120]) -> dict:
+    """이동평균. {5: 가격, 20: 가격, 50: 가격, 120: 가격}"""
     result = {}
     for w in windows:
         if len(df) >= w:
@@ -37,13 +39,13 @@ def calc_ma(df: pd.DataFrame, windows: list[int] = [5, 20, 60, 120]) -> dict:
 def calc_ma_alignment(ma: dict) -> dict:
     """
     MA 배열도 스코어 (0~4).
-    4: 완전 정배열 MA5>MA20>MA60>MA120
-    3: MA5>MA20>MA60
+    4: 완전 정배열 MA5>MA20>MA50>MA120
+    3: MA5>MA20>MA50
     2: MA5>MA20
     0~1: 역배열 또는 혼조
     """
     score = 0
-    pairs = [(5,20), (20,60), (60,120)]
+    pairs = [(5,20), (20,50), (50,120)]
     available = []
     for a, b in pairs:
         if a in ma and b in ma:
@@ -311,16 +313,22 @@ def calc_investor_signal(investor: dict) -> dict:
     details = []
     unit = str(investor.get("_unit") or "주")
 
-    def parse_amount(val_str: str) -> int:
+    def parse_amount(val_str) -> int | None:
         """'+1,234,567' → 1234567"""
         try:
             return int(str(val_str).replace(",", "").replace("+", ""))
         except Exception:
-            return 0
+            return None
 
-    foreign = parse_amount(investor.get("외국인", "0"))
-    inst    = parse_amount(investor.get("기관",   "0"))
-    indiv   = parse_amount(investor.get("개인",   "0"))
+    foreign = parse_amount(investor.get("외국인"))
+    inst    = parse_amount(investor.get("기관"))
+    indiv   = parse_amount(investor.get("개인"))
+
+    for name, value in (("외국인", foreign), ("기관", inst), ("개인", indiv)):
+        if value is None:
+            details.append(f"{name} 미확인")
+    if foreign is None and inst is None:
+        return {"score": 0, "label": "수급 미확인", "details": " | ".join(details), "signal": 0}
 
     is_amount = unit == "원"
     foreign_strong = 5_000_000_000 if is_amount else 50_000
@@ -334,28 +342,28 @@ def calc_investor_signal(investor: dict) -> dict:
         return f"{v:+,}{display_unit}"
 
     # 외국인 순매수
-    if foreign > 0:
+    if foreign is not None and foreign > 0:
         score += 2 if foreign >= foreign_strong else 1
         details.append(f"외국인 순매수 {fmt_flow(foreign)}")
-    elif foreign < 0:
+    elif foreign is not None and foreign < 0:
         score -= 1
         details.append(f"외국인 순매도 {fmt_flow(foreign)}")
 
     # 기관 순매수
-    if inst > 0:
+    if inst is not None and inst > 0:
         score += 2 if inst >= inst_strong else 1
         details.append(f"기관 순매수 {fmt_flow(inst)}")
-    elif inst < 0:
+    elif inst is not None and inst < 0:
         score -= 1
         details.append(f"기관 순매도 {fmt_flow(inst)}")
 
     # 외국인+기관 동반 매수 보너스
-    if foreign > 0 and inst > 0:
+    if foreign is not None and foreign > 0 and inst is not None and inst > 0:
         score += 1
         details.append("외국인+기관 동반 매수 ★")
 
     # 개인 과매수 경고 (개인만 사고 기관/외국인 매도)
-    if indiv > 0 and foreign < 0 and inst < 0:
+    if indiv is not None and indiv > 0 and foreign is not None and foreign < 0 and inst is not None and inst < 0:
         score -= 1
         details.append("⚠️ 개인만 매수 (세력 이탈 가능성)")
 

@@ -11,68 +11,14 @@ from scheduler.jobs import (
 import scheduler.jobs as scheduler
 
 
-def test_send_swing_dm_with_gap_waits_before_next_build_start(monkeypatch):
-    sent = []
-    sleeps = []
-    now = [100.0]
 
-    async def fake_send(text, *, label):
-        sent.append((text, label, now[0]))
-        return True
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-        now[0] += seconds
-
-    monkeypatch.setattr(scheduler, "_send_with_plain_fallback", fake_send)
-    monkeypatch.setattr(scheduler.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(scheduler._time_module, "monotonic", lambda: now[0])
-
-    state = {}
-    assert asyncio.run(
-        scheduler._send_swing_dm_with_gap("첫 DM", label="first", state=state, gap_sec=30)
-    ) is True
-    now[0] += 5
-    assert asyncio.run(
-        scheduler._send_swing_dm_with_gap("두번째 DM", label="second", state=state, gap_sec=30)
-    ) is True
-
-    assert sleeps == [25.0]
-    assert sent == [("첫 DM", "first", 100.0), ("두번째 DM", "second", 130.0)]
-    assert state["last_build_started_at"] == 130.0
-
-
-def test_swing_dm_build_window_waits_remaining_time_before_send(monkeypatch):
-    sleeps = []
-    now = [200.0]
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-        now[0] += seconds
-
-    monkeypatch.setattr(scheduler.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(scheduler._time_module, "monotonic", lambda: now[0])
-
-    started_at = now[0]
-    now[0] += 7
-    asyncio.run(
-        scheduler._wait_until_swing_dm_build_window_elapsed(
-            started_at,
-            label="stock build",
-            gap_sec=30,
-        )
-    )
-
-    assert sleeps == [23.0]
-    assert now[0] == 230.0
 
 
 def test_resend_saved_swing_recommendations_uses_item_messages_with_shared_gap(monkeypatch):
     calls = []
 
-    async def fake_send(text, *, label, state, **kwargs):
-        calls.append((text, label, id(state)))
-        state["last_build_started_at"] = float(len(calls))
+    async def fake_send(text, *, label, **kwargs):
+        calls.append((text, label, 0))
         return True
 
     monkeypatch.setattr(
@@ -105,7 +51,7 @@ def test_resend_saved_swing_recommendations_uses_item_messages_with_shared_gap(m
             }
         },
     )
-    monkeypatch.setattr(scheduler, "_send_swing_dm_with_gap", fake_send)
+    monkeypatch.setattr(scheduler, "_send_with_plain_fallback", fake_send)
 
     assert asyncio.run(scheduler.resend_saved_swing_recommendations("2026-07-07")) is True
 
@@ -181,34 +127,3 @@ def test_plain_text_from_html_escapes_dynamic_text():
     assert "<b>" not in out
     assert "&lt;A&gt;" not in out  # unknown tag is stripped as a Telegram tag candidate
     assert "분석" in out
-
-
-def test_scan_etf_arbitrage_skips_insane_nav_rows(monkeypatch):
-    """거래정지·단위 꼬임처럼 가격/NAV 비율이 비정상인 행은 스캔 결과에서 제외."""
-    from stock import etf_nav
-
-    fake_items = [
-        {
-            "stk_cd": "265690_AL",
-            "stk_nm": "ACE_RU",
-            "close_pric": "8535",
-            "nav": "48",
-            "trde_qty": "0",
-            "trace_idex_nm": "MSCI",
-        },
-        {
-            "stk_cd": "069500",
-            "stk_nm": "KODEX 200",
-            "close_pric": "10000",
-            "nav": "9600",
-            "trde_qty": "500000",
-            "trace_idex_nm": "KOSPI200",
-        },
-    ]
-    monkeypatch.setattr(etf_nav.kw, "is_configured", lambda: True)
-    monkeypatch.setattr(etf_nav.kw, "_call_all", lambda *a, **k: fake_items)
-
-    results = etf_nav.scan_etf_arbitrage()
-    codes = [r["code"] for r in results]
-    assert "265690_AL" not in codes
-    assert "069500" in codes

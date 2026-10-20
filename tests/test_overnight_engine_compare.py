@@ -1,8 +1,8 @@
 from datetime import date
 
-import stock.overnight_engine_compare as compare
+import research.overnight_engine_compare as compare
 
-from stock.overnight_engine_compare import (
+from research.overnight_engine_compare import (
     mixed_grid_param_sets,
     render_overnight_engine_compare_markdown,
     select_legacy_engine,

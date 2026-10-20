@@ -387,7 +387,7 @@ def get_ohlcv_as_of(code: str, as_of: date, *, lookback: int = 120) -> pd.DataFr
         t = pd.Timestamp(ts)
         return t.date()
 
-    mask = [_row_date(ts) <= as_of for ts in df.index]
+    mask = [not pd.isna(pd.Timestamp(ts)) and _row_date(ts) <= as_of for ts in df.index]
     out = df.loc[mask]
     if out.empty:
         return out
@@ -534,18 +534,33 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
     ck = (code, days)
     now = time.time()
     cached = _investor_cache.get(ck)
-    if cached and now - cached[0] < _TTL_SHORT:
+    if cached and now - cached[0] < _TTL_SHORT and (
+        days != 1 or cached[1].get("date") == datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+    ):
         return dict(cached[1])
 
-    # 15:00 추천처럼 장중 최신 수급이 중요할 때는 ka10063(장중투자자별매매)을 최우선으로 본다.
-    if _KIWOOM and days <= 1:
-        try:
-            result = kw.get_intraday_investor_trading(code)
-            if result.get("foreign") or result.get("inst"):
-                _investor_cache[ck] = (now, dict(result))
-                return result
-        except Exception as e:
-            logger.warning("키움 장중 투자자동향 실패 (%s): %s — fallback", code, e)
+    if days == 1:
+        today = datetime.now(ZoneInfo("Asia/Seoul")).date()
+        from stock import toss_api
+        providers = []
+        if toss_api.is_configured():
+            providers.append(toss_api.get_daily_investor_trading)
+        if _KIWOOM:
+            providers.append(kw.get_daily_investor_trading)
+        for fetch in providers:
+            try:
+                result = fetch(code, today)
+                if (result.get("date") == today.isoformat()
+                        and result.get("unit") == "주" and result.get("period_days") == 1
+                        and any(result.get(k) is not None for k in ("foreign", "inst", "indiv"))):
+                    _investor_cache[ck] = (now, dict(result))
+                    return result
+            except Exception as error:
+                from telegram_bot.sender import send_error_alert
+                send_error_alert("당일 수급 조회", error)
+        return {}
+
+
 
     # 당일 수급은 키움 장마감후 TR보다 네이버가 먼저 반영되는 경우가 있어 최신 일자면 우선 사용한다.
     naver_out: dict = {}
@@ -589,7 +604,9 @@ def get_investor_trading(code: str, days: int = 5) -> dict:
     """최근 N일 외국인/기관/개인 순매수 수량 (문자열 포맷)."""
     raw = get_investor_trading_raw(code, days)
     if raw:
-        def fmt(v: int) -> str:
+        def fmt(v: int | None) -> str:
+            if v is None:
+                return "미확인"
             return ("+" if v >= 0 else "") + f"{v:,}"
         return {
             "외국인": fmt(raw["foreign"]),
@@ -734,6 +751,11 @@ def refresh_stock_price_snapshot_for_dispatch(stock: dict, lock_dt: datetime | N
     except Exception:
         return
     p = rt.get("price")
+    try:
+        if p is None or float(p) <= 0:
+            return
+    except (ValueError, TypeError):
+        return
     if p is not None:
         try:
             pi = int(p)

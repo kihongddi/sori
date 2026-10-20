@@ -4,7 +4,6 @@ from stock import strategy_score as ss
 from stock.theme_diversify import (
     concentration_stats,
     select_with_theme_diversify,
-    theme_diversify_penalty,
 )
 
 
@@ -39,10 +38,10 @@ def test_greedy_spreads_same_theme():
     assert st_div["max_theme_count"] <= 2
 
 
-def test_theme_penalty_escalates():
-    assert theme_diversify_penalty(0) == 0.0
-    assert theme_diversify_penalty(1) == -4.0
-    assert theme_diversify_penalty(2) == -10.0
+def test_known_theme_is_excluded_but_unknown_is_not_invented():
+    pool = [_stock("A", "로봇", 90), _stock("B", "로봇", 89), _stock("C", "", 88)]
+    assert [s["name"] for s in select_with_theme_diversify(pool, 2)] == ["A", "C"]
+    assert [s["name"] for s in select_with_theme_diversify(pool, 2, previous=[pool[0]])] == ["C"]
 
 
 def test_strategy_score_caps_hot_theme_for_all_stocks():

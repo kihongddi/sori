@@ -3,7 +3,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from stock.v3_point_in_time import prepare_point_in_time_inputs
+from research.v3_point_in_time import prepare_point_in_time_inputs
 
 
 def _row(day, code, marcap, *, market_id="STK", close=100.0):

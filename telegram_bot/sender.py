@@ -12,6 +12,7 @@ import os
 import re
 import requests
 import time
+from threading import RLock
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from utils.ai_output_guard import ai_output_quality_error
 
@@ -316,11 +317,10 @@ def send_ai_issue_alert(
         )
     )
 
-_ERROR_REPEAT_WINDOW_SECONDS = 15 * 60
 _ERROR_COOLDOWN_SECONDS = 6 * 60 * 60
-_ERROR_REPEAT_THRESHOLD = 3
 _error_last_sent: dict[str, float] = {}
-_error_events: dict[str, list[float]] = {}
+_error_pending: dict[str, str] = {}
+_error_lock = RLock()
 
 _STATUS_COOLDOWN_SECONDS = 6 * 60 * 60
 _status_last_sent: dict[str, float] = {}
@@ -358,54 +358,58 @@ def _diagnostic_status_dm_enabled() -> bool:
     }
 
 
+def retry_pending_error_alerts() -> None:
+    """텔레그램 자체 장애 때 못 보낸 오류만 기존 복구 주기에서 재전송한다."""
+    with _error_lock:
+        for key, message in list(_error_pending.items()):
+            if send_message(message):
+                _error_last_sent[key] = time.time()
+                _error_pending.pop(key, None)
+
+
 def send_error_alert(context: str, error: Exception, tb_str: str = "") -> bool:
-    """
-    Keep raw exceptions/tracebacks in sori.log only.
+    """원문 대신 오류 종류·코드 위치·확인번호를 즉시 알리고 같은 사건은 묶는다."""
+    import hashlib
+    import traceback
 
-    A whole scheduled-job failure is sent immediately as one short Korean DM.
-    Granular fallback errors are sent only after the same functional group fails
-    three times inside 15 minutes, then at most once per six hours.
-    """
-    logger.error(
-        "기능 오류 context=%s error=%r%s",
-        context,
-        error,
-        f"\n{tb_str}" if tb_str else "",
-    )
     group, label, critical = _error_alert_group(context)
+    frames = traceback.extract_tb(error.__traceback__) if error.__traceback__ else []
+    frame = frames[-1] if frames else None
+    location = f"{os.path.basename(frame.filename)}:{frame.lineno} / {frame.name}" if frame else group
+    kind = type(error).__name__
+    key = hashlib.sha256(f"{group}:{kind}:{location}".encode()).hexdigest()[:10]
+    logger.error("오류 확인번호=%s 작업=%s 위치=%s 종류=%s", key, label, location, kind)
     now = time.time()
-    recent = [
-        timestamp
-        for timestamp in _error_events.get(group, [])
-        if now - timestamp <= _ERROR_REPEAT_WINDOW_SECONDS
-    ]
-    recent.append(now)
-    _error_events[group] = recent
-    threshold = 1 if critical else _ERROR_REPEAT_THRESHOLD
-    if len(recent) < threshold:
-        logger.info(
-            "세부 오류 DM 생략 (%s %d/%d): %s",
-            group,
-            len(recent),
-            threshold,
-            context,
+    with _error_lock:
+        # 오래된 사건만 버린다. 못 보낸 오류는 연결 회복 시 다시 안내한다.
+        for expired, sent_at in list(_error_last_sent.items()):
+            if now - sent_at >= _ERROR_COOLDOWN_SECONDS:
+                _error_last_sent.pop(expired, None)
+        if key in _error_last_sent:
+            return False
+        cause = (
+            "응답 시간 초과" if isinstance(error, (TimeoutError, requests.Timeout))
+            else "연결 실패" if isinstance(error, (ConnectionError, requests.ConnectionError))
+            else "저장 또는 입출력 실패" if isinstance(error, OSError)
+            else "자료 형식 또는 값 오류" if isinstance(error, (ValueError, TypeError, KeyError))
+            else "작업 처리 오류"
         )
-        return False
-
-    last = _error_last_sent.get(group)
-    if last is not None and now - last < _ERROR_COOLDOWN_SECONDS:
-        logger.info("오류 DM 장시간 쿨다운 (%s): %s", group, context)
-        return False
-
-    text = (
-        f"⚠️ <b>[작업 실패]</b> {label} 작업을 완료하지 못했습니다. 다음 실행 전 확인이 필요합니다."
-        if critical
-        else f"⚠️ <b>[일부 기능 제한]</b> {label} 기능이 반복 실패해 오늘 자료가 일부 빠질 수 있습니다."
-    )
-    sent = bool(send_message(text))
-    if sent:
-        _error_last_sent[group] = now
-    return sent
+        impact = "이번 작업이 완료되지 않았습니다." if critical else "일부 자료나 처리 결과가 누락될 수 있습니다."
+        handling = "정기 작업은 기존 복구 때 미완료 단계를 다시 확인합니다." if critical else "원인 확인이 필요합니다. 같은 오류 안내는 묶어서 보냅니다."
+        message = (
+            f"⚠️ <b>[오류 확인]</b> {label}\n"
+            f"위치: <code>{html.escape(location)}</code>\n"
+            f"원인: {cause} ({html.escape(kind)})\n"
+            f"영향: {impact}\n"
+            f"처리: {handling}\n"
+            f"확인번호: <code>{key}</code>"
+        )
+        _error_pending[key] = message
+        sent = bool(send_message(message))
+        if sent:
+            _error_last_sent[key] = now
+            _error_pending.pop(key, None)
+        return sent
 
 
 def send_status_alert(context: str, text: str) -> bool:

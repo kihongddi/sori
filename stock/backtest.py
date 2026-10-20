@@ -1835,7 +1835,10 @@ def generate_learning_report(results: list[dict]) -> str | None:
             f"  T+1 09:00~10:00 고가 {r['t1_high']:,.0f}({r['max_pct']:+.1f}%) / 저가 {r['t1_low']:,.0f}({r['min_pct']:+.1f}%)\n"
             f"  스크리너: score={screen_score}, RSI={rsi}, "
             f"거래량배율={volume_ratio}, catch-up gap={catchup_gap}\n"
-            f"  수급: 외국인={r['inv_foreign']:+,} 기관={r['inv_inst']:+,} 개인={r['inv_indiv']:+,}\n"
+            "  수급: " + " ".join(
+                f"{label}={r[key]:+,}" if r.get(key) is not None else f"{label}=미확인"
+                for label, key in (("외국인", "inv_foreign"), ("기관", "inv_inst"), ("개인", "inv_indiv"))
+            ) + "\n"
             f"  당일등락: {r.get('stock_diff', 0):+.1f}% / 경고: {warnings_str}\n"
             f"  한 줄 판단: {discipline_summary}\n"
             f"  목표1(+3%) {'도달' if r['hit_target1'] else '미달'} / 손절(-5%) {'터치' if r['hit_stop'] else '안전'}"
@@ -2325,11 +2328,9 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             if r.get("actual_sell_price")
             else "- 실제 매도: 매도 미확인 / 채점 보류"
         )
-        manual_hint = ""
         trace_line = ""
         if not r.get("actual_sell_price"):
             trace_line = "- 매도 조회 상태: 토스 조회 완료 / 매도 체결 없음"
-            manual_hint = f"- 직접 입력: /sell {idx} HHMM 가격 수량"
         diff_line = (
             f"- 고가 대비 차이: {float(r.get('high_miss_amount') or 0):+,.0f}원 / {-float(r.get('high_miss_pct') or 0):+.2f}%"
             if r.get("high_miss_pct") is not None
@@ -2354,7 +2355,6 @@ def build_feedback_stock_detail_reports(results: list[dict]) -> list[str]:
             buy_diff_line,
             sell_line,
             trace_line,
-            manual_hint,
             f"- 실제 순수익률(수수료·세금 차감): {_fmt_pct(r.get('actual_return_pct'))} | 판정: {_html(outcome)}",
             net_profit_line,
             stop_order_line,
