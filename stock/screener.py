@@ -26,6 +26,7 @@
 import logging
 import os
 import re
+import pandas as pd
 from datetime import date, datetime
 from stock import kiwoom_api as kw
 from telegram_bot.sender import record_recommendation_issue
@@ -711,11 +712,24 @@ def _attach_entry_guidance(enriched: dict, df=None) -> dict:
     return enriched
 
 
+def _take_selection_history(enriched: dict):
+    """후보 비교에 쓴 차트를 재사용하고, 최종 기록에는 대량의 일봉을 중복 저장하지 않는다."""
+    stored = enriched.pop("_analysis_history", None)
+    technical = enriched.pop("_candidate_technical", None)
+    if stored is None:
+        return None, None
+    frame = pd.DataFrame(stored["values"], columns=("Open", "High", "Low", "Close", "Volume", "Value"),
+                         index=pd.to_datetime(stored["dates"], format="%Y-%m-%d"))
+    frame.attrs = stored.get("attrs", {})
+    return frame, technical
+
+
 def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = None) -> dict:
     """as_of 거래일 종가까지의 일봉만 사용해 스크리너용 필드 보강(실시간·당일 키움 스냅샷 없음)."""
     code = stock["stock_code"]
     code6 = _norm_stk_cd(str(code))
     enriched = dict(stock)
+    selected_frame, selected_technical = _take_selection_history(enriched)
     enriched["snapshot_ts"] = f"{as_of.isoformat()} walkforward"
     enriched["price_source"] = "ohlcv_as_of"
     enriched["volume_source"] = "ohlcv_as_of"
@@ -726,7 +740,7 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
     enriched["program_net"] = 0
     enriched["program_ratio"] = 0
 
-    df = get_ohlcv_as_of(code6, as_of, lookback=120)
+    df = selected_frame if selected_frame is not None else get_ohlcv_as_of(code6, as_of, lookback=120)
     if df.empty:
         enriched.setdefault("overnight_score", 0)
         enriched.setdefault("overnight_verdict", "데이터 부족")
@@ -753,7 +767,7 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
     enriched["volume"] = int(vol_d)
     enriched["trading_value"] = int(close_d * vol_d) if close_d > 0 and vol_d > 0 else 0
 
-    overnight = analyze_overnight_setup(df, current_price=close_d)
+    overnight = selected_technical if selected_technical is not None else analyze_overnight_setup(df, current_price=close_d)
     enriched["overnight_technical"] = overnight
     enriched["overnight_score"] = overnight.get("score", 0)
     enriched["overnight_verdict"] = overnight.get("verdict", "데이터 부족")
@@ -800,26 +814,35 @@ def enrich_stock(
     code = stock["stock_code"]
     code6 = _norm_stk_cd(str(code))
     enriched = dict(stock)
+    selected_frame, selected_technical = _take_selection_history(enriched)
     enriched["snapshot_ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     enriched["price_source"] = "unknown"
     enriched["volume_source"] = "unknown"
 
     # ── 시세 + 펀더멘탈 (키움 우선, 네이버 fallback) ────
-    _kiwoom_ok = False
+    _kiwoom_ok = selected_frame is not None
+    if selected_frame is not None:
+        latest = selected_frame.iloc[-1]
+        enriched.update(current_price=float(latest["Close"]), close_price=float(latest["Close"]),
+                        volume=float(latest["Volume"]), trading_value=float(latest["Value"]),
+                        price_source=stock.get("candidate_price_source"), volume_source=stock.get("candidate_price_source"),
+                        snapshot_ts=stock.get("candidate_price_timestamp"), snapshot_received_at=stock.get("candidate_received_at"))
+        enriched["trading_value_str"] = f"{float(latest['Value']) / 100_000_000:,.1f}억원"
     try:
         if kw.is_configured():
             info = kw.get_stock_info(code6)
             if info.get("price"):
-                tv = info.get("value", 0)
-                enriched["trading_value"]     = tv
-                enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
-                enriched["volume"]            = info.get("volume", 0)
-                enriched["volume_source"]     = "kiwoom_info"
-                enriched["prev_volume"]       = info.get("prev_volume", 0)
-                enriched["current_price"]     = info.get("price", 0)
-                enriched["price_source"]      = "kiwoom_info"
+                if selected_frame is None:
+                    tv = info.get("value", 0)
+                    enriched["trading_value"]     = tv
+                    enriched["trading_value_str"] = f"{tv // 100_000_000:,}억원" if tv >= 100_000_000 else f"{tv // 10_000:,}만원"
+                    enriched["volume"]            = info.get("volume", 0)
+                    enriched["volume_source"]     = "kiwoom_info"
+                    enriched["prev_volume"]       = info.get("prev_volume", 0)
+                    enriched["current_price"]     = info.get("price", 0)
+                    enriched["price_source"]      = "kiwoom_info"
                 shares = info.get("shares", 0)
-                cap = shares * info.get("price", 0)
+                cap = int(shares * enriched["current_price"])
                 enriched["market_cap_raw"]    = cap
                 enriched["market_cap"]        = f"{cap // 100_000_000:,}억원" if cap else "N/A"
                 enriched["per"]               = str(info.get("per", "N/A"))
@@ -827,11 +850,11 @@ def enrich_stock(
                 enriched["eps"]               = str(info.get("eps", "N/A"))
                 _kiwoom_ok = True
     except Exception as e:
-        logger.warning("키움 enrich 실패 (%s): %s — 네이버 fallback", code, e)
+        logger.warning("키움 기본정보 조회 실패 (%s): %s", code, e)
         try:
             import traceback
             from telegram_bot.sender import send_error_alert
-            send_error_alert(f"screener 키움 enrich 실패→네이버 대체 ({code})", e, traceback.format_exc())
+            send_error_alert(f"screener 키움 기본정보 조회 ({code})", e, traceback.format_exc())
         except Exception:
             pass
 
@@ -871,7 +894,7 @@ def enrich_stock(
     # ── 실시간 스냅샷(추천 시점 기준 현재가/거래량/체결강도) ──
     # 핵심: 15:00 추천은 "그 시각" 데이터를 써야 하므로 현재가를 우선 덮어쓴다.
     try:
-        rt = get_realtime_price(code6)
+        rt = {} if selected_frame is not None else get_realtime_price(code6)
         rt_price = int(rt.get("price", 0) or 0)
         rt_volume = int(rt.get("volume", 0) or 0)
         if rt_price > 0:
@@ -952,7 +975,7 @@ def enrich_stock(
     # ── OHLCV — 거래량비율 + RSI + MA5 ────────
     try:
         # 설명 단계에서 쓰던 90봉을 선정 때 한 번만 확보한다.
-        df = get_ohlcv(code6, days=90)
+        df = selected_frame if selected_frame is not None else get_ohlcv(code6, days=90)
         if not df.empty:
             latest = df.iloc[-1]
             from stock.indicators import get_all_indicators
@@ -965,7 +988,7 @@ def enrich_stock(
             enriched["indicator_last_date"] = str(df.index[-1])
             for period in (20, 50):
                 enriched[f"ma{period}"] = float(df["Close"].tail(period).mean()) if len(df) >= period else None
-            overnight = analyze_overnight_setup(
+            overnight = selected_technical if selected_technical is not None else analyze_overnight_setup(
                 df,
                 current_price=enriched.get("current_price") or latest["Close"],
             )

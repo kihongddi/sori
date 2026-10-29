@@ -367,31 +367,13 @@ def get_ohlcv(code: str, days: int = 90) -> pd.DataFrame:
 
 
 def get_ohlcv_as_of(code: str, as_of: date, *, lookback: int = 120) -> pd.DataFrame:
-    """
-    as_of(포함) 이전 거래일까지만 남긴 일봉. as_of 당일 봉이 없으면 마지막 봉은 as_of 이전 종가 기준.
-    walk-forward 시뮬에서 '그날 장 마감 시점'까지의 데이터만 쓰기 위함.
-    """
+    """과거 기준일에 맞게 보정한 일봉. 오늘 보정 차트를 날짜만 잘라서 쓰지 않는다."""
     code6 = _norm_stk_cd(code)
-    today = datetime.now().date()
-    days_to_as_of = max(0, (today - as_of).days)
-    requested_days = max(lookback + 250, days_to_as_of + lookback + 45)
-    try:
-        max_days = max(400, int(os.environ.get("SORI_OHLCV_ASOF_MAX_DAYS", "900")))
-    except Exception:
-        max_days = 900
-    df = get_ohlcv(code6, days=min(requested_days, max_days))
-    if df is None or df.empty:
+    if not code6:
         return pd.DataFrame()
-
-    def _row_date(ts) -> date:
-        t = pd.Timestamp(ts)
-        return t.date()
-
-    mask = [not pd.isna(pd.Timestamp(ts)) and _row_date(ts) <= as_of for ts in df.index]
-    out = df.loc[mask]
-    if out.empty:
-        return out
-    return out.tail(lookback)
+    if not kw.is_configured():
+        raise RuntimeError("과거 기준일 보정을 검증한 키움 연결이 필요합니다")
+    return kw.get_ohlcv_df(code6, days=lookback, as_of=as_of, adjusted=True)
 
 
 def _norm_stk_cd(code: str) -> str:

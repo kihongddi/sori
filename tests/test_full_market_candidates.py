@@ -19,6 +19,8 @@ def no_network(monkeypatch, tmp_path):
     monkeypatch.setattr(km.requests, "get", blocked)
     monkeypatch.setattr(kw, "_call_all", blocked)
     monkeypatch.setattr(kw, "get_stock_master", blocked)
+    monkeypatch.setattr(mc, "get_adjusted_history", lambda day, codes, **kwargs:
+                        (mc.get_history(day)[0], {"missing": {}, "adjustment_as_of": day.isoformat()}))
 
 
 def master(code, market="KOSPI", security="주권", kind="보통주", name="시험", sector=""):

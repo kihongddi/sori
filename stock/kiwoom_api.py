@@ -26,7 +26,8 @@ import math
 import threading
 import requests
 import time as _time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from config import KIWOOM_APP_KEY, KIWOOM_SECRET_KEY
 
 # API 호출 간 최소 간격 (429 방지). set_rest_call_min_interval 로 조정 가능.
@@ -557,48 +558,76 @@ def get_market_type(code: str) -> str:
 # 일봉 차트 (ka10081)
 # ─────────────────────────────────────────
 
-def get_ohlcv(code: str, days: int = 90) -> list[dict]:
-    """
-    일봉 OHLCV 반환.
-    엔드포인트: /api/dostk/chart
-    요청: stk_cd, base_dt (YYYYMMDD), upd_stkpc_tp (0/1)
-    응답: stk_dt_pole_chart_qry[{dt, open_pric, high_pric, low_pric, cur_prc, trde_qty, trde_prica}]
-    """
-    base_dt = datetime.today().strftime("%Y%m%d")
-    items = _call_all(
-        "ka10081", "/api/dostk/chart",
-        {"stk_cd": code, "base_dt": base_dt, "upd_stkpc_tp": "1"},
-        list_key="stk_dt_pole_chart_qry",
-    )
+def get_ohlcv(code: str, days: int = 90, *, as_of: date | None = None, adjusted: bool = True) -> list[dict]:
+    """기준일까지 발생한 권리만 반영한 공식 일봉. 필요한 봉을 받으면 연속 조회를 멈춘다."""
+    from stock.krx_market import MarketDataError, _number
+    if not 1 <= days <= 10000:
+        raise ValueError("일봉 조회 개수 오류")
+    anchor = as_of or datetime.now(ZoneInfo("Asia/Seoul")).date()
+    rows, seen_keys = {}, set()
+    next_key, cont_yn = "", "N"
+    while True:
+        previous_count = len(rows)
+        body = _call("ka10081", "/api/dostk/chart",
+                     {"stk_cd": code, "base_dt": anchor.strftime("%Y%m%d"), "upd_stkpc_tp": "1" if adjusted else "0"},
+                     cont_yn=cont_yn, next_key=next_key)
+        if str(body.get("return_code")) != "0":
+            raise RuntimeError("키움 일봉 조회 실패")
+        items = body.get("stk_dt_pole_chart_qry")
+        if not isinstance(items, list):
+            raise MarketDataError("키움 일봉 응답 형식 오류")
+        if body.get("stk_cd") and str(body["stk_cd"]).split("_")[0] != code.split("_")[0]:
+            raise MarketDataError("키움 일봉 종목코드 불일치")
+        dates = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise MarketDataError("키움 일봉 항목 형식 오류")
+            day = str(item.get("dt") or "").strip()
+            try:
+                parsed = datetime.strptime(day, "%Y%m%d").date()
+            except ValueError:
+                raise MarketDataError("키움 일봉 날짜 오류") from None
+            if parsed > anchor:
+                raise MarketDataError("키움 일봉 기준일 이후 자료 수신")
+            dates.append(day)
+            values = [_number(item.get(key)) for key in ("open_pric", "high_pric", "low_pric", "cur_prc", "trde_qty", "trde_prica")]
+            row = dict(zip(("open", "high", "low", "close"), (abs(value) for value in values[:4])))
+            if values[4] < 0 or values[5] < 0:
+                raise MarketDataError("키움 일봉 거래량·거래대금 오류")
+            if (values[4] > 0 and (min(row.values()) <= 0 or not row["low"] <= min(row["open"], row["close"]) <= max(row["open"], row["close"]) <= row["high"])):
+                raise MarketDataError("키움 일봉 가격 범위 오류")
+            row.update(date=day, volume=values[4], value=values[5] * 1_000_000)
+            if day in rows and rows[day] != row:
+                raise MarketDataError("키움 일봉 중복 날짜의 값 불일치")
+            rows[day] = row
+        if dates != sorted(dates, reverse=True):
+            raise MarketDataError("키움 일봉 최신순 정렬 오류")
+        if len(rows) >= days or body.get("cont-yn") != "Y":
+            break
+        next_key = body.get("next-key")
+        if len(rows) == previous_count or not next_key or next_key in seen_keys:
+            raise MarketDataError("키움 일봉 연속 조회 진행 오류")
+        seen_keys.add(next_key)
+        cont_yn = "Y"
+    return [rows[day] for day in sorted(rows)[-days:]]
 
-    rows = []
-    for item in items:
-        rows.append({
-            "date": item.get("dt", "").strip(),
-            "open": _parse_price(item.get("open_pric")),
-            "high": _parse_price(item.get("high_pric")),
-            "low": _parse_price(item.get("low_pric")),
-            "close": _parse_price(item.get("cur_prc")),
-            "volume": _parse_int(item.get("trde_qty")),
-            "value": _parse_int(item.get("trde_prica")),  # 거래대금
-        })
 
-    rows.sort(key=lambda r: r["date"])
-    return rows[-days:]
-
-
-def get_ohlcv_df(code: str, days: int = 90):
+def get_ohlcv_df(code: str, days: int = 90, *, as_of: date | None = None, adjusted: bool = True):
     """일봉 OHLCV를 pandas DataFrame으로 반환 (기존 data.py 호환)."""
     import pandas as pd
 
-    rows = get_ohlcv(code, days)
+    anchor = as_of or datetime.now(ZoneInfo("Asia/Seoul")).date()
+    rows = get_ohlcv(code, days, as_of=anchor, adjusted=adjusted)
     if not rows:
         return pd.DataFrame()
 
     df = pd.DataFrame(rows)
     df.index = pd.to_datetime(df["date"], format="%Y%m%d")
-    df = df[["open", "high", "low", "close", "volume"]]
-    df.columns = ["Open", "High", "Low", "Close", "Volume"]
+    df = df[["open", "high", "low", "close", "volume", "value"]]
+    df.columns = ["Open", "High", "Low", "Close", "Volume", "Value"]
+    df.attrs = {"source": "kiwoom_ka10081_KRX" if "_" not in code else "kiwoom_ka10081_" + code.split("_", 1)[1],
+                "adjusted": adjusted, "adjustment_as_of": anchor.isoformat(),
+                "volume_basis": "provider_adjusted" if adjusted else "raw"}
     return df
 
 

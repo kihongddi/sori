@@ -18,6 +18,7 @@ from utils.market_calendar import is_market_day
 
 logger = logging.getLogger("sori.stock.krx_market")
 _CACHE_PATH = Path(__file__).resolve().parents[1] / "data" / "market_history.json"
+_ADJUSTED_CACHE_PATH = _CACHE_PATH.with_name("adjusted_market_history.json")
 _LOCK = RLock()
 _ENDPOINTS = {"KOSPI": ("stk_isu_base_info", "stk_bydd_trd"),
               "KOSDAQ": ("ksq_isu_base_info", "ksq_bydd_trd")}
@@ -125,17 +126,18 @@ def _daily_rows(day: date) -> dict:
     return result
 
 
-def _save_cache(payload: dict) -> None:
-    _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+def _save_cache(payload: dict, *, path: Path | None = None) -> None:
+    path = path or _CACHE_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=_CACHE_PATH.parent,
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix=".market_history.", delete=False) as handle:
             tmp = Path(handle.name)
             json.dump(payload, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, _CACHE_PATH)
+        os.replace(tmp, path)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -195,3 +197,87 @@ def get_history(as_of: date, *, bars: int = 90) -> tuple[dict[str, pd.DataFrame]
         return frames, {"history_end": max(selected), "history_start": min(selected),
                         "history_days": len(selected), "downloaded_days": downloaded,
                         "history_source": "KRX regular-session raw daily bars"}
+
+
+def get_adjusted_history(as_of: date, codes, *, bars: int = 90, include_as_of: bool = False) -> tuple[dict, dict]:
+    """공식 보정 가격·거래량을 그대로 사용한다. 캐시는 최근 기준일의 한 묶음만 유지한다."""
+    from stock import kiwoom_api as kw
+    if not kw.is_configured():
+        raise MarketDataError("공식 보정 차트를 조회할 키움 연결이 없습니다")
+    if not 2 <= bars <= 90:
+        raise ValueError("공식 보정 차트 범위 오류")
+    with _LOCK:
+        cached = {}
+        if _ADJUSTED_CACHE_PATH.exists():
+            try:
+                cached = json.loads(_ADJUSTED_CACHE_PATH.read_text(encoding="utf-8"))
+                if (not isinstance(cached, dict) or cached.get("version") != 1
+                        or not isinstance(cached.get("stocks"), dict)
+                        or not isinstance(cached.get("include_as_of"), bool)):
+                    raise ValueError()
+                date.fromisoformat(cached["as_of"])
+            except (OSError, ValueError, TypeError, KeyError):
+                raise MarketDataError("보정 차트 캐시 형식 오류 — 기존 파일을 보존합니다") from None
+        anchor = as_of.isoformat()
+        writable = not cached or cached["as_of"] <= anchor
+        same = cached.get("as_of") == anchor and cached.get("include_as_of") is include_as_of
+        symbols = sorted(set(codes))
+        if any(not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isalnum() for code in symbols):
+            raise ValueError("보정 차트 종목코드 형식 오류")
+        payload = {"version": 1, "as_of": anchor, "include_as_of": include_as_of,
+                   "stocks": {code: cached["stocks"][code] for code in symbols if same and code in cached["stocks"]}}
+        frames, missing, downloaded, reused = {}, {}, 0, 0
+        for index, code in enumerate(symbols, 1):
+            stored = payload["stocks"].get(code)
+            if stored is not None and (not isinstance(stored, dict)
+                    or not isinstance(stored.get("dates"), list) or not isinstance(stored.get("values"), list)
+                    or not isinstance(stored.get("requested_bars", 0), int)):
+                raise MarketDataError("보정 차트 캐시 내용 오류 — 기존 파일을 보존합니다")
+            if stored is not None and len(stored.get("dates", [])) < bars and stored.get("requested_bars", 0) < bars:
+                stored = None
+            if stored is not None:
+                try:
+                    frame = pd.DataFrame(stored["values"], columns=_COLUMNS,
+                                         index=pd.to_datetime(stored["dates"], format="%Y-%m-%d"))
+                    if (not frame.index.is_unique or not frame.index.is_monotonic_increasing
+                            or any(day.date() > as_of or (not include_as_of and day.date() == as_of) for day in frame.index)):
+                        raise ValueError()
+                    frame = frame.apply(pd.to_numeric, errors="raise")
+                    if frame.isna().any().any() or frame.isin([float("inf"), -float("inf")]).any().any() or (frame < 0).any().any():
+                        raise ValueError()
+                except (TypeError, ValueError, KeyError):
+                    raise MarketDataError("보정 차트 캐시 내용 오류 — 기존 파일을 보존합니다") from None
+                reused += 1
+            else:
+                try:
+                    frame = kw.get_ohlcv_df(code, days=bars + (not include_as_of), as_of=as_of, adjusted=True)
+                except MarketDataError:
+                    missing[code] = "adjusted_history_invalid"
+                    continue
+                except (requests.RequestException, RuntimeError) as error:
+                    raise MarketDataError(f"공식 보정 차트 연결 실패: {type(error).__name__}") from None
+                if frame.empty:
+                    missing[code] = "adjusted_history_missing"
+                    continue
+                if (frame.attrs.get("adjusted") is not True or frame.attrs.get("adjustment_as_of") != anchor
+                        or frame.attrs.get("source") != "kiwoom_ka10081_KRX"):
+                    missing[code] = "adjusted_history_invalid"
+                    continue
+                frame = frame.loc[frame.index.date <= as_of if include_as_of else frame.index.date < as_of].tail(bars).copy()
+                payload["stocks"][code] = {"dates": frame.index.strftime("%Y-%m-%d").tolist(), "values": frame.loc[:, _COLUMNS].values.tolist(),
+                                           "requested_bars": bars}
+                downloaded += 1
+                if writable and downloaded % 100 == 0:
+                    _save_cache(payload, path=_ADJUSTED_CACHE_PATH)
+                    logger.info("공식 보정 차트 준비: %d/%d종목", index, len(symbols))
+            frame.attrs = {"source": "kiwoom_ka10081_KRX", "adjusted": True,
+                           "adjustment_as_of": anchor, "volume_basis": "provider_adjusted"}
+            frames[code] = frame.tail(bars).copy()
+        if writable and downloaded:
+            _save_cache(payload, path=_ADJUSTED_CACHE_PATH)
+        starts = [frame.index[0].date().isoformat() for frame in frames.values() if not frame.empty]
+        ends = [frame.index[-1].date().isoformat() for frame in frames.values() if not frame.empty]
+        return frames, {"adjustment_as_of": anchor, "history_source": "kiwoom_ka10081_KRX_adjusted",
+                        "history_days": max((len(frame) for frame in frames.values()), default=0),
+                        "history_start": min(starts) if starts else None, "history_end": max(ends) if ends else None,
+                        "downloaded_stocks": downloaded, "cached_stocks": reused, "missing": missing}

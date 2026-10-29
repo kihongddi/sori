@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from stock import kiwoom_api as kw
-from stock.krx_market import MarketDataError, get_history, get_universe
+from stock.krx_market import MarketDataError, get_adjusted_history, get_history, get_universe
 from stock.overnight_technical import analyze_overnight_setup
 
 MAX_CANDIDATES = 160
@@ -30,6 +30,8 @@ _DATA_ISSUES = {
     "history_price_basis_mismatch": "차트와 시세의 가격 기준 불일치",
     "invalid_price_range": "시가·고가·저가·현재가 관계 오류",
     "previous_price_missing": "이전 거래일 가격 미수신",
+    "adjusted_history_missing": "공식 보정 차트 미수신",
+    "adjusted_history_invalid": "공식 보정 차트 검증 실패",
 }
 
 
@@ -47,7 +49,7 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
         return None, "history_fields_missing"
     frame = history.loc[history.index.date <= as_of].copy()
     frame = frame.loc[:, columns].sort_index().apply(pd.to_numeric, errors="coerce")
-    price_source = "KRX regular-session daily bar"
+    price_source = history.attrs.get("source", "KRX regular-session daily bar")
     timestamp = None
     if snapshot is not None:
         if snapshot.get("date") != as_of.strftime("%Y%m%d"):
@@ -71,7 +73,10 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             return None, "snapshot_numbers_invalid"
         if not all(isfinite(value) for value in (*values, base_price)):
             return None, "snapshot_numbers_invalid"
-        if not frame.empty and frame.index[-1].date() < as_of:
+        verified_adjustment = (history.attrs.get("adjusted") is True
+                               and history.attrs.get("adjustment_as_of") == as_of.isoformat()
+                               and history.attrs.get("source") == "kiwoom_ka10081_KRX")
+        if not verified_adjustment and not frame.empty and frame.index[-1].date() < as_of:
             if base_price <= 0 or float(frame.iloc[-1]["Close"]) != base_price:
                 return None, "history_price_basis_mismatch"
         frame.loc[pd.Timestamp(as_of)] = values
@@ -125,21 +130,27 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             "candidate_price_timestamp": timestamp, "candidate_bar_date": as_of.isoformat(),
             "candidate_received_at": snapshot.get("received_at") if snapshot else None,
             "candidate_market_scope": snapshot.get("market_scope") if snapshot else "KRX regular session",
+            "candidate_history_source": history.attrs.get("source", "KRX raw daily bars"),
+            "candidate_adjustment_as_of": history.attrs.get("adjustment_as_of"),
             "execution_strength": strength if snapshot is not None else None,
             "execution_strength_source": "trade_strength" if snapshot is not None else "unavailable",
             "execution_strength_timestamp": timestamp,
-            "candidate_history_count": len(frame)}, ""
+            "candidate_history_count": len(frame),
+            "_analysis_history": {"dates": frame.index.strftime("%Y-%m-%d").tolist(),
+                                  "values": frame.values.tolist(), "attrs": dict(history.attrs)},
+            "_candidate_technical": technical}, ""
 
 
 def collect_market_candidates(as_of: date | None = None) -> tuple[list[dict], dict]:
-    """날짜 지정은 KRX 확정 일봉, 운영은 당일 통합시장 스냅샷을 사용한다."""
+    """전 시장 명단·공식 보정 이력과 당일 시세를 구분해 모은다."""
     live = as_of is None
     day = as_of or datetime.now(_KST).date()
-    frames, history_meta = get_history(day - timedelta(days=1) if live else day)
+    _, history_meta = get_history(day - timedelta(days=1) if live else day, bars=2)
     master_day = date.fromisoformat(history_meta["history_end"])
     members, coverage = get_universe(master_day)
+    frames, adjustment_meta = get_adjusted_history(day, members, include_as_of=not live)
     excluded = dict(coverage["excluded"])
-    missing, snapshots = {}, {}
+    missing, snapshots = dict(adjustment_meta["missing"]), {}
     if live:
         # 전일 KRX 명단만 사용하면 당일 새 상장을 놓칠 수 있어 현행 명단도 대조한다.
         current = kw.get_stock_master(refresh=True)
@@ -174,7 +185,8 @@ def collect_market_candidates(as_of: date | None = None) -> tuple[list[dict], di
             missing[code] = reason
         else:
             results.append(item)
-    summary = {**history_meta, "universe_date": master_day.isoformat(), "evaluation_date": day.isoformat(),
+    summary = {**history_meta, **{key: value for key, value in adjustment_meta.items() if key != "missing"},
+               "universe_date": master_day.isoformat(), "evaluation_date": day.isoformat(),
                "listed": coverage["listed"], "listed_by_market": coverage["listed_by_market"],
                "eligible": len(members), "valid": len(results),
                "excluded_counts": dict(Counter(excluded.values())),
