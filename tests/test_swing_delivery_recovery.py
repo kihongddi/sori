@@ -59,7 +59,6 @@ def delivery(monkeypatch, tmp_path):
         "main": [candidates[0]], "risk": candidates[1:], "filter_audit": {"scanned_count": len(candidates)},
     })
     monkeypatch.setattr(analyzer, "analyze_swing", analyze)
-    monkeypatch.setattr(data, "refresh_stock_price_snapshot_for_dispatch", lambda stock, **kwargs: stock)
     monkeypatch.setattr(backtest, "record_recommendation", record)
     monkeypatch.setattr(backtest, "get_recommendations_by_date", lambda _date: run.recorded)
     for name in ("record_v3_shadow_data_unavailable", "record_v3_shadow_screen", "record_v3_shadow_selected"):
@@ -80,6 +79,19 @@ def test_all_required_delivery_and_storage_precede_completion(delivery):
     sent = list(delivery.sent)
     assert delivery.call() is True
     assert delivery.sent == sent
+
+
+def test_names_show_actual_collection_window_and_keep_it_on_retry(delivery):
+    for item in delivery.stocks:
+        item.update(candidate_collection_started_at="2026-10-16T15:00:02+09:00",
+                    candidate_collection_completed_at="2026-10-16T15:00:21+09:00")
+    delivery.fail = lambda text: "진입 기준가" in text and "시험둘" in text
+    assert delivery.call() is False
+    names = next(text for text in delivery.sent if "오늘 추천:" in text)
+    assert "15:00:02~15:00:21 (한국시간)" in names
+    delivery.fail = None
+    assert delivery.call() is True
+    assert delivery.sent.count(names) == 1
 
 
 def test_invalid_progress_shape_preserves_file_and_does_not_send(delivery):

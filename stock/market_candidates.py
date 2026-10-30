@@ -28,6 +28,7 @@ _DATA_ISSUES = {
     "history_fields_missing": "차트 필수 항목 미수신",
     "history_numbers_invalid": "차트 숫자 오류",
     "history_price_basis_mismatch": "차트와 시세의 가격 기준 불일치",
+    "history_market_scope_mismatch": "차트와 시세의 거래시장 범위 불일치",
     "invalid_price_range": "시가·고가·저가·현재가 관계 오류",
     "previous_price_missing": "이전 거래일 가격 미수신",
     "adjusted_history_missing": "공식 보정 차트 미수신",
@@ -52,6 +53,8 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
     price_source = history.attrs.get("source", "KRX regular-session daily bar")
     timestamp = None
     if snapshot is not None:
+        if history.attrs.get("market_scope") and history.attrs["market_scope"] != snapshot.get("market_scope"):
+            return None, "history_market_scope_mismatch"
         if snapshot.get("date") != as_of.strftime("%Y%m%d"):
             return None, "snapshot_date_mismatch"
         try:
@@ -75,7 +78,7 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             return None, "snapshot_numbers_invalid"
         verified_adjustment = (history.attrs.get("adjusted") is True
                                and history.attrs.get("adjustment_as_of") == as_of.isoformat()
-                               and history.attrs.get("source") == "kiwoom_ka10081_KRX")
+                               and history.attrs.get("source") == "kiwoom_ka10081_AL")
         if not verified_adjustment and not frame.empty and frame.index[-1].date() < as_of:
             if base_price <= 0 or float(frame.iloc[-1]["Close"]) != base_price:
                 return None, "history_price_basis_mismatch"
@@ -129,8 +132,11 @@ def _candidate(code: str, info: dict, history: pd.DataFrame, as_of: date, snapsh
             "candidate_price": float(last["Close"]), "candidate_price_source": price_source,
             "candidate_price_timestamp": timestamp, "candidate_bar_date": as_of.isoformat(),
             "candidate_received_at": snapshot.get("received_at") if snapshot else None,
-            "candidate_market_scope": snapshot.get("market_scope") if snapshot else "KRX regular session",
+            "candidate_collection_started_at": snapshot.get("collection_started_at") if snapshot else None,
+            "candidate_collection_completed_at": snapshot.get("collection_completed_at") if snapshot else None,
+            "candidate_market_scope": snapshot.get("market_scope") if snapshot else history.attrs.get("market_scope", "KRX regular session"),
             "candidate_history_source": history.attrs.get("source", "KRX raw daily bars"),
+            "candidate_history_market_scope": history.attrs.get("market_scope"),
             "candidate_adjustment_as_of": history.attrs.get("adjustment_as_of"),
             "execution_strength": strength if snapshot is not None else None,
             "execution_strength_source": "trade_strength" if snapshot is not None else "unavailable",
@@ -192,6 +198,10 @@ def collect_market_candidates(as_of: date | None = None) -> tuple[list[dict], di
                "excluded_counts": dict(Counter(excluded.values())),
                "missing_counts": dict(Counter(missing.values())), "live": live,
                "preselection_rule": "existing_overnight_technical; not backtest-optimized"}
+    if snapshots:
+        quote = next(iter(snapshots.values()))
+        summary.update(collection_started_at=quote.get("collection_started_at"),
+                       collection_completed_at=quote.get("collection_completed_at"))
     if live:
         from telegram_bot.sender import record_recommendation_issue
         for code, reason in missing.items():

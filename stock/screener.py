@@ -737,8 +737,8 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
     enriched["inv_foreign"] = 0
     enriched["inv_inst"] = 0
     enriched["inv_indiv"] = 0
-    enriched["program_net"] = 0
-    enriched["program_ratio"] = 0
+    enriched["program_net"] = None
+    enriched["program_ratio"] = None
 
     df = selected_frame if selected_frame is not None else get_ohlcv_as_of(code6, as_of, lookback=120)
     if df.empty:
@@ -931,7 +931,8 @@ def enrich_stock(
         if investor_cache is not None and code6 in investor_cache:
             inv_raw = investor_cache[code6]
         else:
-            inv_raw = get_investor_trading_raw(code6, days=1)
+            ref_day = date.fromisoformat(enriched["candidate_bar_date"]) if enriched.get("candidate_bar_date") else None
+            inv_raw = get_investor_trading_raw(code6, days=1, day=ref_day, refresh=True)
         enriched["inv_foreign"] = inv_raw.get("foreign")
         enriched["inv_inst"]    = inv_raw.get("inst")
         enriched["inv_indiv"]   = inv_raw.get("indiv")
@@ -957,20 +958,24 @@ def enrich_stock(
     # ── 프로그램매매 수급 (ka90004) ──
     try:
         if _is_kiwoom_configured():
-            prog = kw.get_program_trading_for_code(code6)
+            started = enriched.get("candidate_collection_started_at")
+            prog = kw.get_program_trading_for_code(code6, market=enriched.get("market"),
+                    day=date.fromisoformat(enriched["candidate_bar_date"]) if enriched.get("candidate_bar_date") else None,
+                    not_before=datetime.fromisoformat(started) if started else None)
+            enriched["program_flow"] = dict(prog or {})
             if prog:
-                enriched["program_net"] = prog.get("net_amt", 0)
-                enriched["program_ratio"] = prog.get("total_ratio", 0)
+                enriched["program_net"] = prog.get("net_amt")
+                enriched["program_ratio"] = prog.get("total_ratio")
             else:
-                enriched["program_net"] = 0
-                enriched["program_ratio"] = 0
+                enriched["program_net"] = None
+                enriched["program_ratio"] = None
         else:
-            enriched["program_net"] = 0
-            enriched["program_ratio"] = 0
+            enriched["program_net"] = None
+            enriched["program_ratio"] = None
     except Exception as error:
         logger.warning("프로그램 수급 조회 실패 (%s): %s", code6, type(error).__name__)
-        enriched["program_net"] = 0
-        enriched["program_ratio"] = 0
+        enriched["program_net"] = None
+        enriched["program_ratio"] = None
 
     # ── OHLCV — 거래량비율 + RSI + MA5 ────────
     try:

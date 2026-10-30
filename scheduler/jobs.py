@@ -950,7 +950,11 @@ async def job_swing_recommendation(context: ContextTypes.DEFAULT_TYPE):
                 saved.append(code)
                 checkpoint()
         names = " · ".join(html.escape(str(item.get("name") or item["stock_code"])) for item in picks)
-        await send_once(f"🚨 <b>오늘 추천: {names}</b>", "names")
+        started = picks[0].get("candidate_collection_started_at")
+        completed = picks[0].get("candidate_collection_completed_at")
+        period = (f"\n시세 수집: {datetime.fromisoformat(started).astimezone(_KST):%H:%M:%S}"
+                  f"~{datetime.fromisoformat(completed).astimezone(_KST):%H:%M:%S} (한국시간)") if started and completed else ""
+        await send_once(f"🚨 <b>오늘 추천: {names}</b>{period}", "names")
         # 이름을 모두 전달했으므로 두 종목 모두 실제 발송 추천이다.
         if not _save_today_recommendations(picks, now=now):
             raise OSError("추천은 전달됐지만 JSON 기록 저장 실패")

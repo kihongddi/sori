@@ -39,7 +39,7 @@ def frame(day=DAY, count=90):
                            "Low": [v-2 for v in prices], "Close": prices,
                            "Volume": [100000]*count, "Value": [1000000000]*count},
                           index=pd.bdate_range(end=day, periods=count))
-    result.attrs = {"source": "kiwoom_ka10081_KRX", "adjusted": True,
+    result.attrs = {"source": "kiwoom_ka10081_AL", "market_scope": "KRX+NXT", "adjusted": True,
                     "adjustment_as_of": day.isoformat(), "volume_basis": "provider_adjusted"}
     return result
 
@@ -103,6 +103,7 @@ def test_dataframe_marks_price_and_volume_basis(monkeypatch):
     assert result.iloc[-1]["Volume"] == 30310800
     assert result.iloc[-1]["Value"] == 1611240000000
     assert result.attrs == {"source": "kiwoom_ka10081_KRX", "adjusted": True,
+                            "market_scope": "KRX",
                             "adjustment_as_of": DAY.isoformat(), "volume_basis": "provider_adjusted"}
 
 
@@ -114,7 +115,7 @@ def test_as_of_never_slices_today_adjusted_data(monkeypatch):
         return frame()
     monkeypatch.setattr(kw, "get_ohlcv_df", fetch)
     data.get_ohlcv_as_of("005930", DAY, lookback=90)
-    assert calls == [("005930", 90, {"as_of": DAY, "adjusted": True})]
+    assert calls == [("005930_AL", 90, {"as_of": DAY, "adjusted": True})]
     monkeypatch.setattr(kw, "is_configured", lambda: False)
     with pytest.raises(RuntimeError):
         data.get_ohlcv_as_of("005930", DAY)
@@ -188,7 +189,7 @@ def test_large_download_resumes_from_completed_checkpoint(monkeypatch):
     calls = []
     def fetch(code, **kwargs):
         calls.append(code)
-        if code == "000100":
+        if code == "000100_AL":
             raise RuntimeError("test-only")
         return frame()
     monkeypatch.setattr(kw, "get_ohlcv_df", fetch)
@@ -198,7 +199,7 @@ def test_large_download_resumes_from_completed_checkpoint(monkeypatch):
     calls.clear()
     monkeypatch.setattr(kw, "get_ohlcv_df", lambda code, **k: (calls.append(code) or frame()))
     _, meta = km.get_adjusted_history(DAY, codes)
-    assert calls == ["000100"] and meta["cached_stocks"] == 100
+    assert calls == ["000100_AL"] and meta["cached_stocks"] == 100
 
 
 def test_wrong_adjustment_anchor_is_not_accepted(monkeypatch):
@@ -219,7 +220,7 @@ def test_corrupt_cache_is_preserved(content):
 def test_missing_or_unverified_adjusted_data_is_not_used(monkeypatch):
     unverified = frame()
     unverified.attrs = {}
-    monkeypatch.setattr(kw, "get_ohlcv_df", lambda code, **k: pd.DataFrame() if code == "005930" else unverified)
+    monkeypatch.setattr(kw, "get_ohlcv_df", lambda code, **k: pd.DataFrame() if code == "005930_AL" else unverified)
     frames, meta = km.get_adjusted_history(DAY, ["005930", "000660"])
     assert not frames
     assert meta["missing"] == {"005930": "adjusted_history_missing", "000660": "adjusted_history_invalid"}
@@ -251,7 +252,7 @@ def test_official_basis_does_not_require_reference_price_exact_equality():
     history.attrs["adjustment_as_of"] = DAY.isoformat()
     snapshot = {"date": "20261028", "time": "150000", "Open": 190, "High": 192,
                 "Low": 188, "Close": 190, "Volume": 100000, "Value": 19000000,
-                "base_price": 188, "execution_strength": 123, "source": "ka10095_AL"}
+                "base_price": 188, "execution_strength": 123, "source": "ka10095_AL", "market_scope": "KRX+NXT"}
     selected, reason = mc._candidate("005930", {}, history, DAY, snapshot)
     assert selected and not reason
     history.attrs = {}

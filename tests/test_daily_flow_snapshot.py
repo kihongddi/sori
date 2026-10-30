@@ -55,7 +55,7 @@ def test_kiwoom_daily_flow_uses_exact_date_combined_market_and_shares(monkeypatc
 @pytest.mark.parametrize("primary", ["valid", "wrong_date", "wrong_unit", "empty", "error"])
 def test_daily_provider_uses_one_valid_source_and_reuses_cache(monkeypatch, primary):
     today = datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
-    base = {"date": today, "unit": "주", "period_days": 1, "foreign": 0, "inst": 0, "indiv": None}
+    base = {"date": today, "unit": "주", "period_days": 1, "market_scope": "KRX+NXT", "foreign": 0, "inst": 0, "indiv": None}
     calls = []
     def toss(code, day):
         calls.append("toss")

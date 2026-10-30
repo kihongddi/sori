@@ -37,7 +37,6 @@ _last_call_ts: float = 0.0
 _REST_CALL_LOCK = threading.RLock()
 _TOKEN_LOCK = threading.RLock()
 _CIRCUIT_LOCK = threading.RLock()
-_intraday_investor_cache: tuple[float, dict] | None = None
 
 # Circuit Breaker — 연쇄 실패 방지
 _CIRCUIT_FAILURE_THRESHOLD = 3
@@ -486,13 +485,14 @@ def get_market_snapshots(codes: list[str]) -> dict[str, dict]:
     """ka10095 통합시장 일자·가격·거래량. 여러 코드를 묶되 누락을 0으로 만들지 않는다."""
     from stock.krx_market import MarketDataError, _number
     result = {}
+    started_at = datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
     unique = sorted(set(str(code).split("_")[0] for code in codes))
     for offset in range(0, len(unique), 50):
         batch = unique[offset:offset + 50]
         rows = _call_all("ka10095", "/api/dostk/stkinfo",
                          {"stk_cd": "|".join(code + "_AL" for code in batch)},
                          list_key="atn_stk_infr")
-        received_at = datetime.now().astimezone().isoformat()
+        received_at = datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
         for raw in rows:
             code = str(raw.get("stk_cd") or "").split("_")[0]
             if code not in batch or code in result:
@@ -517,6 +517,9 @@ def get_market_snapshots(codes: list[str]) -> dict[str, dict]:
                 "change_pct": number("flu_rt"), "execution_strength": parse_execution_strength(raw.get("cntr_str")),
                 "market_scope": "KRX+NXT",
             }
+    completed_at = datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
+    for quote in result.values():
+        quote.update(collection_started_at=started_at, collection_completed_at=completed_at)
     return result
 
 
@@ -627,6 +630,7 @@ def get_ohlcv_df(code: str, days: int = 90, *, as_of: date | None = None, adjust
     df.columns = ["Open", "High", "Low", "Close", "Volume", "Value"]
     df.attrs = {"source": "kiwoom_ka10081_KRX" if "_" not in code else "kiwoom_ka10081_" + code.split("_", 1)[1],
                 "adjusted": adjusted, "adjustment_as_of": anchor.isoformat(),
+                "market_scope": "KRX+NXT" if code.endswith("_AL") else "NXT" if code.endswith("_NX") else "KRX",
                 "volume_basis": "provider_adjusted" if adjusted else "raw"}
     return df
 
@@ -777,90 +781,10 @@ def get_orderbook(code: str) -> dict:
 
 
 # ─────────────────────────────────────────
-# 투자자별 매매동향 (ka10063 장중, ka10066 장마감후)
+# 투자자별 매매동향 (ka10059 당일, ka10066 수동 상세 참고)
 # ─────────────────────────────────────────
 # 주의: 시장 전체 조회 API (종목별 X)
 # 응답에서 종목코드로 필터링
-
-def get_intraday_investor_trading_map(
-    market: str = "000",
-    stex_tp: str = "3",
-    *,
-    cache_ttl_sec: float = 45.0,
-) -> dict:
-    """
-    ka10063 장중투자자별매매요청으로 외국인/기관계 순매수 수량을 한 번에 조회한다.
-
-    15:00 오버나이트 추천처럼 장마감 전후 최신 수급이 필요한 흐름에서 사용한다.
-    반환: code6 -> {foreign, inst, indiv, source, ...}
-    """
-    global _intraday_investor_cache
-    now = _time.time()
-    if _intraday_investor_cache and now - _intraday_investor_cache[0] < cache_ttl_sec:
-        return {k: dict(v) for k, v in _intraday_investor_cache[1].items()}
-
-    def fetch(invsr: str) -> list[dict]:
-        return _call_all(
-            "ka10063",
-            "/api/dostk/mrkcond",
-            {
-                "mrkt_tp": market,
-                "amt_qty_tp": "2",       # 수량 기준
-                "invsr": invsr,          # 6=외국인, 7=기관계
-                "frgn_all": "0",
-                "smtm_netprps_tp": "0",
-                "stex_tp": stex_tp,
-            },
-            list_key="opmr_invsr_trde",
-        )
-
-    out: dict[str, dict] = {}
-    for investor_key, invsr in (("foreign", "6"), ("inst", "7")):
-        for item in fetch(invsr):
-            code = str(item.get("stk_cd", "")).strip().split("_")[0]
-            if not code:
-                continue
-            reported_net = _parse_int(item.get("netprps_qty"))
-            buy_qty = _parse_int(item.get("buy_qty"))
-            sell_qty = _parse_int(item.get("sell_qty"))
-            net_qty = reported_net
-            if net_qty == 0 and (buy_qty or sell_qty):
-                net_qty = buy_qty - sell_qty
-            row = out.setdefault(
-                code,
-                {
-                    "foreign": 0,
-                    "inst": 0,
-                    "indiv": 0,
-                    "source": "ka10063",
-                    "name": str(item.get("stk_nm", "")).strip(),
-                },
-            )
-            row[investor_key] = net_qty
-            row[f"{investor_key}_reported_net"] = reported_net
-            row[f"{investor_key}_buy"] = buy_qty
-            row[f"{investor_key}_sell"] = sell_qty
-            row[f"{investor_key}_prev_net"] = _parse_int(item.get("prev_pot_netprps_qty"))
-            row[f"{investor_key}_net_change"] = _parse_int(item.get("netprps_irds"))
-            if not row.get("name"):
-                row["name"] = str(item.get("stk_nm", "")).strip()
-
-    _intraday_investor_cache = (now, {k: dict(v) for k, v in out.items()})
-    return out
-
-
-def get_intraday_investor_trading(code: str, market: str = "000", stex_tp: str = "3") -> dict:
-    """ka10063 장중투자자별매매요청에서 특정 종목의 외국인/기관 순매수를 추출한다."""
-    code6 = str(code or "").strip().split("_")[0]
-    if not code6:
-        return {"foreign": 0, "inst": 0, "indiv": 0, "source": "ka10063"}
-    return dict(
-        get_intraday_investor_trading_map(market=market, stex_tp=stex_tp).get(
-            code6,
-            {"foreign": 0, "inst": 0, "indiv": 0, "source": "ka10063"},
-        )
-    )
-
 
 def get_investor_trading(code: str, market: str = "000",
                          stex_tp: str = "3") -> dict:
@@ -905,28 +829,6 @@ def get_investor_trading(code: str, market: str = "000",
     return {"foreign": 0, "inst": 0, "indiv": 0, "source": "ka10066"}
 
 
-def get_investor_trading_top(market: str = "000", limit: int = 20) -> list[dict]:
-    """투자자별 매매 상위 종목 전체 반환 (스크리너용)."""
-    items = _call_all(
-        "ka10066", "/api/dostk/mrkcond",
-        {"mrkt_tp": market, "amt_qty_tp": "2", "trde_tp": "0", "stex_tp": "3"},
-        list_key="opaf_invsr_trde",
-    )
-
-    results = []
-    for item in items[:limit]:
-        results.append({
-            "code": item.get("stk_cd", "").strip(),
-            "name": item.get("stk_nm", "").strip(),
-            "price": _parse_int(item.get("cur_prc")),
-            "change_pct": _parse_float(item.get("flu_rt")),
-            "foreign": _parse_int(item.get("frgnr_invsr")),
-            "inst": _parse_int(item.get("orgn")),
-            "indiv": _parse_int(item.get("ind_invsr")),
-        })
-    return results
-
-
 def get_daily_investor_trading(code: str, day) -> dict:
     """ka10059의 날짜가 일치하는 수급. 통합 시장·단주로 토스와 단위를 맞춘다."""
     body = _call("ka10059", "/api/dostk/stkinfo",
@@ -942,13 +844,7 @@ def get_daily_investor_trading(code: str, day) -> dict:
         out[dest] = int(str(value).replace(",", "")) if value not in (None, "") else None
     return {**out, "date": day.isoformat(), "source": "ka10059",
             "unit": "주", "period_days": 1, "market_scope": "KRX+NXT",
-            "updated_at": None, "status": "update_time_unknown"}
-
-
-# ─────────────────────────────────────────
-
-
-
+            "updated_at": None, "status": "update_time_unknown", "update_time_basis": "not_provided"}
 
 
 # ═════════════════════════════════════════
@@ -990,49 +886,68 @@ def get_inst_foreign_daily(code: str) -> dict:
     }
 
 
-_program_cache: dict | None = None
-_program_ts: float = 0
+_program_cache: dict = {}
 
 
-def get_program_trading_daily(market: str = "P00101", stex: str = "3") -> list[dict]:
+def get_program_trading_daily(market: str = "P00101", stex: str = "3", *, day: date | None = None,
+                              not_before: datetime | None = None) -> list[dict]:
     """
     ka90004 — 프로그램매매현황 (종목별). 1시간 캐시.
     반환: [{code, name, price, buy_qty, buy_amt, sell_qty, sell_amt, net_amt, total_ratio}, ...]
     """
-    global _program_cache, _program_ts
-    if _program_cache and (_time.time() - _program_ts < 3600):
-        return list(_program_cache.values())
+    with _REST_CALL_LOCK:
+        global _program_cache
+        today = (day or datetime.now(ZoneInfo("Asia/Seoul")).date()).strftime("%Y%m%d")
+        cache_key = (today, market, stex)
+        now = _time.time()
+        cached = _program_cache.get(cache_key)
+        if cached and now - cached[0] < 3600 and (not_before is None or cached[0] >= not_before.timestamp()):
+            return [dict(row) for row in cached[1]]
+        items = _call_all(
+            "ka90004", "/api/dostk/stkinfo",
+            {"dt": today, "mrkt_tp": market, "stex_tp": stex},
+            list_key="stk_prm_trde_prst",
+        )
+        rows = []
+        received_at = datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
+        for item in items:
+            code = item.get("stk_cd", "").strip().split("_")[0]
+            if code:
+                from stock.krx_market import _number
+                def number(key, scale=1):
+                    value = item.get(key)
+                    return round(_number(value) * scale) if value not in (None, "") else None
+                rows.append({
+                    "code": code,
+                    "name": item.get("stk_nm", "").strip(),
+                    "price": _parse_price(item.get("cur_prc")),
+                    "buy_qty": number("buy_cntr_qty", 1000),
+                    "buy_amt": number("buy_cntr_amt", 1_000_000),
+                    "sell_qty": number("sel_cntr_qty", 1000),
+                    "sell_amt": number("sel_cntr_amt", 1_000_000),
+                    "net_amt": number("netprps_prica", 1_000_000),
+                    "total_ratio": _number(item["all_trde_rt"]) if item.get("all_trde_rt") not in (None, "") else None,
+                    "quantity_unit": "주", "amount_unit": "원",
+                    "date": today, "source": "ka90004", "updated_at": None, "received_at": received_at,
+                    "market_scope": {"1": "KRX", "2": "NXT", "3": "KRX+NXT"}[stex],
+                })
+        _program_cache = {key: entry for key, entry in _program_cache.items() if now - entry[0] < 3600}
+        _program_cache[cache_key] = (now, rows)
+        logger.info("프로그램매매 캐시 로드: %s %s %d종목", today, market, len(rows))
+        return [dict(row) for row in rows]
 
-    today = datetime.today().strftime("%Y%m%d")
-    items = _call_all(
-        "ka90004", "/api/dostk/stkinfo",
-        {"dt": today, "mrkt_tp": market, "stex_tp": stex},
-        list_key="stk_prm_trde_prst",
-    )
-    _program_cache = {}
-    for item in items:
-        code = item.get("stk_cd", "").strip()
-        if code:
-            _program_cache[code] = {
-                "code": code,
-                "name": item.get("stk_nm", "").strip(),
-                "price": _parse_price(item.get("cur_prc")),
-                "buy_qty": _parse_int(item.get("buy_cntr_qty")),
-                "buy_amt": _parse_int(item.get("buy_cntr_amt")),
-                "sell_qty": _parse_int(item.get("sel_cntr_qty")),
-                "sell_amt": _parse_int(item.get("sel_cntr_amt")),
-                "net_amt": _parse_int(item.get("netprps_prica")),
-                "total_ratio": _parse_float(item.get("all_trde_rt")),
-            }
-    _program_ts = _time.time()
-    logger.info("프로그램매매 캐시 로드: %d종목", len(_program_cache))
-    return list(_program_cache.values())
 
-
-def get_program_trading_for_code(code: str) -> dict | None:
+def get_program_trading_for_code(code: str, market: str | None = None, *, day: date | None = None,
+                                 not_before: datetime | None = None) -> dict | None:
     """특정 종목의 프로그램매매 데이터 반환."""
-    get_program_trading_daily()
-    return _program_cache.get(code)
+    code = code.split("_")[0]
+    market = market or get_stock_master().get(code, {}).get("market")
+    market_id = {"KOSPI": "P00101", "거래소": "P00101", "코스피": "P00101",
+                 "KOSDAQ": "P10102", "코스닥": "P10102", "KOSDAQ GLOBAL": "P10102"}.get(market)
+    if market_id is None:
+        return None
+    return next((row for row in get_program_trading_daily(market_id, day=day, not_before=not_before)
+                 if row["code"] == code), None)
 
 
 # ═════════════════════════════════════════

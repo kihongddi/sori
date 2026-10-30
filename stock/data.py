@@ -373,7 +373,7 @@ def get_ohlcv_as_of(code: str, as_of: date, *, lookback: int = 120) -> pd.DataFr
         return pd.DataFrame()
     if not kw.is_configured():
         raise RuntimeError("과거 기준일 보정을 검증한 키움 연결이 필요합니다")
-    return kw.get_ohlcv_df(code6, days=lookback, as_of=as_of, adjusted=True)
+    return kw.get_ohlcv_df(code6 + "_AL", days=lookback, as_of=as_of, adjusted=True)
 
 
 def _norm_stk_cd(code: str) -> str:
@@ -506,7 +506,7 @@ def _get_naver_investor_trading_raw(code: str, days: int = 5) -> tuple[dict, str
     return out, latest
 
 
-def get_investor_trading_raw(code: str, days: int = 5) -> dict:
+def get_investor_trading_raw(code: str, days: int = 5, *, day: date | None = None, refresh: bool = False) -> dict:
     """최근 N일 외국인/기관/개인 순매수 수량 (정수 반환).
     반환: {"foreign": int, "inst": int, "indiv": int} 또는 빈 dict
     """
@@ -515,14 +515,14 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
         return {}
     ck = (code, days)
     now = time.time()
+    reference_day = day or datetime.now(ZoneInfo("Asia/Seoul")).date()
     cached = _investor_cache.get(ck)
-    if cached and now - cached[0] < _TTL_SHORT and (
-        days != 1 or cached[1].get("date") == datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+    if not refresh and cached and now - cached[0] < _TTL_SHORT and (
+        days != 1 or cached[1].get("date") == reference_day.isoformat()
     ):
         return dict(cached[1])
 
     if days == 1:
-        today = datetime.now(ZoneInfo("Asia/Seoul")).date()
         from stock import toss_api
         providers = []
         if toss_api.is_configured():
@@ -531,10 +531,19 @@ def get_investor_trading_raw(code: str, days: int = 5) -> dict:
             providers.append(kw.get_daily_investor_trading)
         for fetch in providers:
             try:
-                result = fetch(code, today)
-                if (result.get("date") == today.isoformat()
+                result = fetch(code, reference_day)
+                if (result.get("date") == reference_day.isoformat()
                         and result.get("unit") == "주" and result.get("period_days") == 1
+                        and result.get("market_scope") == "KRX+NXT"
+                        and all(value is None or (isinstance(value, int) and not isinstance(value, bool))
+                                for value in (result.get(k) for k in ("foreign", "inst", "indiv")))
                         and any(result.get(k) is not None for k in ("foreign", "inst", "indiv"))):
+                    received = datetime.now(ZoneInfo("Asia/Seoul"))
+                    if result.get("updated_at"):
+                        updated = datetime.fromisoformat(result["updated_at"].replace("Z", "+00:00"))
+                        if updated.tzinfo is None or updated > received:
+                            raise ValueError("수급 갱신 시각 오류")
+                    result = {**result, "received_at": received.isoformat()}
                     _investor_cache[ck] = (now, dict(result))
                     return result
             except Exception as error:
@@ -641,6 +650,8 @@ def _extract_ymd_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
     if "T" in s:
         try:
             ts = pd.Timestamp(s)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert("Asia/Seoul")
             return ts.strftime("%Y%m%d"), ts.hour * 100 + ts.minute
         except Exception:
             pass
@@ -658,116 +669,52 @@ def _extract_ymd_hhmm(time_str: str | None) -> tuple[str | None, int | None]:
 
 
 def get_price_at_kst_hhmm(code: str, target_dt: datetime) -> int | None:
-    """지정 KST 시각의 직전 1분봉 종가(예: 15:00) 조회."""
+    """지정 시각까지 완성된 통합시장 1분봉 중 마지막 종가. 정확히 그 시각의 체결을 보장하지 않는다."""
     code6 = _norm_stk_cd(code)
     if not code6:
         return None
+    kst = ZoneInfo("Asia/Seoul")
+    target_dt = target_dt.replace(tzinfo=kst) if target_dt.tzinfo is None else target_dt.astimezone(kst)
+    providers = []
+    def kiwoom_minutes():
+        rows, seen, cont, cursor = [], set(), "N", ""
+        target_day = target_dt.strftime("%Y%m%d")
+        target_minute = target_dt.hour * 100 + target_dt.minute
+        while True:
+            page, more, next_cursor = kw.get_minute_chart_page(code6 + "_AL", min_unit="1",
+                base_dt=target_day, cont_yn=cont, next_key=cursor)
+            rows.extend(page)
+            stamps = [_extract_ymd_hhmm(row.get("time")) for row in page]
+            if more != "Y" or any(day and minute is not None and
+                    (day < target_day or (day == target_day and minute < target_minute)) for day, minute in stamps):
+                return rows
+            if not page or not next_cursor or next_cursor in seen:
+                raise RuntimeError("분봉 연속 조회 진행 오류")
+            seen.add(next_cursor)
+            cont, cursor = "Y", next_cursor
     if _TOSS_FIRST:
+        providers.append(("toss", lambda: toss.get_minute_chart_for_date(code6, target_dt.date()), 0))
+    if _KIWOOM:
+        providers.append(("kiwoom", kiwoom_minutes, 1))
+    for source, fetch, end_offset in providers:
         try:
-            rows = toss.get_minute_chart_for_date(code6, target_dt.date())
-            target_hhmm = target_dt.hour * 100 + target_dt.minute
-            best_hhmm = -1
-            best_price = None
-            for item in rows or []:
+            best_time, best_price = None, None
+            for item in fetch() or []:
                 ymd, hhmm = _extract_ymd_hhmm(item.get("time"))
-                if hhmm is None or hhmm > target_hhmm:
+                if ymd != target_dt.strftime("%Y%m%d") or hhmm is None:
                     continue
-                close = int(float(item.get("close") or 0))
-                if close <= 0:
+                try:
+                    end = datetime.strptime(f"{ymd}{hhmm:04}", "%Y%m%d%H%M").replace(tzinfo=kst) + timedelta(minutes=end_offset)
+                    close = float(item.get("close") or 0)
+                except (ValueError, TypeError):
                     continue
-                if hhmm >= best_hhmm:
-                    best_hhmm = hhmm
-                    best_price = close
-            if best_price:
+                if end <= target_dt and 0 < close < float("inf") and (best_time is None or end > best_time):
+                    best_time, best_price = end, int(close)
+            if best_price is not None:
                 return best_price
-        except Exception as e:
-            logger.warning("토스 HHMM 가격 조회 실패 (%s): %s — fallback", code6, e)
-    if not _KIWOOM:
-        return None
-    try:
-        base_dt = target_dt.strftime("%Y%m%d")
-        target_hhmm = target_dt.hour * 100 + target_dt.minute
-        rows = kw.get_minute_chart(code6, min_unit="1", base_dt=base_dt)
-        best_hhmm = -1
-        best_price = None
-        for item in rows or []:
-            ymd, hhmm = _extract_ymd_hhmm(item.get("time"))
-            if hhmm is None:
-                continue
-            if ymd and ymd != base_dt:
-                continue
-            if hhmm > target_hhmm:
-                continue
-            close = int(item.get("close") or 0)
-            if close <= 0:
-                continue
-            if hhmm >= best_hhmm:
-                best_hhmm = hhmm
-                best_price = close
-        return best_price
-    except Exception as e:
-        logger.warning("HHMM 가격 조회 실패 (%s): %s", code6, e)
-        return None
-
-
-def refresh_stock_price_snapshot_for_dispatch(stock: dict, lock_dt: datetime | None = None) -> None:
-    """
-    추천 직전 현재가 스냅샷 갱신.
-    - lock_dt가 있으면 해당 시각(요구: 15:00) 분봉 가격을 우선 잠근다.
-    - 실패 시 기존 실시간 현재가로 폴백.
-    """
-    code = str(stock.get("stock_code") or "").strip()
-    if not code:
-        return
-
-    if lock_dt is not None:
-        p_lock = get_price_at_kst_hhmm(code, lock_dt)
-        if p_lock and p_lock > 0:
-            stock["current_price"] = int(p_lock)
-            stock["price_source"] = f"minute_{lock_dt.strftime('%H:%M')}"
-            stock["snapshot_ts"] = lock_dt.strftime("%Y-%m-%d %H:%M:%S")
-            return
-
-    try:
-        rt = get_realtime_price(code)
-    except Exception:
-        return
-    p = rt.get("price")
-    try:
-        if p is None or float(p) <= 0:
-            return
-    except (ValueError, TypeError):
-        return
-    if p is not None:
-        try:
-            pi = int(p)
-            if pi > 0:
-                stock["current_price"] = pi
-                stock["price_source"] = "realtime_dispatch"
-        except (TypeError, ValueError):
-            pass
-    cp = rt.get("change_pct")
-    if cp is not None:
-        try:
-            stock["stock_diff"] = float(cp)
-        except (TypeError, ValueError):
-            pass
-    vol = rt.get("volume")
-    if vol is not None:
-        try:
-            vi = int(vol)
-            if vi > 0:
-                stock["volume"] = vi
-                stock["volume_source"] = "realtime_dispatch"
-        except (TypeError, ValueError):
-            pass
-    st = rt.get("strength")
-    if st is not None and isinstance(st, (int, float)) and float(st) > 0:
-        stock["execution_strength"] = round(float(st), 1)
-        stock["execution_strength_source"] = "trade_strength"
-    stock["snapshot_ts"] = datetime.now(ZoneInfo("Asia/Seoul")).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+        except Exception as error:
+            logger.warning("%s 기준 시각 분봉 조회 실패 (%s): %s", source, code6, type(error).__name__)
+    return None
 
 
 def get_realtime_price(code: str) -> dict:

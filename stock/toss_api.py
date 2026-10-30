@@ -396,7 +396,8 @@ def get_daily_investor_trading(symbol: str, day: date) -> dict:
     return {**out, "date": day.isoformat(), "source": "toss",
             "unit": "주", "period_days": 1, "market_scope": "KRX+NXT",
             "updated_at": row.get("updatedAt"),
-            "status": "provisional" if row.get("individual") is None else "daily"}
+            "status": "provisional" if row.get("individual") is None else "daily",
+            "update_time_basis": "whole_record"}
 
 
 def get_orderbook(symbol: str, *, timeout: float = 10.0, max_attempts: int = 3) -> dict:

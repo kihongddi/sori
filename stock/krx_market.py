@@ -211,28 +211,29 @@ def get_adjusted_history(as_of: date, codes, *, bars: int = 90, include_as_of: b
         if _ADJUSTED_CACHE_PATH.exists():
             try:
                 cached = json.loads(_ADJUSTED_CACHE_PATH.read_text(encoding="utf-8"))
-                if (not isinstance(cached, dict) or cached.get("version") != 1
+                if (not isinstance(cached, dict) or cached.get("version") not in (1, 2)
                         or not isinstance(cached.get("stocks"), dict)
-                        or not isinstance(cached.get("include_as_of"), bool)):
+                        or not isinstance(cached.get("include_as_of"), bool)
+                        or any(not isinstance(item, dict) or not isinstance(item.get("dates"), list)
+                               or not isinstance(item.get("values"), list) or not isinstance(item.get("requested_bars", 0), int)
+                               for item in cached.get("stocks", {}).values())
+                        or (cached.get("version") == 2 and cached.get("market_scope") != "KRX+NXT")):
                     raise ValueError()
                 date.fromisoformat(cached["as_of"])
             except (OSError, ValueError, TypeError, KeyError):
                 raise MarketDataError("보정 차트 캐시 형식 오류 — 기존 파일을 보존합니다") from None
         anchor = as_of.isoformat()
         writable = not cached or cached["as_of"] <= anchor
-        same = cached.get("as_of") == anchor and cached.get("include_as_of") is include_as_of
+        same = (cached.get("version") == 2 and cached.get("as_of") == anchor
+                and cached.get("include_as_of") is include_as_of)
         symbols = sorted(set(codes))
         if any(not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isalnum() for code in symbols):
             raise ValueError("보정 차트 종목코드 형식 오류")
-        payload = {"version": 1, "as_of": anchor, "include_as_of": include_as_of,
+        payload = {"version": 2, "market_scope": "KRX+NXT", "as_of": anchor, "include_as_of": include_as_of,
                    "stocks": {code: cached["stocks"][code] for code in symbols if same and code in cached["stocks"]}}
         frames, missing, downloaded, reused = {}, {}, 0, 0
         for index, code in enumerate(symbols, 1):
             stored = payload["stocks"].get(code)
-            if stored is not None and (not isinstance(stored, dict)
-                    or not isinstance(stored.get("dates"), list) or not isinstance(stored.get("values"), list)
-                    or not isinstance(stored.get("requested_bars", 0), int)):
-                raise MarketDataError("보정 차트 캐시 내용 오류 — 기존 파일을 보존합니다")
             if stored is not None and len(stored.get("dates", [])) < bars and stored.get("requested_bars", 0) < bars:
                 stored = None
             if stored is not None:
@@ -250,7 +251,7 @@ def get_adjusted_history(as_of: date, codes, *, bars: int = 90, include_as_of: b
                 reused += 1
             else:
                 try:
-                    frame = kw.get_ohlcv_df(code, days=bars + (not include_as_of), as_of=as_of, adjusted=True)
+                    frame = kw.get_ohlcv_df(code + "_AL", days=bars + (not include_as_of), as_of=as_of, adjusted=True)
                 except MarketDataError:
                     missing[code] = "adjusted_history_invalid"
                     continue
@@ -260,7 +261,8 @@ def get_adjusted_history(as_of: date, codes, *, bars: int = 90, include_as_of: b
                     missing[code] = "adjusted_history_missing"
                     continue
                 if (frame.attrs.get("adjusted") is not True or frame.attrs.get("adjustment_as_of") != anchor
-                        or frame.attrs.get("source") != "kiwoom_ka10081_KRX"):
+                        or frame.attrs.get("source") != "kiwoom_ka10081_AL"
+                        or frame.attrs.get("market_scope") != "KRX+NXT"):
                     missing[code] = "adjusted_history_invalid"
                     continue
                 frame = frame.loc[frame.index.date <= as_of if include_as_of else frame.index.date < as_of].tail(bars).copy()
@@ -270,14 +272,14 @@ def get_adjusted_history(as_of: date, codes, *, bars: int = 90, include_as_of: b
                 if writable and downloaded % 100 == 0:
                     _save_cache(payload, path=_ADJUSTED_CACHE_PATH)
                     logger.info("공식 보정 차트 준비: %d/%d종목", index, len(symbols))
-            frame.attrs = {"source": "kiwoom_ka10081_KRX", "adjusted": True,
+            frame.attrs = {"source": "kiwoom_ka10081_AL", "adjusted": True, "market_scope": "KRX+NXT",
                            "adjustment_as_of": anchor, "volume_basis": "provider_adjusted"}
             frames[code] = frame.tail(bars).copy()
         if writable and downloaded:
             _save_cache(payload, path=_ADJUSTED_CACHE_PATH)
         starts = [frame.index[0].date().isoformat() for frame in frames.values() if not frame.empty]
         ends = [frame.index[-1].date().isoformat() for frame in frames.values() if not frame.empty]
-        return frames, {"adjustment_as_of": anchor, "history_source": "kiwoom_ka10081_KRX_adjusted",
+        return frames, {"adjustment_as_of": anchor, "history_source": "kiwoom_ka10081_AL_adjusted", "history_market_scope": "KRX+NXT",
                         "history_days": max((len(frame) for frame in frames.values()), default=0),
                         "history_start": min(starts) if starts else None, "history_end": max(ends) if ends else None,
                         "downloaded_stocks": downloaded, "cached_stocks": reused, "missing": missing}
