@@ -15,7 +15,7 @@ from stock.v3_scoring import score_v3_row, select_v3_for_day, v3_hard_block_reas
 
 
 V3_ENGINE_NAME = "v3_shadow"
-V3_ENGINE_VERSION = "v3_shadow_trade_strength_20261021"
+V3_ENGINE_VERSION = "v3_shadow_distinct_theme_20261104"
 V3_WEIGHTS = {
     "trend": 0,
     "liquidity": 60,

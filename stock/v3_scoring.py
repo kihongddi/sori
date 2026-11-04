@@ -2,6 +2,7 @@
 from __future__ import annotations
 import math
 from typing import Any
+from stock.theme_diversify import select_with_theme_diversify
 AXES = ("trend", "liquidity", "entry", "stability", "source")
 
 def _bounded(value: float, low: float = 0.0, high: float = 100.0) -> float:
@@ -179,7 +180,7 @@ def select_v3_for_day(
             or _safe_float(item.get("stock_diff")) < regular_gain_max_pct
         )
     ]
-    selected = regular[: max(1, max_regular_picks)]
+    selected = select_with_theme_diversify(regular, max(1, max_regular_picks), score_key=None)
     for item in selected:
         item["v3_tier"] = "regular"
         item["v3_selection_reason"] = "일반 기준 통과"
@@ -194,7 +195,9 @@ def select_v3_for_day(
             key=_emergency_risk_rank,
         )
         reserve_source = safe_reserve or emergency
-        for item in reserve_source[: max(0, minimum_daily_picks - len(selected))]:
+        for item in select_with_theme_diversify(
+            reserve_source, minimum_daily_picks - len(selected), previous=selected, score_key=None
+        ):
             item["v3_tier"] = "rescue" if not item["v3_hard_block_reasons"] else "emergency"
             item["v3_selection_reason"] = (
                 "최소 1종목 보강 기준 최고점"

@@ -11,11 +11,14 @@ def theme_key(stock: dict) -> str:
     return value if value not in {"", "N/A", "(테마없음)", "테마 알 수 없음"} else ""
 
 
-def select_with_theme_diversify(pool: list[dict], top_n: int, *, previous=()) -> list[dict]:
-    """기존 점수 순서를 유지하되 확인된 같은 테마는 두 번 고르지 않는다."""
+def select_with_theme_diversify(
+    pool: list[dict], top_n: int, *, previous=(), score_key: str | None = "screen_score"
+) -> list[dict]:
+    """점수 또는 이미 정렬된 순서를 따르며 확인된 같은 테마는 한 번만 고른다."""
     seen = {theme_key(s) for s in previous if theme_key(s)}
     selected = []
-    for stock in sorted(pool, key=lambda s: float(s.get("screen_score") or 0), reverse=True):
+    ranked = pool if score_key is None else sorted(pool, key=lambda s: float(s.get(score_key) or 0), reverse=True)
+    for stock in ranked:
         if len(selected) >= max(0, top_n):
             break
         theme = theme_key(stock)

@@ -48,6 +48,7 @@ def helpers() -> dict:
     scoring = {"_safe_float", "_bounded", "_piecewise_score", "v3_axis_scores",
                "v3_hard_block_reasons", "score_v3_row", "_emergency_risk_rank", "select_v3_for_day"}
     namespace = {"pd": pd, "math": math, "Any": Any, "AXES": tuple(WEIGHTS)}
+    pure_functions(ROOT / "stock/theme_diversify.py", {"theme_key", "select_with_theme_diversify"}, namespace)
     pure_functions(ROOT / "stock/v3_scoring.py", scoring, namespace)
     return pure_functions(ROOT / "research/v3_walkforward.py", names - scoring, namespace)
 
@@ -518,7 +519,7 @@ def load_rows(h: dict, original_only: bool = False) -> tuple[list[dict], dict]:
         p = json.loads(ORIGINAL.read_text(encoding="utf-8"))
         return p["candidate_rows"], {"mode": "previously_capped", "input_sha256": hashlib.sha256(ORIGINAL.read_bytes()).hexdigest()}
     p = json.loads(path.read_text(encoding="utf-8"))
-    fingerprint=hashlib.sha256(path.read_bytes()+(ROOT/'stock/v3_walkforward.py').read_bytes()).hexdigest()
+    fingerprint=hashlib.sha256(path.read_bytes()+(ROOT/'research/v3_walkforward.py').read_bytes()).hexdigest()
     cache_path=OUT/'reconstructed_features.json'
     if cache_path.exists():
         cached=json.loads(cache_path.read_text(encoding='utf-8'))
@@ -664,7 +665,8 @@ def run(original_only: bool = False, refill: bool = True) -> dict:
             "source_order":SOURCES,"trials_per_budget":len(configs),"total_trials":len(configs)*2,
             "splits":{k:{"count":len(v),"from":dates[v[0]],"to":dates[v[-1]]} for k,v in splits.items()},
             "source_code_hashes":{str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest()
-                                  for p in (ROOT/'stock/v3_walkforward.py',ROOT/'stock/v3_engine.py')},
+                                  for p in (ROOT/'research/v3_walkforward.py', ROOT/'stock/v3_scoring.py',
+                                            ROOT/'stock/theme_diversify.py', ROOT/'stock/v3_engine.py')},
             "anomaly_selections_by_policy":dict(anomaly_selections),"results":results,
             "limitations":["fixed survivor-biased universe; not historical whole market",
                 "no historical theme / ka10023 / ka10024 lists; five sources only",

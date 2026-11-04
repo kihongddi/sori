@@ -67,6 +67,20 @@ def test_live_selector_marks_safe_minimum_pick_as_rescue():
     assert any("최소 1종목 보충" in note for note in result["risk"][0]["risk_warnings"])
 
 
+def test_live_selector_skips_known_same_theme_and_keeps_unknown_eligible():
+    first = _live_candidate("000001", theme="반도체")
+    duplicate = _live_candidate("000002", theme="반도체")
+    unknown = _live_candidate("000003", theme="테마 알 수 없음", trading_value=120_000_000_000)
+    result = select_live_v3_candidates([first, duplicate, unknown], regular_threshold=75)
+    assert [item["stock_code"] for item in result["selected"]] == ["000001", "000003"]
+
+
+def test_live_selector_can_finish_with_one_when_all_regular_picks_share_a_theme():
+    rows = [_live_candidate(code, theme="반도체") for code in ("000001", "000002")]
+    result = select_live_v3_candidates(rows, regular_threshold=75)
+    assert [item["stock_code"] for item in result["selected"]] == ["000001"]
+
+
 def test_gain_band_keeps_outside_candidate_only_as_rescue():
     result = select_live_v3_candidates(
         [_live_candidate("000001", stock_diff=1.5)],
