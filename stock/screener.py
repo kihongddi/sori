@@ -49,11 +49,8 @@ from stock.v3_engine import (
     V3_ENGINE_NAME,
     V3_GAIN_BAND_MAX_PCT,
     V3_GAIN_BAND_MIN_PCT,
-    V3_MAX_REGULAR_PICKS,
-    V3_MINIMUM_DAILY_PICKS,
     V3_REGULAR_THRESHOLD,
     V3_STRICT_SHADOW_THRESHOLD,
-    V3_WEIGHTS,
     select_live_v3_candidates,
 )
 
@@ -1218,6 +1215,7 @@ def screen_stocks(
         if ultra_reasons:
             e["bucket"] = "ultra_high_risk"
             e["legacy_bucket"] = "ultra_high_risk"
+            e["legacy_block_reasons"] = ultra_reasons
             e["risk_warnings"] = ultra_reasons + warnings
             ultra_high_risk_pool.append(e)
             filtered_out.append({"name": name, "reason": "; ".join(ultra_reasons)})
@@ -1290,12 +1288,8 @@ def screen_stocks(
             risk_selected=risk_selected,
             filtered_out=filtered_out,
             thresholds={
-                "engine": V3_ENGINE_NAME,
+                **shadow["policy"],
                 "status": "shadow_only",
-                "weights": dict(V3_WEIGHTS),
-                "regular_threshold": V3_REGULAR_THRESHOLD,
-                "max_regular_picks": V3_MAX_REGULAR_PICKS,
-                "minimum_daily_picks": V3_MINIMUM_DAILY_PICKS,
                 "minimum_pick_satisfied": shadow["minimum_pick_satisfied"],
                 "data_unavailable": shadow["data_unavailable"],
             },

@@ -1,3 +1,5 @@
+import pytest
+
 from stock.v3_engine import live_candidate_to_v3_row, select_live_v3_candidates
 
 
@@ -156,3 +158,67 @@ def test_empty_live_input_is_reported_without_fabricating_a_stock():
     assert result["selected"] == []
     assert result["data_unavailable"] is True
     assert result["minimum_pick_satisfied"] is False
+
+
+@pytest.mark.parametrize("gain", [15.0, 15.01, 29.0])
+def test_daily_gain_exclusion_cannot_return_through_minimum_pick(gain):
+    result = select_live_v3_candidates([_live_candidate("000001", stock_diff=gain)], regular_threshold=99)
+
+    assert result["selected"] == []
+    assert result["minimum_pick_satisfied"] is False
+    assert result["data_unavailable"] is False
+    assert result["scored_candidates"][0]["v3_hard_block_reasons"]
+
+
+def test_daily_gain_boundary_keeps_safe_reserve_under_fifteen():
+    result = select_live_v3_candidates(
+        [_live_candidate("000001", stock_diff=15), _live_candidate("000002", stock_diff=14.99)],
+        regular_threshold=99,
+    )
+    assert [item["stock_code"] for item in result["selected"]] == ["000002"]
+
+
+@pytest.mark.parametrize(("wick", "expected"), [(3.99, False), (4.0, True)])
+def test_upper_wick_warning_keeps_candidate_eligible(wick, expected):
+    from stock.v3_shadow_tracker import _compact_pick
+
+    result = select_live_v3_candidates([
+        _live_candidate("000001", discipline_json={"levels": {"upper_wick_pct": wick}})
+    ])
+    pick = result["selected"][0]
+    assert pick["v3_tier"] == "regular"
+    assert any("윗꼬리" in note for note in pick["risk_warnings"]) is expected
+    assert _compact_pick(pick)["risk_warnings"] == pick["risk_warnings"]
+
+
+def test_screener_ma5_block_becomes_only_a_v3_warning(monkeypatch):
+    from stock import screener
+
+    monkeypatch.setattr(screener, "enrich_stock", lambda stock, **kwargs: dict(stock))
+    monkeypatch.setattr(screener, "score_stock", lambda stock, adaptive=None: {"total": 80})
+    monkeypatch.setattr(screener, "_overnight_edge_score", lambda stock: {"total": 80, "components": {}})
+    stock = _live_candidate("000001", above_ma5=False, is_sanghan=False,
+                            overnight_verdict="위험", overnight_score=60,
+                            inv_foreign=100, inv_inst=100)
+
+    buckets = screener.screen_stocks([stock], bucket_mode="v3_shadow")
+    pick = buckets["main"][0]
+
+    assert pick["v3_tier"] == "regular"
+    assert pick["v3_hard_block_reasons"] == []
+    assert buckets["filter_audit"]["thresholds"]["max_daily_gain_pct"] == 15
+    assert buckets["filter_audit"]["thresholds"]["upper_wick_warning_pct"] == 4
+    assert "5일선 이하에서 거래 중" in pick["risk_warnings"]
+    assert sum("MA5" in note or "5일선" in note for note in pick["risk_warnings"]) == 1
+
+
+@pytest.mark.parametrize("has_explicit_reasons", [True, False])
+def test_soft_ma5_warning_preserves_other_legacy_blocks(has_explicit_reasons):
+    stock = _live_candidate("000001", above_ma5=False, legacy_bucket="ultra_high_risk",
+                            legacy_block_reasons=["종가 < MA5(10,100)", "외국인+기관 동시 매도"],
+                            risk_warnings=["종가 < MA5(10,100)", "외국인+기관 동시 매도"])
+    if not has_explicit_reasons:
+        stock.pop("legacy_block_reasons")
+    row = live_candidate_to_v3_row(stock)
+    assert row["_v3_hard_block_reasons"] == ["외국인+기관 동시 매도"]
+    assert "5일선 이하에서 거래 중" in row["risk_warnings"]

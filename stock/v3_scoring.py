@@ -4,6 +4,8 @@ import math
 from typing import Any
 from stock.theme_diversify import select_with_theme_diversify
 AXES = ("trend", "liquidity", "entry", "stability", "source")
+V3_MAX_DAILY_GAIN = 15.0
+V3_MA5_WARNING_PREFIXES = ("종가 < MA5", "5일선 이탈", "MA5 이탈")
 
 def _bounded(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, float(value)))
@@ -92,8 +94,8 @@ def v3_hard_block_reasons(row: dict) -> list[str]:
         reasons.append("거래대금 100억원 미만")
     if _safe_float(row.get("volume_ratio20")) < 0.20:
         reasons.append("거래량 고갈")
-    if _safe_float(row.get("stock_diff")) >= 25.0:
-        reasons.append("상한가급 추격")
+    if _safe_float(row.get("stock_diff")) >= V3_MAX_DAILY_GAIN:
+        reasons.append(f"추격매수 제한 (당일 +{V3_MAX_DAILY_GAIN:g}% 이상)")
     if _safe_float(row.get("rsi14")) >= 92.0:
         reasons.append("극단 과열")
     if _safe_float(row.get("atr_pct")) >= 18.0:
@@ -105,11 +107,11 @@ def score_v3_row(row: dict, weights: dict[str, int]) -> dict:
     cached_axes = row.get("_v3_axis_scores")
     axes = dict(cached_axes) if isinstance(cached_axes, dict) else v3_axis_scores(row)
     cached_hard_blocks = row.get("_v3_hard_block_reasons")
-    hard_block_reasons = (
-        list(cached_hard_blocks)
-        if isinstance(cached_hard_blocks, list)
-        else v3_hard_block_reasons(row)
-    )
+    hard_block_reasons = v3_hard_block_reasons(row)
+    if isinstance(cached_hard_blocks, list):
+        legacy_blocks = [reason for reason in cached_hard_blocks
+                         if not str(reason).startswith(V3_MA5_WARNING_PREFIXES)]
+        hard_block_reasons = list(dict.fromkeys(hard_block_reasons + legacy_blocks))
     total_weight = sum(max(0, int(weights.get(axis, 0))) for axis in AXES)
     if total_weight <= 0:
         raise ValueError("V3 weights must have a positive sum")
@@ -159,6 +161,8 @@ def select_v3_for_day(
 ) -> list[dict]:
     scored: list[dict] = []
     for row in rows:
+        if _safe_float(row.get("stock_diff")) >= V3_MAX_DAILY_GAIN:
+            continue
         item = dict(row)
         score = score_v3_row(item, weights)
         item["v3_score"] = score["score"]

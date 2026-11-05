@@ -11,11 +11,15 @@ import math
 from typing import Any
 from stock.kiwoom_api import has_trade_execution_strength
 
-from stock.v3_scoring import score_v3_row, select_v3_for_day, v3_hard_block_reasons
+from stock.v3_scoring import (
+    V3_MAX_DAILY_GAIN, V3_MA5_WARNING_PREFIXES as _MA5_WARNING_PREFIXES,
+    score_v3_row, select_v3_for_day, v3_hard_block_reasons,
+)
 
 
 V3_ENGINE_NAME = "v3_shadow"
-V3_ENGINE_VERSION = "v3_shadow_distinct_theme_20261104"
+V3_ENGINE_VERSION = "v3_shadow_risk_rules_20261105"
+V3_UPPER_WICK_WARNING_PCT = 4.0
 V3_WEIGHTS = {
     "trend": 0,
     "liquidity": 60,
@@ -111,15 +115,28 @@ def live_candidate_to_v3_row(candidate: dict) -> dict:
         "candidate_source": _source_for_research(item),
     }
 
+    raw_notes = item.get("risk_warnings") or []
+    if isinstance(raw_notes, str):
+        raw_notes = [raw_notes]
+    notes = [str(note) for note in raw_notes
+             if str(note).strip() and not str(note).startswith(_MA5_WARNING_PREFIXES)]
+    upper_wick = _number(_nested(item, "discipline_json", "levels", "upper_wick_pct",
+                                default=item.get("upper_wick_pct")))
+    if upper_wick >= V3_UPPER_WICK_WARNING_PCT:
+        notes.append(f"윗꼬리 {upper_wick:.2f}%로 장중 고점에서 밀림")
+    above_ma5 = item.get("above_ma5")
+    if above_ma5 is False or (above_ma5 is None and ma5 > 0 and 0 < price <= ma5):
+        notes.append("5일선 이하에서 거래 중")
+    row["risk_warnings"] = list(dict.fromkeys(notes))
+
     hard_reasons = v3_hard_block_reasons(row)
-    # 기존 스크리너가 악재/매도 쏠림/추세 이탈 등으로 막은 후보는 V3에서도
-    # 정상 또는 안전 보충 후보로 승격하지 않는다. 전 후보가 막혔을 때에만
-    # 사용자 요청의 최소 1픽을 지키기 위한 '비상' 후보가 될 수 있다.
+    # V2의 실제 탈락 사유만 이어받고, 승인된 5일선 조건은 주의 표시로 남긴다.
     if str(item.get("legacy_bucket") or item.get("bucket") or "") == "ultra_high_risk":
-        raw_warnings = item.get("risk_warnings") or []
-        if isinstance(raw_warnings, str):
-            raw_warnings = [raw_warnings]
-        hard_reasons.extend(str(reason) for reason in raw_warnings if str(reason).strip())
+        legacy_blocks = item.get("legacy_block_reasons", raw_notes)
+        if isinstance(legacy_blocks, str):
+            legacy_blocks = [legacy_blocks]
+        hard_reasons.extend(str(reason) for reason in (legacy_blocks or [])
+                            if str(reason).strip() and not str(reason).startswith(_MA5_WARNING_PREFIXES))
     if bool(item.get("is_sanghan")):
         hard_reasons.append("상한가 종목")
     row["_v3_hard_block_reasons"] = list(dict.fromkeys(hard_reasons))
@@ -137,7 +154,7 @@ def select_live_v3_candidates(
 ) -> dict:
     """Score live candidates and return regular/rescue/emergency selections.
 
-    필수 체결강도를 받은 후보 안에서 최소 추천을 적용한다.
+    필수 자료와 15% 급등 제외 기준을 통과한 후보 안에서 최소 추천을 적용한다.
     필수 자료가 없으면 추천을 만들어내지 않는다.
     """
     rows_by_code: dict[str, dict] = {}
@@ -185,10 +202,7 @@ def select_live_v3_candidates(
         item["bucket"] = "main" if tier == "regular" else "risk"
         item["two_way_bucket"] = item["bucket"]
         item["main_selection_reason"] = f"v3_{tier}"
-        raw_notes = item.get("risk_warnings") or []
-        if isinstance(raw_notes, str):
-            raw_notes = [raw_notes]
-        notes = [str(value) for value in raw_notes if str(value).strip()]
+        notes = list(item["risk_warnings"])
         if tier == "rescue":
             notes.append("V3 최소 1종목 보충: 정상 기준 미달")
         elif tier == "emergency":
@@ -213,6 +227,8 @@ def select_live_v3_candidates(
             "regular_threshold": float(regular_threshold),
             "max_regular_picks": int(max_regular_picks),
             "minimum_daily_picks": int(minimum_daily_picks),
+            "max_daily_gain_pct": V3_MAX_DAILY_GAIN,
+            "upper_wick_warning_pct": V3_UPPER_WICK_WARNING_PCT,
             "regular_gain_range": list(regular_gain_range) if regular_gain_range else None,
         },
     }

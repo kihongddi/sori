@@ -4,6 +4,7 @@
 
 - **[전체 시장 후보 수집 결과 — 먼저 보기](full-market-stage-2026-10-20.md)**
 - **[추천 점수와 1·2종목 비교 — 최신](score-pick-count-2026-11-04.md)**
+- **[급등·윗꼬리·5일선 비교와 확정한 기준](chase-filter-review-2026-11-05.md)**
 - [합산 시장·수집 시각·수급 최신성·코드 다이어트](market-alignment-2026-10-30.md)
 - [가격·거래량 보정과 차트 재사용](adjusted-history-2026-10-29.md)
 - [체결강도·추천 후 오류 한 통·검사 결과](execution-strength-2026-10-21.md)

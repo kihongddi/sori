@@ -25,6 +25,8 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from stock.v3_scoring import V3_MAX_DAILY_GAIN, V3_MA5_WARNING_PREFIXES
 OUT = ROOT / "research" / "candidate_mix_results"
 ORIGINAL = ROOT / "research" / "archive" / "data" / "v3_daily_bar_candidates_2025-01-01_2026-08-20.json"
 SOURCES = ("leader", "pullback", "cooldown", "large_value", "momentum")
@@ -47,7 +49,9 @@ def helpers() -> dict:
              "_emergency_risk_rank", "select_v3_for_day"}
     scoring = {"_safe_float", "_bounded", "_piecewise_score", "v3_axis_scores",
                "v3_hard_block_reasons", "score_v3_row", "_emergency_risk_rank", "select_v3_for_day"}
-    namespace = {"pd": pd, "math": math, "Any": Any, "AXES": tuple(WEIGHTS)}
+    namespace = {"pd": pd, "math": math, "Any": Any, "AXES": tuple(WEIGHTS),
+                 "V3_MAX_DAILY_GAIN": V3_MAX_DAILY_GAIN,
+                 "V3_MA5_WARNING_PREFIXES": V3_MA5_WARNING_PREFIXES}
     pure_functions(ROOT / "stock/theme_diversify.py", {"theme_key", "select_with_theme_diversify"}, namespace)
     pure_functions(ROOT / "stock/v3_scoring.py", scoring, namespace)
     return pure_functions(ROOT / "research/v3_walkforward.py", names - scoring, namespace)
@@ -61,7 +65,6 @@ def write_json(path: Path, payload: Any) -> None:
 def fetch() -> None:
     """Bounded single-token session, paced requests; authentication failure aborts."""
     logging.disable(logging.CRITICAL)
-    sys.path.insert(0, str(ROOT))
     from stock import toss_api as api
 
     payload = json.loads(ORIGINAL.read_text(encoding="utf-8"))
@@ -269,6 +272,7 @@ def select_array(scores, safe, risk_penalty, mask, threshold, top_n):
     safe_first = np.argmax(np.where(reserve, scores, -np.inf), axis=1)
     emergency = np.argmax(np.where(mask, -risk_penalty*1000+scores, -np.inf), axis=1)
     first = np.where(has_regular, first, np.where(reserve.any(axis=1),safe_first,emergency))
+    first = np.where(mask.any(axis=1), first, -1)
     second_mask = regular.copy()
     second_mask[np.arange(len(first)), first] = False
     second = np.argmax(np.where(second_mask, scores, -np.inf), axis=1)
@@ -395,7 +399,8 @@ def joint_run(original_only: bool = True, refill: bool = False, *, proxies: bool
                 'return_5d_pct','return_20d_pct','above_ma20','ma5_above_ma20','ma20_above_ma50',
                 'near_high_pct','close_position_pct','rsi14','atr_pct','candidate_source') if k in r}
             axis=h['v3_axis_scores'](f); axes[d,j]=[axis[a] for a in WEIGHTS]
-            hard=h['v3_hard_block_reasons'](f); safe[d,j]=not hard; valid[d,j]=True
+            hard=h['v3_hard_block_reasons'](f); safe[d,j]=not hard
+            valid[d,j]=h['_safe_float'](r.get('stock_diff')) < V3_MAX_DAILY_GAIN
             risk[d,j]=h['_emergency_risk_rank']({'v3_hard_block_reasons':hard,'v3_score':0})[0]
             penalty[d,j]=max(0,r['stock_diff']-7)*2.5
             if (not r['price_gap_anomaly'] and r['entry_close']>0 and r['next_open']>0
@@ -417,6 +422,7 @@ def joint_run(original_only: bool = True, refill: bool = False, *, proxies: bool
             wi,threshold,count=rules[r]
             first,second=select_array(scores[wi],safe,risk,masks[m]&valid,threshold,count)
             values=outcomes[np.arange(n),first].copy()
+            values[first < 0] = np.nan
             has=second>=0
             values[has]=(values[has]+outcomes[np.arange(n)[has],second[has]])/2
             cache[key]=(values,first,second)
@@ -502,8 +508,13 @@ def joint_run(original_only: bool = True, refill: bool = False, *, proxies: bool
                       'result':pack(p['pair'])} for p in paths],'chosen':pack(chosen),
             'test_improvement_ci95_pct':block_ci(paired),'adaptive_test':summary(adaptive),'adaptive_updates':updates,
             'sensitivity':{str(c):summary([float(picked[i]-c) if np.isfinite(picked[i]) else None for i in test]) for c in (0,0.1,0.3,0.5)},
-            'test_daily':[{'date':dates[i],'codes':[codes[i][first[i]]]+([codes[i][second[i]]] if second[i]>=0 else []),
-                           'net_return_pct':float(picked[i]) if np.isfinite(picked[i]) else None} for i in test]}
+            'test_daily': [
+                {'date': dates[i],
+                 'codes': ([codes[i][first[i]]] if first[i] >= 0 else []) + (
+                     [codes[i][second[i]]] if second[i] >= 0 else []),
+                 'net_return_pct': float(picked[i]) if np.isfinite(picked[i]) else None}
+                for i in test
+            ]}
     name=('joint_capped' if original_only else 'joint_uncapped')+('_refill' if refill else '_no_refill')+'_drawdown_guard'
     if proxies or mix_units!=10:
         name+=('_volume_proxies' if proxies else '_five_sources')+f'_step{100//mix_units}'

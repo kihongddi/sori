@@ -195,13 +195,40 @@ def test_vectorized_picker_matches_existing_picker():
             risks.append(h['_emergency_risk_rank']({'v3_hard_block_reasons':result['hard_block_reasons']})[0])
         mask=rng.random(12)>.3
         mask[0]=True
+        mask &= sim.np.array([r['stock_diff'] < sim.V3_MAX_DAILY_GAIN for r in rows])
         for count in (1,2):
             chosen=h['select_v3_for_day']([r for r,yes in zip(rows,mask) if yes],weights=sim.WEIGHTS,
                 regular_threshold=75,max_regular_picks=count,minimum_daily_picks=1)
             first,second=sim.select_array(sim.np.array([scores]),sim.np.array([safe]),sim.np.array([risks]),
                                          mask[None,:],75,count)
-            indexes=[first[0]]+([second[0]] if second[0]>=0 else [])
+            indexes=([first[0]] if first[0]>=0 else [])+([second[0]] if second[0]>=0 else [])
             assert [rows[i]['stock_code'] for i in indexes]==[r['stock_code'] for r in chosen]
+
+
+def test_vectorized_picker_keeps_empty_eligible_pool_empty():
+    values = sim.np.array([[95.0, 90.0]])
+    eligible = sim.np.array([[False, False]])
+    first, second = sim.select_array(values, eligible, sim.np.zeros_like(values), eligible, 75, 2)
+    assert first.tolist() == [-1]
+    assert second.tolist() == [-1]
+
+
+def test_shared_selector_keeps_cached_blocks_from_bypassing_daily_gain_limit():
+    rows = [dict(count_row("A", 95), stock_diff=15)]
+    helpers = sim.helpers()
+    assert helpers["score_v3_row"](rows[0], sim.WEIGHTS)["hard_block_reasons"]
+    assert helpers["select_v3_for_day"](
+        rows, weights=sim.WEIGHTS, regular_threshold=99, max_regular_picks=2, minimum_daily_picks=1
+    ) == []
+
+
+def test_shared_selector_treats_old_ma5_block_as_a_warning():
+    row = dict(count_row("A", 95), _v3_hard_block_reasons=["종가 < MA5(10,100)"])
+    selected = sim.helpers()["select_v3_for_day"](
+        [row], weights=sim.WEIGHTS, regular_threshold=75, max_regular_picks=2, minimum_daily_picks=1
+    )
+    assert selected[0]["v3_tier"] == "regular"
+    assert selected[0]["v3_hard_block_reasons"] == []
 
 
 def count_row(code, score, *, blocked=False):
