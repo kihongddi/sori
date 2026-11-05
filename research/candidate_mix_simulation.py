@@ -30,6 +30,7 @@ from stock.v3_scoring import V3_MAX_DAILY_GAIN, V3_MA5_WARNING_PREFIXES
 OUT = ROOT / "research" / "candidate_mix_results"
 ORIGINAL = ROOT / "research" / "archive" / "data" / "v3_daily_bar_candidates_2025-01-01_2026-08-20.json"
 SOURCES = ("leader", "pullback", "cooldown", "large_value", "momentum")
+# 이전 실험을 재현하는 고정 비교 기준이며 현재 V3 기본 비중과 구분한다.
 WEIGHTS = {"trend": 0, "liquidity": 60, "entry": 40, "stability": 0, "source": 0}
 
 

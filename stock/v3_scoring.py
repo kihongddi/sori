@@ -4,6 +4,7 @@ import math
 from typing import Any
 from stock.theme_diversify import select_with_theme_diversify
 AXES = ("trend", "liquidity", "entry", "stability", "source")
+V3_DEFAULT_WEIGHTS = {"trend": 20, "liquidity": 0, "entry": 80, "stability": 0, "source": 0}
 V3_MAX_DAILY_GAIN = 15.0
 V3_MA5_WARNING_PREFIXES = ("종가 < MA5", "5일선 이탈", "MA5 이탈")
 
@@ -154,7 +155,7 @@ def select_v3_for_day(
     *,
     weights: dict[str, int],
     regular_threshold: float,
-    max_regular_picks: int = 3,
+    max_regular_picks: int = 2,
     minimum_daily_picks: int = 1,
     regular_gain_min_pct: float | None = None,
     regular_gain_max_pct: float | None = None,

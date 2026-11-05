@@ -1,6 +1,6 @@
 import pytest
 
-from stock.v3_engine import live_candidate_to_v3_row, select_live_v3_candidates
+from stock.v3_engine import V3_WEIGHTS, live_candidate_to_v3_row, select_live_v3_candidates
 
 
 def _live_candidate(code: str, **extra) -> dict:
@@ -17,6 +17,11 @@ def _live_candidate(code: str, **extra) -> dict:
         "execution_strength_source": "trade_strength",
         "rsi": 60.0,
         "ma5": 9_800,
+        "ma20": 9_600,
+        "ma50": 9_300,
+        "return_5d_pct": 5.0,
+        "return_20d_pct": 10.0,
+        "close_position_pct": 75.0,
         "legacy_bucket": "main",
         "risk_warnings": [],
         "is_sanghan": False,
@@ -48,6 +53,7 @@ def test_live_mapping_preserves_unknown_returns_and_low_close_position():
 
     row = live_candidate_to_v3_row(_live_candidate(
         "000001", close_position_pct=0.0, ma5_above_ma20=False,
+        return_5d_pct=None, return_20d_pct=None,
     ))
     assert row["return_5d_pct"] is None
     assert row["return_20d_pct"] is None
@@ -56,6 +62,44 @@ def test_live_mapping_preserves_unknown_returns_and_low_close_position():
     compact = _compact_pick(row)
     assert compact["return_5d_pct"] is None
     assert compact["close_position_pct"] == 0.0
+
+
+def test_approved_weights_drive_live_scores_and_stored_policy(tmp_path):
+    from stock.v3_scoring import V3_DEFAULT_WEIGHTS
+    from stock.v3_shadow_tracker import load_v3_shadow_history, record_v3_shadow_screen
+
+    strong_trend = _live_candidate("000001", trading_value=30_000_000_000)
+    high_value = _live_candidate("000002", trading_value=300_000_000_000,
+                                ma5=9_000, ma20=10_500, ma50=11_000,
+                                return_5d_pct=-15, return_20d_pct=-30)
+    result = select_live_v3_candidates([high_value, strong_trend])
+    first, second = result["selected"]
+    assert V3_WEIGHTS is V3_DEFAULT_WEIGHTS
+    assert result["policy"]["weights"] == {"trend": 20, "liquidity": 0, "entry": 80, "stability": 0, "source": 0}
+    assert [item["stock_code"] for item in result["selected"]] == ["000001", "000002"]
+    assert first["v3_score"] == pytest.approx(round(first["v3_axes"]["trend"] * .2 + first["v3_axes"]["entry"] * .8, 4))
+    assert first["v3_score"] - second["v3_score"] > 2
+    assert second["v3_score"] >= 75
+    path = tmp_path / "shadow.json"
+    record_v3_shadow_screen("2026-11-05", v2_screened=[], v3_variants={"score_only": result}, path=path)
+    stored = load_v3_shadow_history(path)["days"]["2026-11-05"]["v3_variants"]["score_only"]
+    assert stored["policy"]["weights"] == result["policy"]["weights"]
+    assert [item["stock_code"] for item in stored["selected"]] == ["000001", "000002"]
+
+
+def test_approved_policy_limits_two_and_never_fills_second_below_75():
+    from stock.v3_scoring import select_v3_for_day
+
+    rows = [_live_candidate(code) for code in ("000001", "000002", "000003")]
+    result = select_live_v3_candidates(rows)
+    assert len(result["selected"]) == result["policy"]["max_regular_picks"] == 2
+    assert len(select_v3_for_day([live_candidate_to_v3_row(row) for row in rows],
+                                weights=V3_WEIGHTS, regular_threshold=75)) == 2
+    weak = _live_candidate("000004", stock_diff=-4, rsi=30, ma5=9_000, ma20=10_500,
+                           ma50=11_000, return_5d_pct=-15, return_20d_pct=-30)
+    result = select_live_v3_candidates([rows[0], weak])
+    assert [item["stock_code"] for item in result["selected"]] == ["000001"]
+    assert result["policy"]["regular_threshold"] == 75
 
 
 def test_live_selector_prefers_calm_entry_over_chase():

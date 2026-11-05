@@ -3,7 +3,7 @@
 전체 시장 후보 작업은 `codex/full-market-candidates` 브랜치에 보관합니다. 실행 중인 원래 SORI에는 적용하지 않았습니다.
 
 - **[전체 시장 후보 수집 결과 — 먼저 보기](full-market-stage-2026-10-20.md)**
-- **[V3 점수 비중·2위 조건 — 결정할 내용 두 가지](score-rules-review-2026-11-05.md)**
+- **[V3 확정 비중·2위 조건과 과거 19:40 API 확인](score-rules-review-2026-11-05.md)**
 - [저장 추천·기존 연구·저녁 실측 비교](score-pick-count-2026-11-04.md)
 - **[급등·윗꼬리·5일선 비교와 확정한 기준](chase-filter-review-2026-11-05.md)**
 - [합산 시장·수집 시각·수급 최신성·코드 다이어트](market-alignment-2026-10-30.md)

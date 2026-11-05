@@ -12,21 +12,15 @@ from typing import Any
 from stock.kiwoom_api import has_trade_execution_strength
 
 from stock.v3_scoring import (
+    V3_DEFAULT_WEIGHTS as V3_WEIGHTS,
     V3_MAX_DAILY_GAIN, V3_MA5_WARNING_PREFIXES as _MA5_WARNING_PREFIXES,
     score_v3_row, select_v3_for_day, v3_hard_block_reasons,
 )
 
 
 V3_ENGINE_NAME = "v3_shadow"
-V3_ENGINE_VERSION = "v3_shadow_scoring_inputs_20261105"
+V3_ENGINE_VERSION = "v3_shadow_trend20_entry80_20261105"
 V3_UPPER_WICK_WARNING_PCT = 4.0
-V3_WEIGHTS = {
-    "trend": 0,
-    "liquidity": 60,
-    "entry": 40,
-    "stability": 0,
-    "source": 0,
-}
 V3_REGULAR_THRESHOLD = 75.0
 V3_STRICT_SHADOW_THRESHOLD = 80.0
 V3_MAX_REGULAR_PICKS = 2

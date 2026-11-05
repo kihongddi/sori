@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from research.candidate_mix_simulation import helpers, portfolio_risk, block_ci, write_json, choose_policy, WEIGHTS
 from stock.market_candidates import candidate_rank
 from stock.overnight_technical import analyze_overnight_setup
+from stock.v3_scoring import V3_DEFAULT_WEIGHTS
 from stock.trade_review import estimated_domestic_net_return_pct
 
 INPUT = ROOT / "data" / "adjusted_market_history.json"
@@ -292,11 +293,14 @@ def score_study(data):
         "fixed_one_weights": earlier_choice([key for key in results if key.endswith("_one")], "t0_l60_e40_s0_one"),
         "fixed_weights_count": earlier_choice([key for key in results if key.startswith("t0_l60_e40_s0_")], baseline),
     }
+    approved = "t{trend}_l{liquidity}_e{entry}_s{stability}_two".format(**V3_DEFAULT_WEIGHTS)
     output = {
         "input_fingerprint": data["fingerprint"], "universe": data["universe"], "days": len(dates),
         "calculation_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "adjustment_as_of": data.get("as_of"),
         "start": dates[0], "end": dates[-1], "baseline": baseline, "results": results, "daily": daily,
+        "approved_policy": {"case": approved, "weights": dict(V3_DEFAULT_WEIGHTS),
+                            "regular_threshold": 75, "max_regular_picks": 2},
         "chronological_trial": {"trials": trials, "train_dates": [dates[i] for i in train],
                                 "validation_dates": [dates[i] for i in validation],
                                 "later_dates": [dates[i] for i in test]},

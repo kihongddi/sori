@@ -341,6 +341,9 @@ def test_score_study_keeps_future_outcomes_out_of_selection(monkeypatch, tmp_pat
     monkeypatch.setattr(study, 'OUTPUT', tmp_path)
     monkeypatch.setattr(study, 'emit', lambda *a, **kw: None)
     first = study.score_study(deepcopy(data))
+    assert first['approved_policy']['case'] == 't20_l0_e80_s0_two'
+    assert first['approved_policy']['weights'] == study.V3_DEFAULT_WEIGHTS
+    assert first['results'][first['approved_policy']['case']]['weights'] == study.V3_DEFAULT_WEIGHTS
     later = first['chronological_trial']['later_dates']
     for key in outcomes:
         if key.split('|')[0] in later:
