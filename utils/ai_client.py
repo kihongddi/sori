@@ -149,7 +149,9 @@ def _openrouter_free_request_limit() -> int:
     now_mono = time.monotonic()
     cached_at = float(_openrouter_key_status_cache.get("checked_at", 0) or 0)
     request_limit = int(_openrouter_key_status_cache.get("request_limit", 50) or 50)
-    if OPENROUTER_API_KEY and now_mono - cached_at >= _OPENROUTER_KEY_STATUS_TTL_SEC:
+    if OPENROUTER_API_KEY and (
+        not _openrouter_key_status_cache or now_mono - cached_at >= _OPENROUTER_KEY_STATUS_TTL_SEC
+    ):
         try:
             response = requests.get(
                 "https://openrouter.ai/api/v1/key",

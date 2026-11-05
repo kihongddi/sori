@@ -38,10 +38,12 @@ def test_openrouter_key_tier_selects_official_daily_limit(monkeypatch, is_free_t
             return {"data": {"is_free_tier": is_free_tier}}
 
     monkeypatch.setattr(ai_client, "OPENROUTER_API_KEY", "configured")
+    monkeypatch.setattr(ai_client.time, "monotonic", lambda: 10.0)
     monkeypatch.setattr(ai_client.requests, "get", lambda *args, **kwargs: _Response())
     ai_client._openrouter_key_status_cache.clear()
 
     assert ai_client._openrouter_free_request_limit() == expected
+    assert ai_client._openrouter_key_status_cache["request_limit"] == expected
 
 
 def test_groq_reset_duration_parser():

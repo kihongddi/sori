@@ -1084,7 +1084,7 @@ def get_tick_chart(code: str, tick_unit: str = "1") -> list[dict]:
     return rows
 
 
-def get_minute_chart(code: str, min_unit: str = "1", base_dt: str = None) -> list[dict]:
+def get_minute_chart(code: str, min_unit: str = "1", base_dt: str = None, *, adjusted: bool = True) -> list[dict]:
     """
     ka10080 — 분봉차트.
     반환: [{time, open, high, low, close, volume}, ...]
@@ -1093,7 +1093,7 @@ def get_minute_chart(code: str, min_unit: str = "1", base_dt: str = None) -> lis
         base_dt = datetime.today().strftime("%Y%m%d")
     items = _call_all(
         "ka10080", "/api/dostk/chart",
-        {"stk_cd": code, "tic_scope": min_unit, "upd_stkpc_tp": "1", "base_dt": base_dt},
+        {"stk_cd": code, "tic_scope": min_unit, "upd_stkpc_tp": "1" if adjusted else "0", "base_dt": base_dt},
         list_key="stk_min_pole_chart_qry",
     )
     rows = []

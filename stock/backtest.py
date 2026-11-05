@@ -1321,7 +1321,7 @@ def _get_t1_intraday_window(stock_code: str, eval_date: date, *, market_tag: str
 
             row_count = 0
             for attempt in range(2):
-                rows = toss.get_minute_chart_for_date(stock_code, eval_date)
+                rows = toss.get_minute_chart_for_date(stock_code, eval_date, adjusted=False)
                 row_count = len(rows or [])
                 parsed = _parse_intraday_window_rows(
                     rows,
@@ -1354,7 +1354,9 @@ def _get_t1_intraday_window(stock_code: str, eval_date: date, *, market_tag: str
 
     for unit in ("1", "60"):
         try:
-            rows = kw.get_minute_chart(stock_code, min_unit=unit, base_dt=base_dt)
+            rows = kw.get_minute_chart(
+                _norm_stk_cd(stock_code) + "_AL", min_unit=unit, base_dt=base_dt, adjusted=False
+            )
         except Exception as e:
             logger.info("분봉 조회 실패 (%s, unit=%s): %s", stock_code, unit, e)
             continue
@@ -1400,6 +1402,8 @@ def _parse_intraday_window_rows(
         c = float(item.get("close") or 0)
         v = float(item.get("volume") or 0)
         if o <= 0 or h <= 0 or l <= 0 or c <= 0:
+            continue
+        if item.get("volume") is not None and v <= 0:
             continue
         candles.append((hhmm, o, h, l, c, v))
 

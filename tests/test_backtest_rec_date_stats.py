@@ -89,6 +89,79 @@ def test_parse_intraday_rows_adds_early_sell_window_high():
     assert (out["sell_high_hh"], out["sell_high_mm"]) == (9, 9)
 
 
+def test_parse_intraday_rows_skips_candles_without_trades():
+    out = bt._parse_intraday_window_rows(
+        [
+            {"time": "20261105080100", "open": 80, "high": 200, "low": 10, "close": 80, "volume": 0},
+            {"time": "20261105080200", "open": 101, "high": 102, "low": 100, "close": 102, "volume": 10},
+            {"time": "20261105080300", "open": 102, "high": 103, "low": 101, "close": 103, "volume": 20},
+        ],
+        base_dt="20261105", window_start=800, sell_start=800, sell_end=810,
+    )
+
+    assert out["start_price"] == 101
+    assert out["window_high"] == 103
+    assert out["window_low"] == 100
+    assert out["window_volume"] == out["sell_window_volume"] == 30
+
+
+def test_parse_intraday_rows_requires_trades_in_early_window():
+    assert bt._parse_intraday_window_rows(
+        [
+            {"time": "20261105080100", "open": 100, "high": 100, "low": 100, "close": 100, "volume": 0},
+            {"time": "20261105081200", "open": 101, "high": 101, "low": 101, "close": 101, "volume": 1},
+        ],
+        base_dt="20261105", window_start=800, sell_start=800, sell_end=810,
+    ) is None
+
+
+def test_t1_window_compares_actual_prices_from_traded_candles(monkeypatch):
+    from stock import toss_api
+
+    calls = []
+
+    def candles(code, day, *, adjusted):
+        calls.append((code, day, adjusted))
+        return [
+            {"time": "20261105080100", "open": 20450, "high": 20450, "low": 20450, "close": 20450, "volume": 0},
+            {"time": "20261105080200", "open": 20650, "high": 20650, "low": 20650, "close": 20650, "volume": 72},
+        ]
+
+    monkeypatch.delenv("SORI_SKIP_T1_INTRADAY", raising=False)
+    monkeypatch.setattr(toss_api, "is_configured", lambda: True)
+    monkeypatch.setattr(toss_api, "get_minute_chart_for_date", candles)
+
+    result = bt._get_t1_intraday_window("005500", date(2026, 11, 5), market_tag="[NXT]")
+
+    assert calls == [("005500", date(2026, 11, 5), False)]
+    assert result["start_price"] == 20650
+
+
+def test_t1_kiwoom_fallback_uses_unadjusted_combined_market(monkeypatch):
+    from stock import kiwoom_api, toss_api
+
+    calls = []
+
+    def candles(api, endpoint, payload, *, list_key):
+        calls.append((api, payload))
+        return [
+            {"cntr_tm": "20261105080100", "open_pric": "20450", "high_pric": "20450",
+             "low_pric": "20450", "cur_prc": "20450", "trde_qty": "0"},
+            {"cntr_tm": "20261105080200", "open_pric": "20650", "high_pric": "20650",
+             "low_pric": "20650", "cur_prc": "20650", "trde_qty": "72"},
+        ]
+
+    monkeypatch.delenv("SORI_SKIP_T1_INTRADAY", raising=False)
+    monkeypatch.setattr(toss_api, "is_configured", lambda: False)
+    monkeypatch.setattr(kiwoom_api, "_call_all", candles)
+
+    result = bt._get_t1_intraday_window("005500", date(2026, 11, 5), market_tag="[NXT]")
+
+    assert calls == [("ka10080", {"stk_cd": "005500_AL", "tic_scope": "1",
+                                 "upd_stkpc_tp": "0", "base_dt": "20261105"})]
+    assert result["start_price"] == 20650
+
+
 def test_eval_t1_prices_stores_actual_first_candle_open(monkeypatch):
     rec = type(
         "Rec",

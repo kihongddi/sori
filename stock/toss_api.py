@@ -529,7 +529,7 @@ def _parse_candle_dt(value: object) -> datetime | None:
     return dt.astimezone(_KST)
 
 
-def get_minute_chart_for_date(symbol: str, target_date: date) -> list[dict]:
+def get_minute_chart_for_date(symbol: str, target_date: date, *, adjusted: bool = True) -> list[dict]:
     """Fetch all 1m candles for a KST date, following Toss 200-row pages."""
     start = datetime.combine(target_date, datetime.min.time(), tzinfo=_KST)
     end = start + timedelta(days=1)
@@ -539,7 +539,7 @@ def get_minute_chart_for_date(symbol: str, target_date: date) -> list[dict]:
     seen_cursors: set[str] = set()
 
     for _ in range(10):
-        page = get_candles(symbol, interval="1m", count=200, before=before, adjusted=True)
+        page = get_candles(symbol, interval="1m", count=200, before=before, adjusted=adjusted)
         raw_rows = page.get("candles") if isinstance(page, dict) else None
         if not isinstance(raw_rows, list) or any(not isinstance(row, dict) for row in raw_rows):
             raise TossApiError("Toss candle response is incomplete.", code="invalid-response")
