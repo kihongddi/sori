@@ -721,6 +721,25 @@ def _take_selection_history(enriched: dict):
     return frame, technical
 
 
+def _attach_v3_chart_inputs(enriched: dict, df) -> None:
+    """같은 선정 차트로 V3 추세·종가 위치 입력을 계산한다."""
+    if df is None or df.empty:
+        enriched.update(return_5d_pct=None, return_20d_pct=None, close_position_pct=None, ma5_above_ma20=None)
+        return
+    latest = df.iloc[-1]
+    for period in (5, 20):
+        past_close = float(df["Close"].iloc[-period - 1]) if len(df) > period else 0.0
+        enriched[f"return_{period}d_pct"] = (
+            round((float(latest["Close"]) / past_close - 1) * 100, 4) if past_close > 0 else None
+        )
+    day_range = float(latest["High"] - latest["Low"])
+    enriched["close_position_pct"] = (
+        round(float(latest["Close"] - latest["Low"]) / day_range * 100, 4) if day_range > 0 else 50.0
+    )
+    ma20 = enriched.get("ma20")
+    enriched["ma5_above_ma20"] = float(df["Close"].tail(5).mean()) >= ma20 if ma20 is not None else None
+
+
 def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = None) -> dict:
     """as_of 거래일 종가까지의 일봉만 사용해 스크리너용 필드 보강(실시간·당일 키움 스냅샷 없음)."""
     code = stock["stock_code"]
@@ -753,6 +772,7 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
             enriched.get("theme_diff", 0) - enriched.get("stock_diff", 0), 2
         )
         enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+        _attach_v3_chart_inputs(enriched, None)
         _attach_entry_guidance(enriched, None)
         return enriched
 
@@ -796,6 +816,7 @@ def _enrich_stock_as_of(stock: dict, as_of: date, investor_cache: dict | None = 
         enriched.get("theme_diff", 0) - enriched.get("stock_diff", 0), 2
     )
     enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+    _attach_v3_chart_inputs(enriched, df)
     _attach_entry_guidance(enriched, df)
     return enriched
 
@@ -1063,6 +1084,7 @@ def enrich_stock(
 
     # ── 매매 가능 시간 ───────────────────────
     enriched["trading_hours"] = _get_trading_hours(enriched.get("name", ""), code6)
+    _attach_v3_chart_inputs(enriched, locals().get("df"))
     _attach_entry_guidance(enriched, locals().get("df"))
 
     logger.info(

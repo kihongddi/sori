@@ -226,8 +226,10 @@ def test_missing_or_unverified_adjusted_data_is_not_used(monkeypatch):
     assert meta["missing"] == {"005930": "adjusted_history_missing", "000660": "adjusted_history_invalid"}
 
 
-def test_live_selection_reuses_frozen_adjusted_chart_without_refetch(monkeypatch):
+@pytest.mark.parametrize("last_close", [189, 190])
+def test_live_selection_reuses_frozen_adjusted_chart_without_refetch(monkeypatch, last_close):
     history = frame(count=90)
+    history.loc[history.index[-1], "Close"] = last_close
     stock, reason = mc._candidate("005930", {"name": "시험"}, history, DAY, None)
     assert not reason
     stock.update(execution_strength=123, execution_strength_source="trade_strength",
@@ -239,11 +241,25 @@ def test_live_selection_reuses_frozen_adjusted_chart_without_refetch(monkeypatch
     monkeypatch.setattr(screener, "_is_kiwoom_configured", lambda: False)
     monkeypatch.setattr(screener, "_get_trading_hours", lambda *a: "KRX")
     result = screener.enrich_stock(stock, investor_cache={"005930": {"foreign": 1, "inst": 2, "indiv": -3}})
-    assert result["current_price"] == 189 and result["volume"] == 100000
-    assert result["per"] == "12" and result["market_cap_raw"] == 189000
+    assert result["current_price"] == last_close and result["volume"] == 100000
+    assert result["per"] == "12" and result["market_cap_raw"] == last_close * 1000
     assert result["indicator_bar_count"] == 90 and result["snapshot_ts"] == stock["candidate_price_timestamp"]
     assert result["overnight_score"] == stock["candidate_pre_score"]
     assert "_analysis_history" not in result and "_candidate_technical" not in result
+    from stock.v3_engine import live_candidate_to_v3_row
+    from stock.v3_shadow_tracker import _compact_pick
+
+    row = live_candidate_to_v3_row(result)
+    compact = _compact_pick(row)
+    assert row["return_5d_pct"] == round((last_close / 184 - 1) * 100, 4)
+    assert row["return_20d_pct"] == round((last_close / 169 - 1) * 100, 4)
+    assert row["close_position_pct"] == (last_close - 187) / 4 * 100
+    assert row["ma5_above_ma20"] is True
+    for key in ("return_5d_pct", "return_20d_pct", "close_position_pct"):
+        assert compact[key] == row[key]
+    historical = live_candidate_to_v3_row(screener.enrich_stock(stock, as_of=DAY))
+    for key in ("return_5d_pct", "return_20d_pct", "close_position_pct", "ma5_above_ma20"):
+        assert historical[key] == row[key]
     json.dumps(result, ensure_ascii=False)
 
 

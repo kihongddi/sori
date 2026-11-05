@@ -18,7 +18,7 @@ from stock.v3_scoring import (
 
 
 V3_ENGINE_NAME = "v3_shadow"
-V3_ENGINE_VERSION = "v3_shadow_risk_rules_20261105"
+V3_ENGINE_VERSION = "v3_shadow_scoring_inputs_20261105"
 V3_UPPER_WICK_WARNING_PCT = 4.0
 V3_WEIGHTS = {
     "trend": 0,
@@ -86,12 +86,9 @@ def live_candidate_to_v3_row(candidate: dict) -> dict:
     resistance = _number(_nested(technical, "levels", "resistance_20d_high"))
     near_high_pct = (resistance - price) / resistance * 100.0 if resistance > 0 and price > 0 else 0.0
 
-    execution_source = str(item.get("execution_strength_source") or "")
-    close_position = (
-        _number(item.get("execution_strength"), 50.0)
-        if execution_source in {"ohlcv_as_of", "ohlcv"}
-        else 50.0
-    )
+    close_position = item.get("close_position_pct")
+    if close_position is None:
+        close_position = _nested(item, "discipline_json", "levels", "close_position_pct")
     atr_pct = _number(_nested(technical, "raw", "atr_pct"))
     if atr_pct <= 0:
         atr_pct = _number(_nested(technical, "axes", "volatility", "atr", "atr_pct"))
@@ -101,15 +98,15 @@ def live_candidate_to_v3_row(candidate: dict) -> dict:
         **item,
         "stock_code": code.zfill(6) if code else "",
         "entry_close": price,
-        "return_5d_pct": _number(item.get("return_5d_pct")),
-        "return_20d_pct": _number(item.get("return_20d_pct")),
+        "return_5d_pct": _number(item["return_5d_pct"]) if item.get("return_5d_pct") is not None else None,
+        "return_20d_pct": _number(item["return_20d_pct"]) if item.get("return_20d_pct") is not None else None,
         "trading_value": _number(item.get("trading_value")),
         "volume_ratio20": _number(item.get("volume_ratio20")),
         "above_ma20": bool(price > 0 and ma20 > 0 and price >= ma20),
-        "ma5_above_ma20": bool(ma5 > 0 and ma20 > 0 and ma5 >= ma20),
+        "ma5_above_ma20": item.get("ma5_above_ma20", bool(ma5 > 0 and ma20 > 0 and ma5 >= ma20)),
         "ma20_above_ma50": bool(ma20 > 0 and ma50 > 0 and ma20 >= ma50),
         "near_high_pct": near_high_pct,
-        "close_position_pct": close_position,
+        "close_position_pct": _number(close_position) if close_position is not None else None,
         "rsi14": _number(item.get("rsi"), 50.0),
         "atr_pct": atr_pct,
         "candidate_source": _source_for_research(item),

@@ -43,6 +43,21 @@ def test_live_mapping_uses_close_only_inputs_and_source_alias():
     assert row["atr_pct"] == 4.0
 
 
+def test_live_mapping_preserves_unknown_returns_and_low_close_position():
+    from stock.v3_shadow_tracker import _compact_pick
+
+    row = live_candidate_to_v3_row(_live_candidate(
+        "000001", close_position_pct=0.0, ma5_above_ma20=False,
+    ))
+    assert row["return_5d_pct"] is None
+    assert row["return_20d_pct"] is None
+    assert row["close_position_pct"] == 0.0
+    assert row["ma5_above_ma20"] is False
+    compact = _compact_pick(row)
+    assert compact["return_5d_pct"] is None
+    assert compact["close_position_pct"] == 0.0
+
+
 def test_live_selector_prefers_calm_entry_over_chase():
     calm = _live_candidate("000001", stock_diff=4.0)
     chase = _live_candidate("000002", stock_diff=12.0, trading_value=300_000_000_000)

@@ -318,3 +318,47 @@ def test_count_study_runs_every_source_and_keeps_missing_outcomes(monkeypatch, t
             stats = second['results'][scenario]['groups']['test'][policy]
             assert stats['missing_days'] == 1
             assert stats['compound_pct'] is None
+
+
+def test_score_study_keeps_future_outcomes_out_of_selection(monkeypatch, tmp_path):
+    from copy import deepcopy
+    from datetime import date, timedelta
+    from research import risk_filter_study as study
+
+    days, outcomes, next_day = {}, {}, {}
+    for i in range(9):
+        day = (date(2026, 8, 11) + timedelta(days=i)).isoformat()
+        next_day[day] = (date(2026, 8, 12) + timedelta(days=i)).isoformat()
+        days[day] = [dict(count_row(code, 85), stock_diff=gain, near_high_pct=4,
+                          return_5d_pct=5, return_20d_pct=10, above_ma20=True,
+                          ma5_above_ma20=True, ma20_above_ma50=True,
+                          close_position_pct=70, candidate_source='leader')
+                     for code, gain in [('A', 3), ('B', 1)]]
+        outcomes.update({day + '|' + row['stock_code']: {'next_open': 103}
+                         for row in days[day]})
+    data = dict(days=days, outcomes=outcomes, next_day=next_day,
+                fingerprint='synthetic', universe=2)
+    monkeypatch.setattr(study, 'OUTPUT', tmp_path)
+    monkeypatch.setattr(study, 'emit', lambda *a, **kw: None)
+    first = study.score_study(deepcopy(data))
+    later = first['chronological_trial']['later_dates']
+    for key in outcomes:
+        if key.split('|')[0] in later:
+            outcomes[key] = None
+    second = study.score_study(deepcopy(data))
+    assert len(first['results']) == 392
+    assert set(first['chronological_trial']['train_dates']).isdisjoint(later)
+    assert set(first['chronological_trial']['validation_dates']).isdisjoint(later)
+    for name, original in first['daily'].items():
+        changed = second['daily'][name]
+        assert sum(first['results'][name]['weights'].values()) == 100
+        for day in days:
+            assert changed[day]['codes'] == original[day]['codes']
+            assert changed[day]['scores'] == original[day]['scores']
+        assert changed[later[-1]]['codes']
+        assert changed[later[-1]]['net_pct'] is None
+        assert second['results'][name]['total']['missing_days'] == len(later)
+        assert second['results'][name]['total']['compound_pct'] is None
+        assert second['results'][name]['total']['close_to_open_mdd_pct'] is None
+    for trial, original in first['chronological_trial']['trials'].items():
+        assert second['chronological_trial']['trials'][trial]['chosen'] == original['chosen']

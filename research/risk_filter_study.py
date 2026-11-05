@@ -1,7 +1,8 @@
-"""Offline comparison of existing chase filters using the saved adjusted market bars."""
+"""Offline risk-filter, score-weight and pick-count comparisons on saved market bars."""
 from collections import Counter, defaultdict
 import argparse
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from research.candidate_mix_simulation import helpers, portfolio_risk, block_ci, write_json, WEIGHTS
+from research.candidate_mix_simulation import helpers, portfolio_risk, block_ci, write_json, choose_policy, WEIGHTS
 from stock.market_candidates import candidate_rank
 from stock.overnight_technical import analyze_overnight_setup
 from stock.trade_review import estimated_domestic_net_return_pct
@@ -117,6 +118,23 @@ def make_pools(smoke=False):
     return result
 
 
+def _mark_picks(data, day, picks):
+    gross, net = [], []
+    for pick in picks:
+        outcome = data["outcomes"][day + "|" + pick["stock_code"]]
+        value = ((outcome["next_open"] / pick["entry_close"] - 1) * 100) if outcome else None
+        gross.append(value)
+        net.append(estimated_domestic_net_return_pct(value, market_tag="[KRX]",
+                                                    trade_date=data["next_day"][day]) if value is not None else None)
+    complete = all(value is not None for value in net)
+    return {
+        "codes": [pick["stock_code"] for pick in picks],
+        "scores": [pick["v3_score"] for pick in picks],
+        "net_pct": sum(net) / len(net) if net and complete else (0.0 if not picks else None),
+        "net_pcts": net, "gross_pcts": gross, "gain_pcts": [pick["stock_diff"] for pick in picks],
+    }
+
+
 def compare(data, smoke=False):
     all_days = sorted(data["days"])
     if not all_days:
@@ -137,27 +155,20 @@ def compare(data, smoke=False):
                                            max_regular_picks=2, minimum_daily_picks=1)
             count["examined"] += len(pool)
             count["filtered"] += len(pool) - len(eligible)
-            net, gross = [], []
-            for pick in picks:
-                outcome = data["outcomes"][day + "|" + pick["stock_code"]]
-                value = ((outcome["next_open"] / pick["entry_close"] - 1) * 100) if outcome else None
-                gross.append(value)
-                net.append(estimated_domestic_net_return_pct(value, market_tag="[KRX]",
-                                                            trade_date=data["next_day"][day]) if value is not None else None)
-                count["picked"] += 1
-                count["gain_10_picks"] += pick["stock_diff"] >= 10
-                count["up_picks"] += value is not None and value > 0
-                count["individual_minus5"] += net[-1] is not None and net[-1] <= -5
-                count["emergency_picks"] += pick["v3_tier"] == "emergency"
+            marked = _mark_picks(data, day, picks)
+            net, gross = marked["net_pcts"], marked["gross_pcts"]
+            count["picked"] += len(picks)
+            count["gain_10_picks"] += sum(pick["stock_diff"] >= 10 for pick in picks)
+            count["up_picks"] += sum(value is not None and value > 0 for value in gross)
+            count["individual_minus5"] += sum(value is not None and value <= -5 for value in net)
+            count["emergency_picks"] += sum(pick["v3_tier"] == "emergency" for pick in picks)
             complete = all(value is not None for value in net)
-            daily_net = sum(net) / len(net) if net and complete else (0.0 if not picks else None)
             count["no_pick_days"] += not picks
             count["missing_days"] += not complete
             if picks and complete:
                 count["at_least_one_up"] += any(value > 0 for value in gross)
                 count["none_up"] += all(value <= 0 for value in gross)
-            daily[name][day] = {"codes": [pick["stock_code"] for pick in picks], "net_pct": daily_net,
-                                "gross_pcts": gross, "gain_pcts": [pick["stock_diff"] for pick in picks]}
+            daily[name][day] = marked
         series = [daily[name][day]["net_pct"] for day in all_days]
         results[name] = {"counts": dict(count), "total": portfolio_risk(series),
                          "periods": [{"start": dates[0], "end": dates[-1],
@@ -207,11 +218,110 @@ def compare(data, smoke=False):
          baseline=results["baseline"]["total"])
 
 
+def score_study(data):
+    """Compare fixed score grids and second-pick rules using the same daily pools."""
+    dates = sorted(data["days"])
+    if not dates:
+        raise ValueError("score comparison requires prepared daily candidates")
+    for pool in data["days"].values():
+        for row in pool:
+            row["_v3_axis_scores"] = h["v3_axis_scores"](row)
+    periods = [dates[:len(dates)//3], dates[len(dates)//3:2*len(dates)//3], dates[2*len(dates)//3:]]
+    policies = (
+        ("one", None, None), ("two", None, None),
+        ("second80", 80, None), ("second85", 85, None),
+        ("gap2", 75, 2), ("gap5", 75, 5), ("gap10", 75, 10),
+    )
+    results, daily = {}, {}
+    for liquidity, entry, trend in product(range(0, 101, 20), repeat=3):
+        stability = 100 - liquidity - entry - trend
+        if stability < 0:
+            continue
+        weights = {"trend": trend, "liquidity": liquidity, "entry": entry, "stability": stability, "source": 0}
+        prefix = f"t{trend}_l{liquidity}_e{entry}_s{stability}"
+        selections = {
+            day: h["select_v3_for_day"](pool, weights=weights, regular_threshold=75,
+                                        max_regular_picks=2, minimum_daily_picks=1)
+            for day, pool in sorted(data["days"].items())
+        }
+        for policy, threshold, gap in policies:
+            name = prefix + "_" + policy
+            records = {}
+            for day, chosen in selections.items():
+                picks = chosen[:1]
+                if policy != "one" and len(chosen) > 1:
+                    if (threshold is None or chosen[1]["v3_score"] >= threshold) and (
+                        gap is None or chosen[0]["v3_score"] - chosen[1]["v3_score"] <= gap
+                    ):
+                        picks = chosen
+                records[day] = _mark_picks(data, day, picks)
+            daily[name] = records
+            results[name] = {
+                "weights": weights, "pick_policy": policy,
+                "total": portfolio_risk([records[day]["net_pct"] for day in dates]),
+                "periods": [{"start": window[0], "end": window[-1],
+                              **portfolio_risk([records[day]["net_pct"] for day in window])}
+                             for window in periods if window],
+                "picked": sum(len(mark["codes"]) for mark in records.values()),
+                "up_picks": sum(value is not None and value > 0
+                                for mark in records.values() for value in mark["gross_pcts"]),
+                "up_days": sum(any(value is not None and value > 0 for value in mark["gross_pcts"])
+                               for mark in records.values()),
+                "two_pick_days": sum(len(mark["codes"]) == 2 for mark in records.values()),
+                "individual_minus5": sum(value is not None and value <= -5
+                                         for mark in records.values() for value in mark["net_pcts"]),
+            }
+    baseline = "t0_l60_e40_s0_two"
+    first_end, second_end = len(dates)//3, 2*len(dates)//3
+    train = list(range(max(0, first_end - 1)))
+    validation = list(range(first_end, max(first_end, second_end - 1)))
+    test = list(range(second_end, len(dates)))
+
+    def earlier_choice(candidates, reference):
+        chosen = choose_policy(candidates, reference,
+                               lambda key: [daily[key][day]["net_pct"] for day in dates], train, validation)
+        return {
+            "reference": reference, "chosen": chosen,
+            "reference_later": portfolio_risk([daily[reference][dates[i]]["net_pct"] for i in test]),
+            "chosen_later": portfolio_risk([daily[chosen][dates[i]]["net_pct"] for i in test]),
+        }
+
+    trials = {
+        "all_combinations": earlier_choice(list(results), baseline),
+        "fixed_two_weights": earlier_choice([key for key in results if key.endswith("_two")], baseline),
+        "fixed_one_weights": earlier_choice([key for key in results if key.endswith("_one")], "t0_l60_e40_s0_one"),
+        "fixed_weights_count": earlier_choice([key for key in results if key.startswith("t0_l60_e40_s0_")], baseline),
+    }
+    output = {
+        "input_fingerprint": data["fingerprint"], "universe": data["universe"], "days": len(dates),
+        "calculation_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "adjustment_as_of": data.get("as_of"),
+        "start": dates[0], "end": dates[-1], "baseline": baseline, "results": results, "daily": daily,
+        "chronological_trial": {"trials": trials, "train_dates": [dates[i] for i in train],
+                                "validation_dates": [dates[i] for i in validation],
+                                "later_dates": [dates[i] for i in test]},
+        "selection_sha256": hashlib.sha256((ROOT / "stock/v3_scoring.py").read_bytes()).hexdigest(),
+        "limitations": ["same current-universe daily bars and technical top160 as the risk study",
+                        "historical flow, execution strength, themes and 19:40 snapshots unavailable",
+                        "all dates previously inspected; chronological trial is not an untouched test",
+                        "score points are not calibrated probabilities; no production policy update"],
+    }
+    write_json(OUTPUT / "score_results.json", output)
+    emit("score_comparison_completed", cases=len(results), days=len(dates),
+         chronological_choices={key: value["chosen"] for key, value in trials.items()})
+    return output
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=INPUT)
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--scores", action="store_true")
     args = parser.parse_args()
     INPUT, OUTPUT = args.input.resolve(), args.output.resolve()
-    compare(make_pools(args.smoke), args.smoke)
+    prepared = make_pools(args.smoke)
+    if args.scores:
+        score_study(prepared)
+    else:
+        compare(prepared, args.smoke)
