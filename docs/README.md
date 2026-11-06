@@ -2,6 +2,7 @@
 
 전체 시장 후보 작업은 `codex/full-market-candidates` 브랜치에 보관합니다. 실행 중인 원래 SORI에는 적용하지 않았습니다.
 
+- **[SORI 기능별 API 배치·다이어트 계획 — 이번 상세 점검](api-function-routing-2026-11-06.md)**
 - **[한투·키움·토스 순위와 SORI 기능별 비교](broker-api-comparison-2026-11-06.md)**
 - **[전체 시장 후보 수집 결과 — 먼저 보기](full-market-stage-2026-10-20.md)**
 - **[V3 확정 비중·2위 조건과 과거 19:40 API 확인](score-rules-review-2026-11-05.md)**
