@@ -1,12 +1,16 @@
-"""Offline risk-filter, score-weight and pick-count comparisons on saved market bars."""
+"""Research-only bar collection, cross-checks and saved-data strategy comparisons."""
 from collections import Counter, defaultdict
 import argparse
+from datetime import datetime, timedelta
+import gzip
 import hashlib
 from itertools import product
 import json
+import math
 from pathlib import Path
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -39,6 +43,223 @@ RULES = {
 
 def emit(phase, **values):
     print(json.dumps({"phase": phase, **values}, ensure_ascii=False), flush=True)
+
+
+def minute_page(body, code, anchor):
+    """Keep validated public candles only; no response headers or authentication."""
+    if str(body.get("return_code")) != "0":
+        raise ValueError("minute_api_error")
+    if body.get("stk_cd") and str(body["stk_cd"]).split("_")[0] != code:
+        raise ValueError("minute_code_mismatch")
+    items = body.get("stk_min_pole_chart_qry")
+    if not isinstance(items, list):
+        raise ValueError("minute_list_missing")
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("minute_item_invalid")
+        if all(item.get(key) in (None, "") for key in
+               ("cntr_tm", "open_pric", "high_pric", "low_pric", "cur_prc", "trde_qty", "acc_trde_qty")):
+            continue
+        stamp = str(item.get("cntr_tm") or "")
+        parsed = datetime.strptime(stamp, "%Y%m%d%H%M%S")
+        if len(stamp) != 14 or parsed.date().isoformat() > anchor:
+            raise ValueError("minute_date_invalid")
+        prices = [abs(float(item[key])) for key in ("open_pric", "high_pric", "low_pric", "cur_prc")]
+        quantities = [float(item[key]) for key in ("trde_qty", "acc_trde_qty")]
+        if not all(math.isfinite(v) for v in prices + quantities) or any(v < 0 or v != int(v) for v in quantities):
+            raise ValueError("minute_numbers_invalid")
+        o, hi, lo, close = prices
+        if quantities[0] > 0 and (min(prices) <= 0 or not lo <= min(o, close) <= max(o, close) <= hi):
+            raise ValueError("minute_price_range_invalid")
+        rows.append([stamp, *prices, *map(int, quantities)])
+    if [row[0] for row in rows] != sorted((row[0] for row in rows), reverse=True):
+        raise ValueError("minute_order_invalid")
+    return rows
+
+
+def cutoff_bar(rows, day, *, hhmm=1940):
+    """Use complete ten-minute bars only; do not estimate missing turnover."""
+    target = datetime.strptime(day + f"{hhmm:04d}", "%Y%m%d%H%M")
+    chosen = sorted((row for row in rows if row[0][:8] == day and row[5] > 0
+                     and datetime.strptime(row[0], "%Y%m%d%H%M%S") + timedelta(minutes=10) <= target),
+                    key=lambda row: row[0])
+    if not chosen:
+        return None
+    volume = sum(row[5] for row in chosen)
+    if volume != chosen[-1][6]:
+        raise ValueError("minute_cumulative_volume_mismatch")
+    return {"Open": chosen[0][1], "High": max(row[2] for row in chosen),
+            "Low": min(row[3] for row in chosen), "Close": chosen[-1][4], "Volume": volume,
+            "last_bar_start": chosen[-1][0], "bar_count": len(chosen)}
+
+
+def collect_minutes(*, limit=None, codes=None):
+    """Resume per-stock, compressed KRX+NXT history; never edits operating data."""
+    from stock import kiwoom_api as kw
+
+    raw = INPUT.read_bytes()
+    payload = json.loads(raw)
+    if payload["version"] != 2 or payload["market_scope"] != "KRX+NXT" or payload["include_as_of"]:
+        raise ValueError("unexpected adjusted history basis")
+    calendar = sorted({day for item in payload["stocks"].values() for day in item["dates"]})
+    if len(calendar) < 36:
+        raise ValueError("minute study requires 35 prior bars and a following price")
+    start, end = calendar[34], calendar[-1]
+    meta = {"format": "kiwoom_10m_AL_v1", "interval_minutes": 10, "market_scope": "KRX+NXT",
+            "adjusted": True, "adjustment_as_of": payload["as_of"], "start": start, "end": end,
+            "input_sha256": hashlib.sha256(raw).hexdigest()}
+    targets = sorted(payload["stocks"] if codes is None else codes)
+    if not set(targets) <= payload["stocks"].keys() or any(
+        len(code) != 6 or not code.isascii() or not code.isalnum() for code in targets
+    ):
+        raise ValueError("unknown minute study symbol")
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("minute collection limit must be positive")
+        targets = targets[:limit]
+    directory = OUTPUT / "minutes"
+    directory.mkdir(parents=True, exist_ok=True)
+    counts, issues = Counter(), {}
+    started = time.perf_counter()
+    consecutive_failures = 0
+    for number, code in enumerate(targets, 1):
+        path = directory / f"{code}.json.gz"
+        expected = {**meta, "stock_code": code}
+        if path.exists():
+            try:
+                with gzip.open(path, "rt", encoding="utf-8") as source:
+                    cached = json.load(source)
+                if cached.get("meta") == expected and isinstance(cached.get("rows"), list):
+                    counts["reused"] += 1
+                    continue
+            except (OSError, ValueError, EOFError):
+                counts["invalid_cache"] += 1
+        try:
+            rows, seen_keys, cursor, continuation = {}, set(), "", "N"
+            for _ in range(30):
+                body = kw._call("ka10080", "/api/dostk/chart",
+                                {"stk_cd": code + "_AL", "tic_scope": "10", "upd_stkpc_tp": "1",
+                                 "base_dt": payload["as_of"].replace("-", "")},
+                                cont_yn=continuation, next_key=cursor)
+                counts["pages"] += 1
+                page = minute_page(body, code, payload["as_of"])
+                previous = len(rows)
+                for row in page:
+                    if row[0] in rows and rows[row[0]] != row:
+                        raise ValueError("minute_duplicate_mismatch")
+                    rows[row[0]] = row
+                if (page and page[-1][0][:8] < start.replace("-", "")) or body.get("cont-yn") != "Y":
+                    break
+                cursor = str(body.get("next-key") or "")
+                if len(rows) == previous or not cursor or cursor in seen_keys:
+                    raise ValueError("minute_pagination_stalled")
+                seen_keys.add(cursor)
+                continuation = "Y"
+            else:
+                raise ValueError("minute_page_limit_reached")
+            selected = [rows[key] for key in sorted(rows)
+                        if start.replace("-", "") <= key[:8] <= end.replace("-", "")]
+            temporary = path.with_name(path.name + ".tmp")
+            with gzip.open(temporary, "wt", encoding="utf-8") as output:
+                json.dump({"meta": expected, "rows": selected}, output, separators=(",", ":"), allow_nan=False)
+            temporary.replace(path)
+            counts["fetched"] += 1
+            counts["bars"] += len(selected)
+            counts["empty"] += not selected
+            consecutive_failures = 0
+        except Exception as error:
+            detail = str(error) if isinstance(error, ValueError) and str(error).startswith("minute_") else type(error).__name__
+            issues[code] = detail
+            counts["failed"] += 1
+            consecutive_failures += 1
+            emit("minute_fetch_error", code=code, kind=type(error).__name__, detail=detail)
+            if consecutive_failures >= 3:
+                write_json(OUTPUT / "minute_collection.json", {"meta": meta, "counts": dict(counts), "issues": issues})
+                raise RuntimeError("minute collection paused after consecutive errors; completed stocks are reusable") from None
+        if number % 25 == 0 or number == len(targets):
+            status = {"meta": meta, "targets": len(targets), "processed": number,
+                      "counts": dict(counts), "issues": issues, "seconds": round(time.perf_counter() - started, 1)}
+            write_json(OUTPUT / "minute_collection.json", status)
+            emit("minute_collection_progress", **{key: value for key, value in status.items() if key != "meta"})
+    result = {"meta": meta, "targets": len(targets), "counts": dict(counts), "issues": issues,
+              "seconds": round(time.perf_counter() - started, 1)}
+    write_json(OUTPUT / "minute_collection.json", result)
+    emit("minute_collection_completed", **{key: value for key, value in result.items() if key != "meta"})
+    return result
+
+
+def check_minute_prices(*, day=None, limit=None, codes=None):
+    """Cross-check saved Kiwoom prices against Toss, preserving mismatches."""
+    from stock import toss_api as toss
+
+    raw = INPUT.read_bytes()
+    payload = json.loads(raw)
+    calendar = sorted({day for item in payload["stocks"].values() for day in item["dates"]})
+    day = day or calendar[-2]
+    target = datetime.fromisoformat(day + "T19:40:00+09:00")
+    if day not in calendar[34:-1]:
+        raise ValueError("price check date outside study period")
+    meta = {"day": day, "input_sha256": hashlib.sha256(raw).hexdigest(), "toss_adjusted": True}
+    path = OUTPUT / f"minute_price_checks_{day}.json"
+    stored = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    checks = stored.get("checks", {}) if stored.get("meta") == meta else {}
+    targets = sorted(payload["stocks"] if codes is None else codes)
+    if not set(targets) <= payload["stocks"].keys():
+        raise ValueError("unknown price check symbol")
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("price check limit must be positive")
+        targets = targets[:limit]
+    reused = 0
+    for number, code in enumerate(targets, 1):
+        if checks.get(code, {}).get("status") in {"matched", "mismatch"}:
+            reused += 1
+            continue
+        check = {"status": "kiwoom_not_collected"}
+        source = OUTPUT / "minutes" / f"{code}.json.gz"
+        try:
+            if source.exists():
+                with gzip.open(source, "rt", encoding="utf-8") as stream:
+                    saved = json.load(stream)
+                source_meta = saved["meta"]
+                if (source_meta.get("input_sha256") != meta["input_sha256"]
+                        or source_meta.get("stock_code") != code or source_meta.get("market_scope") != "KRX+NXT"
+                        or not source_meta.get("adjusted")):
+                    raise ValueError("price_check_cache_basis_mismatch")
+                bar = cutoff_bar(saved["rows"], day.replace("-", ""))
+                check = {"status": "kiwoom_no_trade"}
+                if bar:
+                    rows = toss.get_candle_rows(code, interval="1m", count=5, before=target, adjusted=True)
+                    valid = [(stamp, row) for row in rows
+                             if (stamp := toss._parse_candle_dt(row.get("time"))) is not None
+                             and stamp.date() == target.date() and stamp <= target
+                             and math.isfinite(float(row["close"])) and float(row["close"]) > 0]
+                    check = {"status": "toss_unavailable", "kiwoom_price": bar["Close"]}
+                    if valid:
+                        stamp, latest = max(valid, key=lambda pair: pair[0])
+                        check = {"status": "matched" if latest["close"] == bar["Close"] else "mismatch",
+                                 "kiwoom_price": bar["Close"], "toss_price": latest["close"],
+                                 "kiwoom_last_bar_start": bar["last_bar_start"], "toss_bar_end": stamp.isoformat(),
+                                 "kiwoom_adjustment_as_of": source_meta["adjustment_as_of"],
+                                 "toss_adjustment_as_of": None,
+                                 "checked_at": datetime.now(ZoneInfo("Asia/Seoul")).isoformat()}
+        except Exception as error:
+            check = {"status": "error", "kind": type(error).__name__}
+            if getattr(error, "status_code", None) is not None:
+                check["http_status"] = error.status_code
+            if isinstance(error, ValueError) and str(error).startswith(("minute_", "price_check_")):
+                check["detail"] = str(error)
+        checks[code] = check
+        if number % 25 == 0:
+            write_json(path, {"meta": meta, "checks": checks})
+            emit("minute_price_progress", processed=number, targets=len(targets),
+                 counts=dict(Counter(item["status"] for item in checks.values())))
+    result = {"meta": meta, "checks": checks}
+    write_json(path, result)
+    emit("minute_price_checks_completed", targets=len(targets), reused=reused,
+         counts=dict(Counter(item["status"] for item in checks.values())))
+    return result
 
 
 def make_pools(smoke=False):
@@ -322,10 +543,22 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--scores", action="store_true")
+    parser.add_argument("--collect-minutes", action="store_true")
+    parser.add_argument("--check-prices", action="store_true")
+    parser.add_argument("--check-date")
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--codes", nargs="+")
     args = parser.parse_args()
     INPUT, OUTPUT = args.input.resolve(), args.output.resolve()
-    prepared = make_pools(args.smoke)
-    if args.scores:
-        score_study(prepared)
+    if sum((args.scores, args.collect_minutes, args.check_prices)) > 1:
+        parser.error("select one study action")
+    if args.collect_minutes:
+        collect_minutes(limit=args.limit, codes=args.codes)
+    elif args.check_prices:
+        check_minute_prices(day=args.check_date, limit=args.limit, codes=args.codes)
     else:
-        compare(prepared, args.smoke)
+        prepared = make_pools(args.smoke)
+        if args.scores:
+            score_study(prepared)
+        else:
+            compare(prepared, args.smoke)

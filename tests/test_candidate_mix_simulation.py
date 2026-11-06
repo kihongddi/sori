@@ -365,3 +365,125 @@ def test_score_study_keeps_future_outcomes_out_of_selection(monkeypatch, tmp_pat
         assert second['results'][name]['total']['close_to_open_mdd_pct'] is None
     for trial, original in first['chronological_trial']['trials'].items():
         assert second['chronological_trial']['trials'][trial]['chosen'] == original['chosen']
+
+
+def minute_item(stamp, volume=100, cumulative=100, **extra):
+    return dict(cntr_tm=stamp, open_pric='100', high_pric='104', low_pric='98',
+                cur_prc='102', trde_qty=str(volume), acc_trde_qty=str(cumulative), **extra)
+
+
+def test_minute_snapshot_excludes_unfinished_and_later_bars():
+    from research import risk_filter_study as study
+
+    items = [minute_item('20260811194000', 900, 1200), minute_item('20260811193000', 200, 300),
+             minute_item('20260811080000')]
+    rows = study.minute_page(dict(return_code=0, stk_cd='005930', stk_min_pole_chart_qry=items),
+                             '005930', '2026-11-04')
+    bar = study.cutoff_bar(rows, '20260811')
+    assert bar['Volume'] == 300 and bar['Close'] == 102
+    assert 'Value' not in bar  # Missing exact turnover must not become a price-times-volume proxy.
+    assert bar['last_bar_start'] == '20260811193000'
+    rows[0][1:7] = [1000, 100000, 900, 99999, 999999, 1000299]
+    assert study.cutoff_bar(rows, '20260811') == bar
+    assert study.cutoff_bar(rows, '20260812') is None
+    rows[-1][5] = 99
+    with pytest.raises(ValueError, match='cumulative_volume'):
+        study.cutoff_bar(rows, '20260811')
+
+
+@pytest.mark.parametrize('changes', [
+    {'high_pric': 'NaN'}, {'trde_qty': '-1'}, {'acc_trde_qty': '1.5'},
+    {'low_pric': '110'}, {'cntr_tm': '20271104193000'},
+])
+def test_minute_response_rejects_invalid_data(changes):
+    from research import risk_filter_study as study
+
+    item = minute_item('20260811193000')
+    item.update(changes)
+    with pytest.raises(ValueError):
+        study.minute_page(dict(return_code=0, stk_min_pole_chart_qry=[item]), '005930', '2026-11-04')
+
+
+def test_minute_response_distinguishes_an_empty_placeholder_from_partial_data():
+    from research import risk_filter_study as study
+
+    empty = {key: '' for key in ('cntr_tm', 'open_pric', 'high_pric', 'low_pric',
+                                'cur_prc', 'trde_qty', 'acc_trde_qty')}
+    reply = dict(return_code=0, stk_min_pole_chart_qry=[empty])
+    assert study.minute_page(reply, '005930', '2026-11-04') == []
+    empty['cntr_tm'] = '20260811193000'
+    with pytest.raises(ValueError):
+        study.minute_page(reply, '005930', '2026-11-04')
+
+
+@pytest.mark.parametrize('stalled', [False, True])
+def test_minute_collector_paginates_resumes_and_never_caches_incomplete_history(monkeypatch, tmp_path, stalled):
+    import gzip
+    import json
+    from research import risk_filter_study as study
+    from stock import kiwoom_api as kw
+
+    dates = sim.pd.bdate_range('2026-07-01', periods=36).strftime('%Y-%m-%d').tolist()
+    payload = dict(version=2, market_scope='KRX+NXT', include_as_of=False, as_of=dates[-1],
+                   stocks={'00088K': {'dates': dates}})
+    source = tmp_path / 'input.json'
+    source.write_text(json.dumps(payload), encoding='utf-8')
+    monkeypatch.setattr(study, 'INPUT', source)
+    monkeypatch.setattr(study, 'OUTPUT', tmp_path)
+    monkeypatch.setattr(study, 'emit', lambda *a, **kw: None)
+    calls = []
+    def fetch(api, path, body, **continuation):
+        calls.append(continuation)
+        assert api == 'ka10080' and body['stk_cd'] == '00088K_AL'
+        assert body['tic_scope'] == '10' and body['upd_stkpc_tp'] == '1'
+        first = minute_item(dates[-1].replace('-', '')+'193000')
+        older = minute_item(dates[-3].replace('-', '')+'193000')
+        return dict(return_code=0, stk_cd='00088K', **{'cont-yn': 'Y', 'next-key': 'cursor'},
+                    stk_min_pole_chart_qry=[first] if len(calls) == 1 or stalled else [older])
+    monkeypatch.setattr(kw, '_call', fetch)
+    result = study.collect_minutes()
+    path = tmp_path / 'minutes/00088K.json.gz'
+    assert len(calls) == 2 and calls[1] == {'cont_yn': 'Y', 'next_key': 'cursor'}
+    if stalled:
+        assert result['counts']['failed'] == 1 and not path.exists()
+    else:
+        assert result['counts']['fetched'] == 1
+        with gzip.open(path, 'rt', encoding='utf-8') as saved:
+            cached = json.load(saved)
+        assert len(cached['rows']) == 1 and cached['meta']['market_scope'] == 'KRX+NXT'
+        monkeypatch.setattr(kw, '_call', lambda *a, **kw: pytest.fail('cache reuse must not call API'))
+        assert study.collect_minutes()['counts']['reused'] == 1
+
+
+@pytest.mark.parametrize('price,status', [(102, 'matched'), (101, 'mismatch')])
+def test_minute_price_check_ignores_future_preserves_differences_and_reuses_results(monkeypatch, tmp_path, price, status):
+    import gzip
+    import hashlib
+    import json
+    from research import risk_filter_study as study
+    from stock import toss_api as toss
+
+    dates = sim.pd.bdate_range('2026-07-01', periods=36).strftime('%Y-%m-%d').tolist()
+    day = dates[-2]
+    source = tmp_path / 'input.json'
+    source.write_text(json.dumps(dict(stocks={'00088K': {'dates': dates}})), encoding='utf-8')
+    meta = dict(stock_code='00088K', market_scope='KRX+NXT', adjusted=True, adjustment_as_of=dates[-1],
+                input_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    path = tmp_path / 'minutes/00088K.json.gz'
+    path.parent.mkdir()
+    with gzip.open(path, 'wt', encoding='utf-8') as saved:
+        json.dump(dict(meta=meta, rows=[[day.replace('-', '')+'193000', 100, 104, 98, 102, 100, 100]]), saved)
+    monkeypatch.setattr(study, 'INPUT', source)
+    monkeypatch.setattr(study, 'OUTPUT', tmp_path)
+    monkeypatch.setattr(study, 'emit', lambda *a, **kw: None)
+    def fetch(code, **kwargs):
+        assert code == '00088K' and kwargs['adjusted'] is True
+        assert kwargs['before'].isoformat() == day+'T19:40:00+09:00'
+        return [dict(time=day+'T19:41:00+09:00', close=999999, volume=500),
+                dict(time=day+'T19:40:00+09:00', close=price, volume=0)]
+    monkeypatch.setattr(toss, 'get_candle_rows', fetch)
+    checked = study.check_minute_prices()['checks']['00088K']
+    assert checked['status'] == status
+    assert checked['kiwoom_price'] == 102 and checked['toss_price'] == price
+    monkeypatch.setattr(toss, 'get_candle_rows', lambda *a, **kw: pytest.fail('saved check must be reused'))
+    assert study.check_minute_prices()['checks']['00088K'] == checked
