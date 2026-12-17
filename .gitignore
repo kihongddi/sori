@@ -28,3 +28,13 @@ last_seen.json
 목차/
 .DS_Store
 Thumbs.db
+
+# Local process output
+stdout*.txt
+stderr*.txt
+stdout*.log
+stderr*.log
+sori_test*.log
+test_run*.log
+debug.txt
+test_write.txt

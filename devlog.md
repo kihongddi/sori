@@ -19,7 +19,7 @@
 
 **검증 커맨드 + 결과**
 ```powershell
-Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+Set-Location "C:\Users\<user>\OneDrive\Desktop\sori"
 git log --oneline -n 12 -- devlog.md
 # -> 4/24 이후 항목 포함 확인
 ```
@@ -64,7 +64,7 @@ git log --oneline -n 12 -- devlog.md
 
 **검증 커맨드 + 결과**
 ```powershell
-Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+Set-Location "C:\Users\<user>\OneDrive\Desktop\sori"
 py -c "from news.summarizer import _call_ai; print('import OK')"
 # -> import OK
 ```
@@ -99,7 +99,7 @@ py -c "from news.summarizer import _call_ai; print('import OK')"
 
 **검증 커맨드 + 결과**
 ```powershell
-Set-Location "C:\Users\k1203\OneDrive\Desktop\sori"
+Set-Location "C:\Users\<user>\OneDrive\Desktop\sori"
 py -c "import config; import main; print('OK')"
 # -> OK
 ```
@@ -2049,3 +2049,16 @@ py main.py --test
 
 ---
 
+---
+
+## 2026-12-17
+로컬 실행 출력 정리
+
+- 변경 파일은 .gitignore, devlog.md, stdout.txt, stdout2.txt, stderr.txt, stderr2.txt입니다.
+- 실행 환경마다 달라지는 출력은 버전 관리 대상에서 제외합니다.
+- 원본 실행 출력이 필요할 때는 로컬에서 새로 생성합니다. 이전 출력은 복원하지 않습니다.
+- git ls-tree로 대상 파일 4개를 확인하고 git check-ignore로 출력 예시 6건 제외와 코드·문서 예시 2건 유지를 검증했습니다.
+
+- Done: 실행 출력 추적 제외 및 문서 경로 일반화
+- Not done: 실행 로직 변경 없음
+- Next top 3: 출력 파일 제외 유지, 배포 전 파일 목록 확인, 문서 예시 점검
